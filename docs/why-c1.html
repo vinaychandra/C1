@@ -63,7 +63,10 @@ footer { border-top: 1px solid var(--line); margin-top: 2rem; padding-top: .4rem
   .back { flex-shrink: 0 }
   .bird { width: 30% } .chapter { letter-spacing: .05em }
 }
+.books { display: flex; justify-content: space-between; gap: 1rem; font-size: .9rem; margin-bottom: 1.75rem; border-bottom: 1px solid var(--line) }
+.books a { padding: .65rem 0 }
 @media print {
+  .books { display: none }
   @page { size: 180mm 250mm; margin: 17mm 17mm 18mm;
     @bottom-left { content: 'Why C1?'; font: italic 10pt Georgia,serif; color: #52615f }
     @bottom-right { content: counter(page); font: 10pt Georgia,serif; color: #52615f }
@@ -86,6 +89,9 @@ footer { border-top: 1px solid var(--line); margin-top: 2rem; padding-top: .4rem
 </head>
 <body>
 <main>
+<div class="books" role="navigation" aria-label="Books">
+  <a href="index.html">← Both books</a><a href="book.html">Inside C1 →</a>
+</div>
 <header>
 <p class="kicker">C1 &nbsp;/&nbsp; A first encounter</p>
 <div class="title">
@@ -247,7 +253,7 @@ footer { border-top: 1px solid var(--line); margin-top: 2rem; padding-top: .4rem
 </section>
 </article>
 <footer>
-<p>To start C1 Lab with Rust installed, run <code>cargo run --locked -p c1-lab -- serve</code> in the project folder and open the address it prints. For a closer look at the machine, read <cite>Inside C1</cite>.</p>
+<p>To start <a href="https://github.com/vinaychandra/C1#run-the-lab">C1 Lab</a> with Rust installed, run <code>cargo run --locked -p c1-lab -- serve</code> in the project folder and open the address it prints. For a closer look at the machine, read <a href="book.html"><cite>Inside C1</cite></a>.</p>
 </footer>
 </main>
 </body>

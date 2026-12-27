@@ -1,0 +1,6 @@
+# GitHub Pages builds master:/docs. Keep the developer guides on GitHub.
+exclude:
+  - README.md
+  - c1-audit.md
+  - conformance.md
+  - contracts.md

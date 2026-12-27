@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>The C1 processor · Two illustrated books</title>
+<meta name="description" content="Who gets to see your work? Two short, illustrated books about C1, a general-purpose processor design for WebAssembly programs.">
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #fafaf6; --ink: #162827; --green: #176151; --muted: #52615f;
+  --line: #cbd6d1; --wash: #ebf2e8; --wing: #749783; --sun: #bc632d;
+  --serif: Georgia, 'Times New Roman', serif;
+  --mono: 'SF Mono', ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #111719; --ink: #edf3ed; --green: #d4ee91; --muted: #a9bab9;
+    --line: #354247; --wash: #212c30; --wing: #8cae99; --sun: #f4ad77;
+  }
+}
+* { box-sizing: border-box }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.55 'Avenir Next', 'Segoe UI', sans-serif }
+main { width: min(88%, 46rem); margin: auto; padding: clamp(2rem, 7vw, 5.5rem) 0 }
+header { position: relative; margin-bottom: 2.6rem }
+.bird { position: absolute; width: 27%; right: 0; top: 0; color: var(--green) }
+.eyebrow, .number { font: .82rem/1.5 var(--mono); text-transform: uppercase; letter-spacing: .09em; color: var(--muted) }
+h1, h2, .lead { font-family: var(--serif); font-weight: 400; line-height: 1.08; letter-spacing: -.04em }
+h1 { font-size: clamp(2rem, 7.3vw, 4.4rem); margin: .24em 0 .45em }
+.lead { font-size: clamp(1.35rem, 3.5vw, 1.75rem); letter-spacing: -.012em; line-height: 1.35; text-wrap: balance; margin: 0 }
+p { margin: .75em 0 0; text-wrap: pretty }
+a { color: var(--green); text-underline-offset: .22em }
+a:focus-visible { outline: 2px solid var(--green); outline-offset: 4px }
+ol { list-style: none; padding: 0; margin: 0; border-bottom: 1px solid var(--line) }
+li { border-top: 1px solid var(--line) }
+li a { display: grid; align-items: baseline; grid-template-columns: 3rem 1fr auto; gap: .5rem; padding: 1.65rem 0; text-decoration: none }
+h2 { font-size: clamp(2rem, 5vw, 2.6rem); margin: 0 }
+li p { grid-column: 2; color: var(--ink); margin: 0; max-width: 54ch }
+.arrow { font: 1.6rem var(--serif) }
+li a:hover h2, li a:focus-visible h2 { text-decoration: underline; text-decoration-thickness: 1px }
+footer { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 1rem; margin-top: 1.6rem; font-size: .92rem }
+@media (max-width: 560px) {
+  body { font-size: 16px }
+  .eyebrow { font-size: .7rem }
+  .bird { width: 24% }
+  h1 { margin-bottom: .7em }
+  header { margin-bottom: 1.7rem }
+  li a { grid-template-columns: 2rem 1fr auto; padding: 1.3rem 0 }
+  li p { grid-column: 1 / -1 }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="eyebrow">Two illustrated books</div>
+<h1>The C1 processor</h1>
+<svg class="bird" viewBox="0 0 230 112" aria-hidden="true">
+  <g fill="none" stroke="currentColor" stroke-linecap="round">
+    <path d="M4 99 Q75 92 136 94 T226 87 M169 94 Q189 87 196 75" stroke-width="1.6"/>
+    <path d="M196 76 Q191 60 207 55 Q209 68 196 76 M189 83 Q173 82 171 70 Q186 70 189 83" fill="var(--wing)" stroke="none"/>
+    <path d="M97 75 l-3 18 -7 2 M113 77 l4 16 -7 1" stroke-width="2"/>
+  </g>
+  <path fill="currentColor" d="M61 39 L77 35 C82 14 104 11 116 30 C129 50 137 49 173 65 L199 72 L184 75 L196 85 L136 70 Q123 86 101 82 Q75 76 75 44 Z"/>
+  <path fill="var(--wing)" d="M100 47 C119 39 131 56 157 65 Q123 70 100 47"/>
+  <path fill="var(--sun)" d="M76 44 Q89 57 101 54 Q115 70 107 81 Q77 78 76 44"/>
+  <circle cx="90" cy="31" r="2.7" fill="var(--paper)"/>
+  <path d="M52 28 Q43 36 51 45 M43 21 Q28 35 41 51 M33 14 Q12 35 30 58" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round"/>
+</svg>
+<p class="lead">Why should the software that decides when your program runs also get to read its memory?</p>
+<p>C1 is a general-purpose processor design that separates those two powers. The operating system can schedule your work. You decide who gets to see it.</p>
+</header>
+<nav aria-label="Books">
+<ol>
+  <li><a href="why-c1.html">
+    <span class="number">01</span><h2>Why C1?</h2><span class="arrow" aria-hidden="true">→</span>
+    <p>Mira needs to show a ranger one nest without revealing the others. Start here to see what it means to own your computer.</p>
+  </a></li>
+  <li><a href="book.html">
+    <span class="number">02</span><h2>Inside C1</h2><span class="arrow" aria-hidden="true">→</span>
+    <p>Follow a small WebAssembly program through the processor. See where it keeps its values and what happens when a timer interrupts it.</p>
+  </a></li>
+</ol>
+</nav>
+<footer>
+  <a href="https://github.com/vinaychandra/C1#run-the-lab">Run C1 Lab locally</a>
+  <a href="https://github.com/vinaychandra/C1">C1 on GitHub ↗</a>
+</footer>
+</main>
+</body>
+</html>
