@@ -19,7 +19,12 @@ window.fetch = async (url, config) => {
 let checks = """
 const $ = id => document.getElementById(id);
 const assert = (condition, label) => { if (!condition) throw new Error(label); };
-const turn = () => new Promise(resolve => setTimeout(resolve, 30));
+// Yield to WebKit without relying on timers throttled in an offscreen WebView.
+const turn = () => new Promise(resolve => {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => { channel.port1.close(); channel.port2.close(); resolve(); };
+    channel.port2.postMessage(null);
+});
 const compact = matchMedia('(max-width: 740px)').matches;
 const rects = [...document.querySelectorAll('.pane')].map(e => e.getBoundingClientRect());
 const aligned = rects[0].top === rects[1].top && rects[1].top === rects[2].top;
@@ -33,6 +38,8 @@ for (const kind of ['source', 'wasm', 'isa']) {
 }
 assert($('inject') && $('timer') && $('back'), 'visible interrupt and history controls');
 assert(!$('inject').closest('details'), 'IRQ controls are not hidden in a disclosure');
+assert($('system')?.tagName === 'SELECT' && !$('system').closest('details'), 'system preset is a visible selector');
+assert([...$('system').options].map(option => option.value).join(',') === ',domain,denied,authority,lifecycle,probe' && $('system').value === '', 'closed set of presets, off by default');
 
 const injection = '<img id="not-an-image" src="x">';
 const wasm = Array.from({ length: 80 }, (_, i) => ({ function: 0, offset: i + 30, text: injection, line: i + 1 }));
@@ -50,6 +57,7 @@ replies.push({ id: 'fixture', wasm, isa, functions: [{ name: 'run' }], exports: 
 $('build').requestSubmit();
 await turn();
 assert(calls[0].url === '/api' && calls[0].header === '1' && calls[0].payload.args[0] === '8', 'compile request');
+assert(!Object.hasOwn(calls[0].payload, 'system'), 'off omits the system field');
 assert(JSON.stringify(calls[0].payload.config) === JSON.stringify({ features: 14, operandBytes: 1048576, controlBytes: 24576, memoryPages: 1024, timer: 64 }), 'explicit default machine configuration');
 assert($('status').textContent === 'Ready', 'ready status');
 assert(document.activeElement === $('source'), 'editor focus survives response');
@@ -213,15 +221,68 @@ replies.push({ id: 'fixture2', wasm, isa, functions: [{ name: 'run' }], exports:
 $('build').requestSubmit();
 await turn();
 assert(calls.at(-1).payload.config.features === 10 && calls.at(-1).payload.config.operandBytes === 4096 && calls.at(-1).payload.config.timer === 0, 'custom config reaches compile');
-assert(errors.length === 0, 'uncaught browser errors: ' + errors.join('; '));
-// Leave the mocked machine visible for optional local layout snapshots.
-replies.push({ ...state, sp: 2056, fp: 2048, depth: 1, csp: 24, machine });
+const choose = (id, value) => {
+    $(id).value = value;
+    $(id).dispatchEvent(new Event('change'));
+};
+choose('examples', 'watAuthority');
+assert($('system').value === 'authority' && $('source').value.includes('auth_grant'), 'grant lesson supplies a peer');
+choose('examples', 'watLifecycle');
+assert($('system').value === 'lifecycle' && $('args').value === '$target, $context', 'lifecycle lesson uses scoped handles');
+choose('examples', 'rustDomain');
+assert($('language').value === 'rust' && $('system').value === 'domain' && $('args').value === '$launch', 'Rust domain example opts in visibly');
+assert($('source').value.includes('wasm_import_module = "c1"') && $('source').value.includes('fn domain_create(launch: u64) -> u64'), 'Rust uses the compact import');
+choose('examples', 'watDomainDenied');
+assert($('language').value === 'wat' && $('system').value === 'denied' && $('args').value === '$launch', 'WAT denial example opts in visibly');
+assert($('source').value.includes('(import "c1" "domain_create_checked"') && $('source').value.includes('(result i64 i32)'), 'WAT exposes the checked import and both results');
+const launch = '18446744073709551615', domain = '18446744073709551614';
+const compileSystem = async profile => {
+    const ready = { ...state, system: { profile, launch, domain: null } };
+    replies.push({ id: profile, wasm, isa, functions: [{ name: 'run' }], docs: [{ summary: 'Example instruction' }], state: ready });
+    $('build').requestSubmit();
+    await turn();
+    const { system, args } = calls.at(-1).payload;
+    assert(system === profile && args.join() === '$launch', 'selected preset and literal launch token reach compile');
+    return ready;
+};
+const denied = await compileSystem('denied');
+const deniedCalls = calls.length;
+assert($('system-status') && !$('system-status').hidden && $('system-status').textContent.includes('denied') && $('system-status').textContent.includes(launch) && $('system-status').textContent.includes('not created'), 'denied policy, exact launch and no child visible');
+assert($('verify').disabled && !$('system-verify').hidden && $('system-verify').textContent.includes('system imports'), 'Verify explains unsupported system imports');
+$('verify').click();
+assert(calls.length === deniedCalls, 'disabled Verify sends no request');
+replies.push({ ...denied, stop: 'done', results: ['0', '1'] });
+$('run').click();
+await turn();
+assert($('system-status').textContent.includes('not created'), 'refusal does not display a child');
+choose('system', 'domain');
+assert($('run').disabled && $('system-status').hidden, 'changing preset invalidates the active session');
+const permitted = await compileSystem('domain');
+replies.push({ ...permitted, stop: 'done', results: [domain, '0'], system: { ...permitted.system, domain } });
+$('run').click();
+await turn();
+assert($('system-status').textContent.includes('create only') && $('system-status').textContent.includes(domain) && $('system-status').textContent.includes('suspended'), 'successful run shows the exact suspended child');
+assert(document.documentElement.scrollWidth === innerWidth, 'system controls and exact handles do not overflow');
+replies.push(permitted);
 $('reset').click();
 await turn();
+assert($('system-status').textContent.includes('not created') && !$('system-status').textContent.includes(domain) && $('verify').disabled, 'Reset refreshes child state and keeps Verify disabled');
+choose('language', 'rust');
+assert($('system').value === 'domain' && $('args').value === '$launch', 'switching language restores the same draft and preset');
+choose('examples', 'rustLoop');
+assert($('system').value === '' && $('args').value === '8', 'ordinary example resets authority and args');
+choose('examples', 'watMemory');
+// Leave the mocked machine visible for optional local layout snapshots.
+replies.push({ id: 'ordinary', wasm, isa, functions: [{ name: 'run' }], docs: [{ summary: 'Example instruction' }],
+    state: { ...state, sp: 2056, fp: 2048, depth: 1, csp: 24, machine } });
+$('build').requestSubmit();
+await turn();
+assert(!Object.hasOwn(calls.at(-1).payload, 'system') && !$('verify').disabled && $('system-status').hidden && $('system-verify').hidden, 'ordinary recompile clears active system state and restores Verify');
+assert(errors.length === 0, 'uncaught browser errors: ' + errors.join('; '));
 $('config-panel').open = false;
 document.querySelector('.fault-tools').open = false;
 document.activeElement?.blur();
-return innerWidth + 'px: stepping, docs, editing, IRQ listing/stacks, timer, history, hex/ASCII, config, page/fault controls, no overflow';
+return innerWidth + 'px: stepping, docs, editing, IRQ listing/stacks, timer, history, hex/ASCII, config, page/fault controls, system presets and authority, no overflow';
 """
 
 let app = NSApplication.shared

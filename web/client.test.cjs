@@ -5,13 +5,12 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { join } = require('node:path');
 
-function loadCore() {
-  const html = fs.readFileSync(join(__dirname, 'index.html'), 'utf8');
+function loadCore(html = fs.readFileSync(join(__dirname, 'index.html'), 'utf8')) {
   const script = html.match(/<script>([\s\S]*?)<\/script>/)[1];
   const ctx = vm.createContext({ AbortSignal, setTimeout, clearTimeout });
   // Do not mount the DOM in the test runner. Parse the entire inline script.
   vm.runInContext(script, ctx);
-  return vm.runInContext('({ examples, createDebugger, breakpointMap, compileInput, compileConfig, bitViews, localValue, describeFunction, memoryByte, liveInputs, editValue })', ctx);
+  return vm.runInContext('({ probeExample, examples, createDebugger, breakpointMap, compileInput, compileConfig, bitViews, localValue, describeFunction, memoryByte, liveInputs, editValue })', ctx);
 }
 const plain = value => JSON.parse(JSON.stringify(value));
 
@@ -205,6 +204,51 @@ test('stale servers cannot silently omit the instruction reference', async () =>
   assert.equal(model.view.program, null);
 });
 
+test('old servers give actionable guidance without masking other compiler errors', async () => {
+  for (const system of ['domain', 'denied', undefined]) {
+    const { model, requests } = harness(loadCore().createDebugger);
+    const compile = model.compile({ ...input, system });
+    requests[0].reject(new Error('unsupported module section'));
+    await compile;
+    assert.match(model.view.error, /unsupported module section/);
+    assert.equal(/restart/i.test(model.view.error), !!system);
+    assert.equal(model.view.program, null);
+  }
+});
+
+test('system sessions cannot request portable verification, even after reset', async () => {
+  for (const profile of ['domain', 'denied']) {
+    const { model, requests } = harness(loadCore().createDebugger);
+    const ready = { ...state('ready'), system: { profile, launch: '18446744073709551615', domain: null } };
+    const compile = model.compile({ ...input, system: profile, args: ['$launch'] });
+    requests[0].resolve({ id: 'system', state: ready });
+    await compile;
+    assert.equal(model.view.program?.id, 'system');
+    const check = model.verify();
+    assert.equal(requests.length, 1);
+    await check;
+    const reset = model.step('reset');
+    requests[1].resolve(ready);
+    await reset;
+    const checkAfterReset = model.verify();
+    assert.equal(requests.length, 2);
+    await checkAfterReset;
+  }
+});
+
+test('a compile response cannot silently replace or ignore the requested system preset', async () => {
+  for (const [requested, actual] of [['domain', undefined], ['denied', 'domain'], [undefined, 'domain']]) {
+    const { model, requests } = harness(loadCore().createDebugger);
+    const compile = model.compile({ ...input, system: requested });
+    const reply = session();
+    if (actual) reply.state.system = { profile: actual, launch: '17', domain: null };
+    requests[0].resolve(reply);
+    await compile;
+    assert.equal(model.view.program, null);
+    assert.match(model.view.error, /system preset/i);
+  }
+});
+
 test('run continues on budget and pauses at a chunk boundary without dropping state', async () => {
   const { model, requests, scheduled } = harness(loadCore().createDebugger);
   const compile = model.compile(input);
@@ -327,4 +371,96 @@ test('argument strings survive with full precision and empty elements are reject
   });
   assert.deepEqual(plain(compileInput('rust', 'code', true, 'run', ' ').args), []);
   assert.throws(() => compileInput('rust', 'code', false, 'run', '1,,3'), /empty/i);
+});
+
+test('lesson picker loads the tested sources and only named permission profiles', () => {
+  const { examples, compileInput } = loadCore();
+  for (const [key, file] of Object.entries({ watBird:'birdsong.wat', rustRotate:'rotate.rs', watTail:'tail-sum.wat', watOverlap:'overlap.wat', watReplay:'domain.wat', watAuthority:'authority.wat', rustDrop:'drop.rs', watLifecycle:'lifecycle.wat' })) {
+    const sample = examples[key];
+    assert.ok(sample, key);
+    assert.equal(sample.source, fs.readFileSync(join(__dirname, '../examples', file), 'utf8'));
+    assert.equal(compileInput(sample.language, sample.source, false, 'run', sample.args, sample.system).system, sample.system);
+  }
+  assert.equal(compileInput('wat', 'source', false, 'run', '', 'probe').system, 'probe');
+});
+
+test('compile sends only named system presets and preserves the launch token', () => {
+  const { compileInput } = loadCore();
+  assert.equal(Object.hasOwn(compileInput('wat', 'code', false, 'run', '1', ''), 'system'), false);
+  for (const system of ['domain', 'denied']) {
+    assert.deepEqual(plain(compileInput('wat', 'code', false, 'run', '$launch', system)), {
+      language: 'wat', source: 'code', optimized: false, entry: 'run', args: ['$launch'], system
+    });
+  }
+  assert.throws(() => compileInput('wat', 'code', false, 'run', '$launch', 'all'), /system preset/i);
+});
+
+// Optional live check: C1_LAB_BIN=target/debug/c1-lab node --test web/client.test.cjs
+test('the bundled system examples run under both lab policies', {
+  skip: !process.env.C1_LAB_BIN,
+}, async t => {
+  const { once } = require('node:events');
+  const { spawn } = require('node:child_process');
+  const { createInterface } = require('node:readline');
+  const binary = process.env.C1_LAB_BIN;
+  fs.accessSync(binary, fs.constants.X_OK);
+  const server = spawn(binary, ['serve', '0'], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => server.kill());
+  const lines = createInterface({ input: server.stdout });
+  const [origin] = await once(lines, 'line', { signal: AbortSignal.timeout(5000) });
+  const post = async (body, expectedStatus = 200) => {
+    const response = await fetch(`${origin}/api`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-C1': '1', Origin: origin },
+      body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+    });
+    const data = await response.json();
+    assert.equal(response.status, expectedStatus, JSON.stringify(data));
+    return data;
+  };
+  const served = await (await fetch(origin)).text();
+  assert.equal(served === fs.readFileSync(join(__dirname, 'index.html'), 'utf8'), true, 'rebuild the binary after editing the UI');
+  const { examples, compileInput, probeExample } = loadCore(served);
+  const run = async sample => {
+    const input = compileInput(sample.language, sample.source, false, 'run', sample.args, sample.system);
+    const { id } = await post({ action: 'compile', ...input });
+    return post({ action: 'step', mode: 'run', id });
+  };
+  const rows = await post({ action: 'imports' });
+  assert.equal(new Set(rows.map(row => row.word)).size, 26);
+  for (const row of rows) {
+    const sample = probeExample(row);
+    assert.equal(sample.system, 'probe');
+    const done = await run(sample);
+    assert.deepEqual(done.results, row.results === 'i64 i32' ? ['0','1'] : [row.results === 'i64' ? '0' : '1'], row.name);
+  }
+  for (const [key, expected] of Object.entries({watBird:['13'], rustRotate:['40'], watTail:['21'], watOverlap:['4'], watAuthority:['0','0','0','1'], rustDrop:['0'], watLifecycle:['1','0','0','1']})) {
+    assert.deepEqual((await run(examples[key])).results, expected, key);
+  }
+  const replay = await run(examples.watReplay);
+  assert.deepEqual(replay.results, [replay.system.domain,'0','0','1']);
+  for (const example of [examples.rustDomain, examples.watDomainDenied]) {
+    const { language, source, args } = example;
+    // A numeric argument checks import rejection, not rejection of $launch when off.
+    const off = await post({ action: 'compile', ...compileInput(language, source, false, 'run', '1') }, 400);
+    assert.match(off.error, /import/i);
+    for (const profile of ['domain', 'denied']) {
+      const { id, state: ready, wasm, isa, docs } = await post({
+        action: 'compile', ...compileInput(language, source, false, 'run', args, profile),
+      });
+      assert.equal(ready.system.profile, profile);
+      assert.match(ready.system.launch, /^\d+$/);
+      assert.equal(ready.system.domain, null);
+      assert.ok(wasm.some(row => docs[row.doc]) && isa.some(row => docs[row.doc]), 'instruction help remains available');
+      const step = (mode, revision) => post({ action: 'step', id, mode, revision });
+      const done = await step('run', ready.revision);
+      assert.equal(done.stop, 'done', JSON.stringify(done));
+      if (profile === 'domain') assert.match(done.system.domain, /^[1-9]\d*$/);
+      else assert.equal(done.system.domain, null);
+      const results = [done.system.domain ?? '0'];
+      if (language === 'wat') results.push(profile === 'domain' ? '0' : '1');
+      assert.deepEqual(done.results, results);
+      assert.equal((await post({ action: 'verify', id, revision: done.revision })).status, 'unavailable');
+      assert.equal((await step('reset', done.revision)).system.domain, null);
+    }
+  }
 });

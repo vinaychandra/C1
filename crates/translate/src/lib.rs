@@ -4,6 +4,11 @@
 //! a different set of extensions. The translator validates the module before emitting
 //! code and checks the finished [`Image`] before returning it. It never runs the guest.
 //!
+//! For ordinary guest imports, [`link::translate_linked`] binds a single stateless
+//! provider. [`translate_with_system_imports`] instead allows specific checked
+//! requests. Neither path lets an input module grant itself authority.
+//! The [`relaxed`] experiment is separate from Draft 2 admission.
+//!
 //! For example, integer division can use a `DIV` instruction or call a private
 //! function that uses shifts and subtraction. Both point back to the same Wasm
 //! operation. Only the second needs an extra call frame, and the debugger can step
@@ -27,10 +32,14 @@ mod bulk;
 mod control;
 mod division;
 mod indirect;
+pub mod link;
+pub mod relaxed;
 mod resources;
 mod soft_float;
+mod system;
 use anyhow::{Result, bail, ensure};
 use c1_isa::{Function, Image, Signature, Ty, WasmOp};
+pub use system::{SYSTEM_IMPORTS, SystemImport};
 use wasmparser::{Operator, Parser, Payload, ValType, ValidPayload, Validator};
 
 /// Map supported scalar and nullable reference types to C1 signature slots.
@@ -119,6 +128,10 @@ fn text(op: &Operator<'_>) -> String {
         Operator::CallIndirect {
             type_index,
             table_index,
+        }
+        | Operator::ReturnCallIndirect {
+            type_index,
+            table_index,
         } => format!("{name} table={table_index} type={type_index}"),
         Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
             format!("{name} {relative_depth}")
@@ -148,7 +161,13 @@ fn text(op: &Operator<'_>) -> String {
         Operator::MemoryInit { mem, data_index } => format!("{name} {mem} {data_index}"),
         Operator::TableGet { table }
         | Operator::TableSet { table }
+        | Operator::TableGrow { table }
+        | Operator::TableFill { table }
         | Operator::TableSize { table } => format!("{name} {table}"),
+        Operator::TableCopy {
+            dst_table,
+            src_table,
+        } => format!("{name} {dst_table} {src_table}"),
         Operator::RefNull { hty } => format!(
             "{name} {}",
             if *hty == wasmparser::HeapType::FUNC {
@@ -267,11 +286,38 @@ pub fn translate(bytes: &[u8]) -> Result<Image> {
 /// - Without `BULK`, helpers implement fill and copy on private memory. The host
 ///   must provide stable RAM with no aliases, even within a single memory.
 /// - Without `FP`, helpers implement sign operations, comparisons, min/max,
-///   integral rounding and float-to-integer conversions. Other arithmetic and
-///   conversions still require `FP`.
+///   integral rounding and conversions between integers and floats in both
+///   directions. Floating-point arithmetic and precision changes still need `FP`.
 ///
 /// Each helper call needs space on both the operand and control stacks.
 pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
+    translate_impl(bytes, target, &[])
+}
+
+/// Translate direct `c1` function imports explicitly approved by exact field name.
+///
+/// Names and Wasm signatures must match the fixed checked ABI; approval never
+/// chooses an opcode or grants runtime authority. The platform still checks each
+/// request. `domain_create(i64) -> i64` discards status (refusal returns null).
+/// Default translation continues to reject all imports.
+///
+/// All checked forms in DRAFT2-ISA §6.3 use the effect's lower_snake_case name
+/// (`auth_grant`, `image_seal`, `context_create`, etc.). Their arguments follow
+/// the specification's deepest-first order: references and counts are `i64`,
+/// selectors/rights are `i32`; status is the topmost `i32` result. The full
+/// creation ABI is `domain_create_checked(i64) -> (i64, i32)`. Only the
+/// `domain_create` convenience form hides status. There is no dynamic opcode ABI.
+///
+/// Imported functions cannot be reexported, referenced, tabled or tail-called.
+/// Modules containing system imports cannot have a start function or indirect
+/// calls (including unreachable ones). Local direct calls and tail calls retain
+/// their original indices. Import descriptors point to traps, not entry wrappers.
+pub fn translate_with_system_imports(bytes: &[u8], target: u64, allowed: &[&str]) -> Result<Image> {
+    translate_impl(bytes, target, allowed)
+}
+
+/// Shared validation and emission path; an empty import policy grants nothing.
+fn translate_impl(bytes: &[u8], target: u64, allowed: &[&str]) -> Result<Image> {
     ensure!(
         target & !c1_isa::DEFAULT_FEATURES == 0,
         "unknown target features"
@@ -297,6 +343,7 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     let mut validator = Validator::new_with_features(features);
     let mut e = Emitter::default();
     let mut bulk_helpers = bulk::Helpers::default();
+    let mut table_helpers = resources::TableHelpers::default();
     let mut division_helpers = division::Helpers::default();
     let mut fp_helpers = soft_float::Helpers::default();
     let mut indirect_calls = indirect::Dispatch::default();
@@ -304,10 +351,12 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     let mut globals = Vec::new();
     let mut names = std::collections::BTreeMap::new();
     let mut next_function = 0;
+    let mut system_imports = Vec::new();
     let mut signature_slots = 0usize;
     for payload in Parser::new(0).parse_all(bytes) {
         let payload = payload?;
         let validated = validator.payload(&payload)?;
+        system::check_section(&payload, system_imports.len())?;
         if resources::section(&mut e, &payload, &mut globals)? {
             continue;
         }
@@ -326,8 +375,36 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                     });
                 }
             }
+            Payload::ImportSection(reader) => {
+                for import in reader.into_imports() {
+                    let import = import?;
+                    let abi = system::admit(&import, &types, allowed)?;
+                    ensure!(
+                        system_imports.len() < 100_000,
+                        "import count limit exceeded"
+                    );
+                    let sig = abi.signature();
+                    signature_slots += sig.params.len() + sig.results.len();
+                    ensure!(
+                        signature_slots <= 1_000_000,
+                        "function signature slot limit exceeded"
+                    );
+                    let entry = e.image.words.len() as u64 * 4;
+                    e.emit(0x1e000000); // An import slot traps rather than becoming callable.
+                    e.image.functions.push(Function {
+                        entry,
+                        sig,
+                        ..Function::default()
+                    });
+                    system_imports.push(abi);
+                }
+                next_function = system_imports.len();
+            }
             Payload::FunctionSection(reader) => {
-                ensure!(reader.count() <= 100_000, "function count limit exceeded");
+                ensure!(
+                    system_imports.len() + reader.count() as usize <= 100_000,
+                    "function count limit exceeded"
+                );
                 for t in reader {
                     let sig = &types[t? as usize];
                     signature_slots += sig.params.len() + sig.results.len();
@@ -346,6 +423,8 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                     let x = x?;
                     if x.kind == wasmparser::ExternalKind::Func {
                         e.image.exports.insert(x.name.into(), x.index as usize);
+                    } else if x.kind == wasmparser::ExternalKind::Table {
+                        table_helpers.table_export(x.index);
                     } else if target & c1_isa::BULK == 0
                         && x.kind == wasmparser::ExternalKind::Memory
                     {
@@ -375,7 +454,9 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                 while !scan.eof() {
                     scratch_needed |= matches!(
                         scan.read()?,
-                        Operator::BrTable { .. } | Operator::CallIndirect { .. }
+                        Operator::BrTable { .. }
+                            | Operator::CallIndirect { .. }
+                            | Operator::ReturnCallIndirect { .. }
                     );
                 }
                 let scratch = e.image.functions[f].sig.params.len() as u32 + locals;
@@ -400,6 +481,7 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                     );
                     let offset = usize::try_from(reader.original_position())?;
                     let op = reader.read()?;
+                    system::check_operator(&op, system_imports.len())?;
                     let height = fv.operand_stack_height();
                     fv.op(offset as u64, &op)?;
                     e.origin = Some(e.image.wasm.len());
@@ -415,19 +497,37 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                     if let Operator::CallIndirect {
                         type_index,
                         table_index,
+                    }
+                    | Operator::ReturnCallIndirect {
+                        type_index,
+                        table_index,
                     } = op
                     {
                         if control.live {
-                            control.live = indirect_calls.lower(
-                                &mut e,
-                                validated_types.as_ref(),
-                                type_index,
-                                table_index,
-                                scratch,
-                            )?;
+                            let tail = matches!(op, Operator::ReturnCallIndirect { .. });
+                            let types = validated_types.as_ref();
+                            let has_target = if tail {
+                                indirect_calls.lower_tail(
+                                    &mut e,
+                                    types,
+                                    type_index,
+                                    table_index,
+                                    scratch,
+                                    height,
+                                )?
+                            } else {
+                                indirect_calls.lower(
+                                    &mut e,
+                                    types,
+                                    type_index,
+                                    table_index,
+                                    scratch,
+                                )?
+                            };
+                            control.live = !tail && has_target;
                             // The lookup duplicates the index. Comparisons, if
                             // present, also push a handle and its expected value.
-                            let extra = 1 + u32::from(control.live);
+                            let extra = 1 + u32::from(has_target);
                             let function = &mut e.image.functions[f];
                             function.peak = function.peak.max(height + extra);
                             if control.live {
@@ -448,6 +548,9 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                     if target & c1_isa::BULK == 0 && bulk_helpers.lower(&mut e, &op)? {
                         continue;
                     }
+                    if table_helpers.lower(&mut e, &op)? {
+                        continue;
+                    }
                     if resources::lower(&mut e, &op, bytes, offset, &globals)? {
                         continue;
                     }
@@ -466,7 +569,16 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                             e.index(0x22, 0x32, local_index as u64)
                         }
                         Operator::Call { function_index } => {
-                            e.index(0x18, 0x1c, function_index as u64)
+                            if let Some(abi) = system_imports.get(function_index as usize) {
+                                abi.lower(&mut e);
+                                if !e.dead {
+                                    e.image.functions[f].peak = e.image.functions[f].peak.max(
+                                        fv.operand_stack_height() + u32::from(abi.drops_status()),
+                                    );
+                                }
+                            } else {
+                                e.index(0x18, 0x1c, function_index as u64)
+                            }
                         }
                         Operator::Drop => {
                             e.emit(0x02000001);
@@ -554,6 +666,7 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     division_helpers.finish(&mut e)?;
     bulk_helpers.finish(&mut e)?;
     fp_helpers.finish(&mut e)?;
+    table_helpers.finish(&mut e)?;
     e.finish()
 }
 

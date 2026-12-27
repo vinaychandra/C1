@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="A short illustrated introduction to C1: a protected stack machine for translated WebAssembly, and the laboratory that tests it.">
+<title>Inside C1 · A short guide to a WebAssembly processor</title>
+<style>
+:root{color-scheme:light dark;--bg:#fafaf6;--text:#162827;--link:#176151;--line:#cbd6d1;--minor:#52615f;--hover:#ebf2e8}
+@media(prefers-color-scheme:dark){:root{--bg:#111719;--text:#edf3ed;--link:#d4ee91;--line:#354247;--minor:#a9bab9;--hover:#212c30}}
+*{box-sizing:border-box}html{scroll-padding-top:1.5rem}body{margin:0;background:var(--bg);color:var(--text);font:17px/1.65 'Avenir Next','Segoe UI',sans-serif}main{max-width:53rem;margin:auto;padding:clamp(1.3rem,5vw,4.5rem) 6%}h1,h2{font-weight:normal;font-family:Georgia,'Times New Roman',serif;letter-spacing:-.035em;text-wrap:balance}h1{font-size:clamp(2.7rem,7vw,4.3rem);line-height:1.04;margin:.35em 0 .5em;max-width:13ch}h2{font-size:clamp(1.7rem,4vw,2.2rem);line-height:1.18;margin:.35em 0 .8em}p{max-width:66ch;margin:.9em 0;text-wrap:pretty}.eyebrow,.number,figcaption,footer,.back{font-size:.85rem;color:var(--minor)}.eyebrow,.number{font-family:ui-monospace,'SF Mono',monospace;letter-spacing:.09em;text-transform:uppercase}.deck{font:1.35rem/1.5 Georgia,serif;max-width:43ch}.edition{color:var(--minor);font-size:.9rem}a{color:var(--link);text-underline-offset:.22em}a:hover{background:var(--hover)}a:focus-visible{outline:2px solid var(--link);outline-offset:4px;background:var(--hover)}.skip{position:absolute;left:1rem;top:-5rem;background:var(--bg);padding:.6rem}.skip:focus{top:1rem}nav{margin:2.5rem 0 3.4rem}nav h2{font-size:1.4rem}nav ol{list-style:none;padding:0;margin:0;counter-reset:contents}nav li{counter-increment:contents;border-top:1px solid var(--line)}nav li:last-child{border-bottom:1px solid var(--line)}nav a{display:grid;grid-template-columns:2.6rem 1fr;align-items:center;min-height:44px;padding:.45rem 0;text-decoration:none}nav a:before{content:counter(contents,decimal-leading-zero);font:.8rem ui-monospace,'SF Mono',monospace;color:var(--minor)}section{margin-top:3.5rem;scroll-margin-top:1rem}.number{margin-bottom:.5rem}code{font:.88em/1.5 ui-monospace,'SF Mono',monospace;overflow-wrap:anywhere}figure{margin:1.6rem 0;padding:1.1rem 0;border-top:1px solid var(--line);border-bottom:1px solid var(--line)}figcaption{line-height:1.5;margin-top:.85rem}table{border-collapse:collapse;width:100%;font-size:.94rem;line-height:1.5}th,td{padding:.55rem .7rem .55rem 0;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}th{font-weight:600}tbody tr:last-child td{border-bottom:0}.flow{display:grid;grid-template-columns:1fr 1fr;gap:1.4rem}.flow h3{font:normal 1.15rem Georgia,serif;margin:0 0 .8rem}.flow ol{list-style:none;margin:0;padding:0}.flow li{padding:.5rem 0;border-top:1px solid var(--line)}.flow li+li:before{content:'↓';display:block;color:var(--link);margin-bottom:.3rem}.flow strong{font-weight:600}.back{display:inline-flex;align-items:center;min-height:44px;margin-top:.4rem}footer{margin-top:3rem;border-top:1px solid var(--line);padding-top:1rem;line-height:1.65}footer h2{font-size:1.25rem;color:var(--text)}@media(max-width:560px){main{padding:2rem 6%}body{font-size:16px}.flow{grid-template-columns:1fr;gap:1.5rem}table{font-size:.85rem}th,td{padding-right:.4rem}section{margin-top:2.6rem}}
+@media print {
+  @page { size: 180mm 260mm; margin: 18mm 17mm 19mm; @bottom-right { content: counter(page); color: #52615f; font: 10pt Georgia, serif } }
+  :root { color-scheme:light; --bg:#fff; --text:#162827; --link:#176151; --minor:#465452; --line:#b7c2bd }
+  body { font-size:12pt; line-height:1.5 }
+  main { max-width:none; padding:0 }
+  h1 { font-size:38pt }
+  h2 { font-size:24pt }
+  nav { margin:1.5rem 0 }
+  nav a { min-height:0; padding:.27rem 0 }
+  section { break-before:page; margin-top:0 }
+  h2,.number { break-after:avoid }
+  figure { break-inside:avoid; margin:1rem 0; padding:.75rem 0 }
+  p { orphans:3; widows:3 }
+  a { text-decoration:none }
+  .skip,.back { display:none }
+  .eyebrow,.number,figcaption,footer,.edition { font-size:11pt }
+  .flow { grid-template-columns:1fr 1fr; line-height:1.35 }
+  .flow h3,.flow ol,.flow li { margin-block:.35em }
+  table { font-size:11.5pt }
+  footer { margin-top:1.5rem; padding-top:.5rem }
+  footer h2 { font-size:15pt }
+}
+</style>
+</head>
+<body>
+<a class="skip" href="#chapters">Skip contents and begin reading</a>
+<main id="top">
+<header>
+<p class="eyebrow">A short guide to a WebAssembly processor</p>
+<h1>Inside C1</h1>
+<p class="deck">Why does skipping an addition take more work than doing it?</p>
+<p class="edition">Nine chapters · Draft 2 · Candidate design</p>
+<p>C1 is a processor design for programs written in languages like Rust and compiled to WebAssembly (Wasm). Our first program is only a few lines long. Follow it through the machine and you’ll see what the translator can decide in advance, and what the processor has to check for itself.</p>
+</header>
+<nav aria-label="Contents" id="contents">
+<h2>Contents</h2>
+<ol>
+<li><a href="#translation">Begin with a branch</a></li>
+<li><a href="#instructions">A processor without a divider</a></li>
+<li><a href="#calls">Two stacks, one ordinary call</a></li>
+<li><a href="#identity">Before the first instruction</a></li>
+<li><a href="#authority">Who may create a domain?</a></li>
+<li><a href="#memory">Memory has an owner</a></li>
+<li><a href="#ipc">The price of lending a page</a></li>
+<li><a href="#interrupts">The right place to resume</a></li>
+<li><a href="#evidence">When the right answer is wrong</a></li>
+</ol>
+</nav>
+<article id="chapters" aria-label="The C1 mini-book">
+<section id="translation" aria-labelledby="h-translation">
+<p class="number">01 / Translation</p><h2 id="h-translation">Begin with a branch</h2>
+<p>Put <code>5</code> and <code>7</code> on a stack. Now choose: add them and return <code>12</code>, or skip the addition and return <code>7</code>. In the simulator, skipping takes eight instructions. Adding takes six.</p>
+<p>The difference comes from a rule in Wasm. This block promises one result. Addition turns two numbers into one, so the stack is ready. If we take the early exit, the machine still has to remove the <code>5</code> buried under the <code>7</code>.</p>
+<p>A trusted translator checks the Wasm program and turns it into C1 instructions. Here’s what it emits for the conditional branch, <code>br_if</code>. The input sits on top of the two numbers. Zero means add.</p>
+<figure>
+<table>
+<caption class="eyebrow">One branch, two paths</caption>
+<thead><tr><th scope="col">C1 address</th><th scope="col">Instruction</th><th scope="col">Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>0x0c</code></td><td><code>jz 0x1c</code></td><td>Pop condition; zero skips cleanup.</td></tr>
+<tr><td><code>0x10</code></td><td><code>stack.move 2, 1, 1</code></td><td>Copy 7 over 5.</td></tr>
+<tr><td><code>0x14</code></td><td><code>drop 1</code></td><td>Discard the extra slot.</td></tr>
+<tr><td><code>0x18</code></td><td><code>jmp 0x20</code></td><td>Jump to the return instruction.</td></tr>
+</tbody>
+</table>
+<figcaption>Figure 1. All four instructions come from the branch at Wasm byte offset <code>0x2a</code>. On the early exit, the two working values change like this: <code>[5, 7] → [7, 7] → [7]</code>.</figcaption>
+</figure>
+<p>A Wasm step in the debugger follows the whole branch. A C1 step lets you pause halfway through, while both copies of <code>7</code> are still on the stack. The counts tell us how many instructions ran, not how many clock cycles a chip would need.</p>
+</section>
+<section id="instructions" aria-labelledby="h-instructions">
+<p class="number">02 / Instructions</p><h2 id="h-instructions">A processor without a divider</h2>
+<p>Where does <code>i32.add</code> find its numbers? On top of the stack. The instruction needn’t name two input registers and a destination. It takes two values and leaves their sum where the next instruction can find it.</p>
+<p>C1 uses eight-byte slots. The instruction tells the processor how to read the bits. A 32-bit addition wraps at 32 bits even though the slot has room for a carry. Each instruction takes four bytes. Large constants live in separate read-only records.</p>
+<p>Division poses a different question. Must every chip have a divider? A program should get the same quotient, or the same divide-by-zero trap, on a chip without one. The translator can substitute a routine that uses shifts and subtraction. It runs with the program’s own permissions, so no outside handler needs to see the numbers.</p>
+<p>This saves hardware at the cost of more steps and stack space. C1 makes native floating-point arithmetic and bulk memory operations optional too. The simulator has software alternatives for some of these operations and rejects cases it cannot implement.</p>
+</section>
+<section id="calls" aria-labelledby="h-calls">
+<p class="number">03 / Calls</p><h2 id="h-calls">Two stacks, one ordinary call</h2>
+<p>Call <code>double(7)</code>. The <strong>operand stack</strong> already holds the argument. The new function uses that same slot as its first local. When it returns, <code>14</code> takes the place of <code>7</code>.</p>
+<p>The <strong>control stack</strong> keeps the information needed to get home: the return address, the caller’s frame pointer and the identity of the module instance to restore. A guest store through a bad pointer cannot reach either stack. It can only reach the program’s ordinary byte array, called linear memory.</p>
+<p>Before entering a function, the processor checks both stacks. The translator has worked out how many locals and temporary values this call can need. If there isn’t enough room, the call stops with its arguments intact. Recursion still needs a fresh check at each call.</p>
+<p>When the last thing a function does is return another function’s answer, a <em>tail call</em> can reuse the return record. Even an indirect tail call picks its target only once. If an interrupt arrives halfway through moving the arguments, changing the function table cannot redirect the call.</p>
+</section>
+<section id="identity" aria-labelledby="h-identity">
+<p class="number">04 / Identity &amp; boot</p><h2 id="h-identity">Before the first instruction</h2>
+<p>Suppose a program imports a function called <code>send</code>. Two providers accept the same arguments. One sends your message to the intended recipient. The other sends it somewhere else. Checking the signature alone cannot tell them apart.</p>
+<p>Admission checks the package, the provider and the conditions the owner approved. Sealing keeps the resulting instructions and their supporting records immutable. An update can select a new provider for future calls. A function already running must still be able to return through the old code.</p>
+<p>At boot, a trusted starting point supplies the first context: a place to begin, two usable stacks and access to the memory needed for startup. A list of physical addresses would say where the memory is, but not who may use it.</p>
+<p>That first decision needn’t fix the list of applications forever. An approved translator can run in isolation after boot, even offline. An unknown program can start with fresh, private resources and no management powers. It cannot claim an existing program’s identity by using its name.</p>
+</section>
+<section id="authority" aria-labelledby="h-authority">
+<p class="number">05 / Authority</p><h2 id="h-authority">Who may create a domain?</h2>
+<p>A <strong>domain</strong> is a boundary around code, data and permissions. A <strong>context</strong> is one execution inside it. The scheduler can decide when a context runs. If it could also choose where a stopped password manager resumed, it could skip the password check.</p>
+<figure>
+<div class="flow">
+<div><h3>Before the program runs</h3><ol><li><strong>Translate</strong><br>Check the requested import and its signature.</li><li><strong>Seal</strong><br>Protect the code and its allowed entry points.</li><li><strong>Prepare</strong><br>Approve an exact child program, entry and arguments.</li></ol></div>
+<div><h3>When it asks for a child</h3><ol><li><strong>Identify</strong><br>Which domain made the request?</li><li><strong>Check</strong><br>Can it still use this particular launch?</li><li><strong>Decide</strong><br>Create a suspended child or refuse the request.</li></ol></div>
+</div>
+<figcaption>Figure 2. The import allows the program to ask. The running domain needs permission to act.</figcaption>
+</figure>
+<p>Try the same <code>DOMAIN.CREATE</code> instruction twice with a one-use launch. The first call returns a new domain and status <code>0</code>. The second returns no domain and status <code>1</code>. The instruction hasn’t changed. The launch has been spent.</p>
+<p>While one context sleeps, another in the same domain can give up the power to create children. Waking the first must not restore that power. The processor checks again at creation.</p>
+</section>
+<section id="memory" aria-labelledby="h-memory">
+<p class="number">06 / Ownership</p><h2 id="h-memory">Memory has an owner</h2>
+<p>Two programs can both read byte <code>16</code> of memory <code>0</code> and get different answers. Each module instance has its own list of memories. The number <code>0</code> picks the first entry on that list, not a fixed place in RAM.</p>
+<p>Now let the kernel point both entries at the same physical page. Both reads might be within bounds and yet one program would see the other’s data. C1 checks ownership when it installs a mapping. The kernel may propose a page, but it cannot make a private page public just by listing it twice.</p>
+<p>An owner can give a page back without shrinking its address space. A later access to the hole fails. If the owner obtains backing there again, it sees a cleared page. Old addresses have not moved, but the old contents are gone.</p>
+<p>If the owner hasn’t agreed to give up its memory, a manager with the right authority must end the domain permanently before reclaiming it. Pausing it isn’t enough. Outstanding accesses must finish or be cancelled, and the bytes must be cleared before another owner gets them.</p>
+</section>
+<section id="ipc" aria-labelledby="h-ipc">
+<p class="number">07 / Communication</p><h2 id="h-ipc">The price of lending a page</h2>
+<p>You want to send a 40-byte message without copying it. C1 lets you lend a whole 64 KiB page. If the next object on that page is a private key, read access to the message would also expose the key. For this message, copying may be the better choice.</p>
+<p>For a large buffer, set aside dedicated pages. The owner issues a grant and the receiver maps those pages into a reserved part of its address space called a window. Both can now use ordinary loads and stores, subject to the grant’s rights.</p>
+<p>Delegation may narrow rights and range, but retains the original grant’s lifetime. Successful owner revocation ends derived access and resolves outstanding uses. A revoked window slot remains inaccessible until the receiver explicitly releases it; silently replacing it would turn an old offset into access to a new message.</p>
+<p>Sharing bytes also means agreeing on when they’re ready. Two workers can name the same atomic word at different addresses. Software matches a wait and a notification by the underlying memory object and offset. If the owner revokes a grant first, that waiter must not use up a notification meant for a worker who still has access.</p>
+</section>
+<section id="interrupts" aria-labelledby="h-interrupts">
+<p class="number">08 / Interruption &amp; failure</p><h2 id="h-interrupts">The right place to resume</h2>
+<p>Interrupt the branch in chapter one just after the move. There are two copies of <code>7</code>. The next instruction is <code>drop</code> at <code>0x14</code>. The timer handler runs on its own stacks, so even a worker with a full stack can be interrupted.</p>
+<p>The handler can finish servicing the timer and return to that exact pause. If another core already resumed the worker and stopped it again, that old return must fail. It’s the same worker, but a different pause.</p>
+<p>A fault belongs to the instruction that failed. A handler in the worker’s domain can read the fault report. If no live handler exists, the worker retires. The scheduler doesn’t get to read the private report instead.</p>
+<p>Consider a write to a device. The device might have accepted it just before the connection timed out. Retrying could send the same command twice. The machine must stop rather than guess.</p>
+<p>A stack shortage found before a call is different. If the platform supports extension, a handler can arrange more space and approve a retry. The scheduler can then resume the worker. None of that turns a Wasm trap, such as division by zero, into a recoverable call.</p>
+</section>
+<section id="evidence" aria-labelledby="h-evidence">
+<p class="number">09 / Evidence</p><h2 id="h-evidence">When the right answer is wrong</h2>
+<p>Suppose the timer handler mistakenly returns to <code>0x10</code> instead of <code>0x14</code>. The move runs twice. In our example it copies <code>7</code> over another <code>7</code>, and the program still returns the right answer.</p>
+<p>An independent Wasm engine can tell us that the answer should be <code>7</code>. It can’t tell us that the interrupt returned to the wrong instruction. For that we compare the saved address and stacks with the actual state at the moment the handler returns.</p>
+<p>C1 Lab shows Rust, Wasm and C1 side by side. All three views follow one simulated processor. You can edit its data and inject an interrupt. These are laboratory tools, not powers the design gives a production scheduler.</p>
+<p>C1 is still a candidate design. The simulator tests specific behaviors, not chip timing or concurrent caches. It models approval rather than authenticating real packages. A separate experiment translates a few relaxed vector instructions; they remain outside the Draft 2 profile.</p>
+<a class="back" href="#contents">↑ Return to contents</a>
+</section>
+</article>
+<footer>
+<h2>Where to look next</h2>
+<p>In the project, try <code>examples/branch.wat</code> and <code>examples/domain.wat</code>. The design rationale is in <code>DRAFT2.md</code>. The instruction contract and test scenarios are in <code>DRAFT2-ISA.md</code>.</p>
+</footer>
+</main>
+</body>
+</html>

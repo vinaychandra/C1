@@ -150,6 +150,8 @@ pub struct Image {
     pub required: u64,
     /// Software bulk helpers require private RAM without hidden physical aliases.
     pub requires_owned_memory: bool,
+    /// Scalar table loops require private backing without shared or hidden aliases.
+    pub requires_owned_table: bool,
     /// Source operations retained for debugging, never consulted for execution.
     pub wasm: Vec<WasmOp>,
     /// One entry per native word: an index into `wasm`, or `None` for synthetic code.

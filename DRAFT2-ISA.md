@@ -2,7 +2,7 @@
 
 **Closeout candidate C1 · ISA 1.0 target · boot interchange 2.0 · not frozen**
 
-This is the integrated execution contract through decision 13p. The architecture is a protected 64-bit stack machine executing sealed, fixed-width translations of validated WebAssembly. A conforming standalone system can admit new programs offline after boot. It need not implement a Wasm decoder in the CPU.
+This is the integrated execution contract through decision 13p. C1 is a general-purpose processor designed as a protected 64-bit stack machine executing sealed, fixed-width translations of validated WebAssembly. A conforming standalone system can admit new programs offline after boot. It need not implement a Wasm decoder in the CPU.
 
 **Reading key.** “Must” specifies an observable requirement. **System** means trusted software or platform provisioning can supply the behavior; it does not imply a new opcode. **Optional** facilities require compatible admission. **Candidate C1** integrates the proposed binary choices directly into the tables so they can be checked as one profile. The accepted behavior through 13p is unchanged. The new form assignments, stack signatures, status values, role restrictions, platform layouts and feature grouping are review proposals, not additional approved decisions. §9.3 indexes these choices. Nothing unassigned is executable by implication.
 
@@ -47,7 +47,7 @@ Reject unsupported modules before execution. The initial profile excludes SIMD i
 | Context | One domain for life, protected stacks and at most one current continuation |
 | Resource | Authoritative object and lifetime; a module-local index, physical address or reused identifier is not authority |
 
-The kernel may control availability, not read private contents, manufacture execution under another identity, substitute bindings or replay old state. This applies even to the initial system manager. Owner authorization is required for access by others. Preserve confidentiality and execution integrity across aliases, reset, outstanding operations and reuse. No guarantee of scheduling progress, immunity to denial of service, physical attack resistance, side-channel isolation, persistent-storage security or trusted user I/O is implied.
+The kernel may control availability. Others, including the kernel and initial system manager, need the owner's authorization to access a domain's private contents, including its code and memory. Neither manager may manufacture execution under another identity, substitute bindings or replay old state. Preserve confidentiality and execution integrity across aliases, reset, outstanding operations and reuse. No guarantee of scheduling progress, immunity to denial of service, physical attack resistance, side-channel isolation, persistent-storage security or trusted user I/O is implied.
 
 ### 1.3 Where checks belong
 
@@ -355,6 +355,8 @@ A checked transition uses the actual acting domain and current target lifetime. 
 | Retire domain | For forced retirement, check that the actor’s current protected management authority covers termination of the exact target domain lifetime at commitment. Reject stale targets and out-of-scope requests without changing the target. Order commitment against authority surrender, activation and provisioning. Irreversibly prevent future entry and resumption; apply §5.3 before reporting completion. Creation alone conveys no ongoing authority. Neither worker retirement nor reclamation establishes domain death. Termination grants no inspection rights. |
 
 The standalone platform supports approved offline translation of new supported Wasm in a dedicated protected domain. Pretranslated firmware and authenticated off-device builds remain valid. No boot-only application allowlist. Application requirements are minimum constraints; owner policy may narrow choices or decline launch, not silently widen the original contract.
+
+The device owner controls translator approval independently of the running kernel. The manufacturer may supply defaults but cannot reserve exclusive approval. The owner may choose a translator that enables inspection despite an app's restriction. A changed privacy contract requires a distinct application identity; it conveys no access to the original domain's private state (§§04b–04e of the decision log).
 
 ### 6.2 State machine
 

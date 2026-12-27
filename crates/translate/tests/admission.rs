@@ -128,7 +128,7 @@ fn unsupported_and_malformed_modules_never_publish_images() {
         "(module (type (struct (field i32))))",
         "(module (memory 1) (data \"x\") (func data.drop 0))",
         "(module (memory 1 1 shared) (func i32.const 0 i32.const 0 i64.const 0 memory.atomic.wait32 drop))",
-        "(module (table 1 funcref) (func i32.const 0 return_call_indirect))",
+        "(module (table 1 externref) (func i32.const 0 return_call_indirect))",
         "(module (table 1 externref) (func i32.const 0 call_indirect))",
         "(module (import \"env\" \"table\" (table 1 funcref)) (func i32.const 0 call_indirect))",
         "(module (import \"env\" \"f\" (func $f)) (table 1 funcref) (elem (i32.const 0) func $f) (func i32.const 0 call_indirect))",

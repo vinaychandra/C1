@@ -47,6 +47,8 @@ h1 { font-size: 21px; letter-spacing: -.025em; line-height: 1.2; }
 .field input:not([type='checkbox']) { font: 12px var(--mono); }
 #entry { width: 8ch; box-sizing: content-box; }
 #args { width: 15ch; box-sizing: content-box; }
+#system-policy, #system-status { padding: 0 12px 9px; overflow-wrap: anywhere; }
+#system-status { color: var(--signal); }
 input[type='checkbox'] { accent-color: var(--signal); min-height: auto; }
 .primary { background: var(--signal); color: #202916; border-color: var(--signal); }
 .primary:hover:not(:disabled) { background: #e3f9b8; }
@@ -188,8 +190,13 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
 .fault-tools summary { cursor: pointer; padding: 10px 12px; color: var(--muted); }
 #page-number { width: 10ch; }
 #page-state { padding: 0 12px 12px; max-height: 130px; overflow: auto; overflow-wrap: anywhere; }
-#config-panel { border-top: 1px solid var(--line); }
-#config-panel summary { cursor: pointer; padding: 8px 12px; font-size: 12px; color: var(--muted); }
+#config-panel, #imports-panel { border-top: 1px solid var(--line); }
+.controls summary { cursor: pointer; padding: 8px 12px; font-size: 12px; color: var(--muted); }
+.field select { min-width: 0; max-width: 100%; }
+#imports-panel summary { color: var(--blue); }
+#import-help { padding: 4px 12px 12px; overflow-wrap: anywhere; }
+#import-help code, #import-help .recommendation { color: var(--signal); }
+#import-help p { margin-top: 4px; font-size: 13px; }
 #config-panel input[type='number'] { width: 12ch; }
 #config-panel .tag { padding: 0 12px 10px; display: block; }
 @media (max-width: 930px) { .pane-note { display: none; } #activity { width: 100%; } }
@@ -222,12 +229,53 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
   <section class="controls" aria-label="Build and execution controls">
     <form class="bar" id="build">
       <label class="field">Input <select id="language"><option value="rust">Rust</option><option value="wat">WAT</option><option value="wasm">Wasm hex</option></select></label>
-      <label class="field">Example <select id="examples"><option value="">Choose…</option><option value="rustLoop">Rust · wrapping sum</option><option value="rustCall">Rust · function call</option><option value="watCall">WAT · function call</option><option value="watIndirect">WAT · indirect call</option><option value="watMemory">WAT · memory round-trip</option></select></label>
+      <label class="field">Example <select id="examples">
+        <option value="">Choose…</option>
+        <optgroup label="Getting started">
+          <option value="rustLoop">Rust · wrapping sum</option>
+          <option value="watBird">WAT · birdsong totals</option>
+          <option value="rustRotate">Rust · rotate bits</option>
+        </optgroup>
+        <optgroup label="Calls and memory">
+          <option value="rustCall">Rust · function call</option>
+          <option value="watCall">WAT · function call</option>
+          <option value="watIndirect">WAT · indirect call</option>
+          <option value="watTail">WAT · tail recursion</option>
+          <option value="watMemory">WAT · memory round-trip</option>
+          <option value="watOverlap">WAT · overlapping copy</option>
+        </optgroup>
+        <optgroup label="C1 system imports">
+          <option value="rustDomain">Rust · create a domain</option>
+          <option value="watDomainDenied">WAT · domain create denied</option>
+          <option value="watReplay">WAT · reuse a launch</option>
+          <option value="rustDrop">Rust · give up creation</option>
+          <option value="watAuthority">WAT · grant then drop</option>
+          <option value="watLifecycle">WAT · retire and release</option>
+        </optgroup>
+      </select></label>
       <label class="field">Entry <input id="entry" value="run" spellcheck="false" autocomplete="off" required></label>
       <label class="field">Args <input id="args" value="8" placeholder="e.g. 8, -2" spellcheck="false" autocomplete="off"></label>
+      <label class="field">C1 system imports <select id="system" aria-describedby="system-policy">
+        <option value="">Off</option>
+        <option value="domain">Domain create</option>
+        <option value="denied">Domain create denied</option>
+        <option value="authority">Grant &amp; drop</option>
+        <option value="lifecycle">Retire &amp; release</option>
+        <option value="probe">Probe · no powers</option>
+      </select></label>
       <label class="field"><input id="optimized" type="checkbox"> Optimize</label>
       <button type="submit" class="primary" id="compile">Compile</button>
     </form>
+    <p class="tag" id="system-policy">Off · Translation rejects C1 system imports.</p>
+    <p class="tag" id="system-status" role="status" hidden></p>
+    <details id="imports-panel"><summary>Browse C1 system imports · signatures &amp; examples</summary>
+      <div class="bar">
+        <label class="field">Import <select id="import-name" disabled></select></label>
+        <button type="button" id="probe" disabled>Load WAT probe</button>
+        <span class="tag">Replaces the editor. No management powers are granted.</span>
+      </div>
+      <div id="import-help" aria-live="polite"></div>
+    </details>
     <details id="config-panel"><summary>Compile configuration · features &amp; machine limits</summary>
       <div class="bar">
         <label class="field"><input id="feature-div" type="checkbox" checked> DIV</label>
@@ -245,8 +293,9 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
         <button type="button" id="reset" data-step="reset">Reset</button>
         <button type="button" id="back">← Step back</button>
         <span id="replay-limit" class="tag" hidden>History full · reset to record again</span>
-        <button type="button" id="verify">Verify</button>
+        <button type="button" id="verify" aria-describedby="comparison-scope">Verify</button>
       </div>
+      <span id="system-verify" class="tag" hidden></span>
       <a class="jump" id="jump-stacks" href="#machine-deck" hidden>Stacks &amp; events ↓</a>
       <a class="jump" href="#inspector-heading">Inspect data ↓</a>
       <span class="tag" id="guide">Hover an instruction or value to inspect it</span>
@@ -405,6 +454,130 @@ pub fn run(n: i32) -> i32 {
     i32.const 16
     i32.load))
 ` },
+  rustDomain: { language: 'rust', args: '$launch', system: 'domain', source: `// The lab supplies the approved launch handle. Zero means creation was refused.
+#[link(wasm_import_module = "c1")]
+unsafe extern "C" {
+    fn domain_create(launch: u64) -> u64;
+}
+
+pub fn run(launch: u64) -> u64 {
+    unsafe { domain_create(launch) }
+}
+` },
+  watDomainDenied: { language: 'wat', args: '$launch', system: 'denied', source: `;; Return the domain and status. Switch the preset to Domain create to compare.
+(module
+  (import "c1" "domain_create_checked" (func $create (param i64) (result i64 i32)))
+  (func (export "run") (param $launch i64) (result i64 i32)
+    local.get $launch
+    call $create))
+` },
+  watBird: { language: 'wat', args: '2, 7, 4', source: `;; Three hours of bird calls: 2, 7, 4 gives 13.
+;; Step over each i32.add and watch the stack. Try 0 for the second count: 6.
+(module
+  (func (export "run") (param $first i32) (param $second i32) (param $third i32) (result i32)
+    local.get $first
+    local.get $second
+    i32.add
+    local.get $third
+    i32.add))
+` },
+  rustRotate: { language: 'rust', args: '5, 3', source: `//! Step through a left rotation: bits that leave the top wrap to the bottom.
+
+/// Try \`5, 3\` for \`40\`, then change the step count to \`1\` for \`10\`.
+pub fn run(bits: i32, steps: i32) -> i32 {
+    bits.rotate_left(steps as u32)
+}
+` },
+  watTail: { language: 'wat', args: '6', source: `;; Add 6 + 5 + ... + 1: run(6) returns 21. Try 0 to skip the additions.
+;; Step into return_call in Wasm. The next call reuses the current frame.
+(module
+  (func (export "run") (param $n i32) (result i32)
+    local.get $n
+    i32.const 0
+    return_call $sum)
+
+  (func $sum (param $n i32) (param $total i32) (result i32)
+    local.get $n
+    i32.const 0
+    i32.le_s
+    if
+      local.get $total
+      return
+    end
+
+    ;; Pass n - 1 and total + n to the next iteration.
+    local.get $n
+    i32.const 1
+    i32.sub
+    local.get $total
+    local.get $n
+    i32.add
+    return_call $sum))
+` },
+  watOverlap: { language: 'wat', args: '', source: `;; Step over memory.copy in Wasm and look at Memory starting at address 0.
+;; 01 02 03 04 05 becomes 01 01 02 03 04. The last byte (4) is the result.
+(module
+  (memory 1)
+  (data (i32.const 0) "\\01\\02\\03\\04\\05")
+
+  (func (export "run") (result i32)
+    i32.const 1   ;; destination
+    i32.const 0   ;; source
+    i32.const 4   ;; byte count: the two ranges overlap
+    memory.copy
+
+    i32.const 4
+    i32.load8_u))
+` },
+  watReplay: { language: 'wat', args: '$launch', system: 'domain', source: `(module
+  (import "c1" "domain_create_checked" (func $create (param i64) (result i64 i32)))
+  ;; A successful request consumes the plan. The second attempt returns (0, 1).
+  (func (export "run") (param $launch i64) (result i64 i32 i64 i32)
+    local.get $launch call $create
+    local.get $launch call $create))
+` },
+  watAuthority: { language: 'wat', args: '$launch, $peer', system: 'authority', source: `;; Give a peer the right to create, then give up our own right.
+;; Results: grant 0, drop 0, child 0, create status 1 (refused).
+(module
+  (import "c1" "auth_grant" (func $grant (param i64 i32 i64) (result i32)))
+  (import "c1" "auth_drop" (func $drop (param i32 i64) (result i32)))
+  (import "c1" "domain_create_checked" (func $create (param i64) (result i64 i32)))
+  (func (export "run") (param $launch i64) (param $peer i64) (result i32 i32 i64 i32)
+    ;; In this lab, power 1 means create using this particular launch.
+    local.get $peer i32.const 1 local.get $launch call $grant
+    i32.const 1 local.get $launch call $drop
+    local.get $launch call $create))
+` },
+  rustDrop: { language: 'rust', args: '$launch', system: 'authority', source: `//! Give up a right before using it. The launch itself is still valid.
+
+#[link(wasm_import_module = "c1")]
+unsafe extern "C" {
+    /// In this lab, power 1 names permission to create from a specific launch.
+    fn auth_drop(power: u32, scope: u64) -> u32;
+    /// Return a domain ID, or zero if the request was refused.
+    fn domain_create(launch: u64) -> u64;
+}
+
+/// Expect zero. Change 1 to 2: the drop fails and creation succeeds.
+pub fn run(launch: u64) -> u64 {
+    // SAFETY: both imports check their scalar operands in the simulated machine.
+    unsafe {
+        auth_drop(1, launch);
+        domain_create(launch)
+    }
+}
+` },
+  watLifecycle: { language: 'wat', args: '$target, $context', system: 'lifecycle', source: `;; Watch the target change from suspended to terminated to released.
+(module
+  (import "c1" "domain_retire" (func $retire (param i64) (result i32)))
+  (import "c1" "context_release" (func $release (param i64) (result i32)))
+  (func (export "run") (param $target i64) (param $context i64) (result i32 i32 i32 i32)
+    local.get $context call $release  ;; 1: still alive
+    local.get $target call $retire    ;; 0: stop the target for good
+    local.get $context call $release  ;; 0: free its context
+    local.get $context call $release  ;; 1: stale handle
+  ))
+` },
   wasm: { language: 'wasm', args: '', source: '' }
 };
 
@@ -421,12 +594,47 @@ function compileConfig(config) {
   return { ...config };
 }
 
-function compileInput(language, source, optimized, entry, rawArgs) {
+const policies = {
+  '': 'Off · Translation rejects C1 system imports.',
+  domain: 'domain_create or domain_create_checked · $launch can create one suspended child.',
+  denied: 'Same creation imports and valid $launch, but no permission to create. Expect a refusal.',
+  authority: 'Creation, auth_grant and auth_drop · Power 1 applies only to $launch. You can delegate to $peer before giving up your right.',
+  lifecycle: 'domain_retire and context_release · Only $target and its $context are in scope. Retire before releasing.',
+  probe: 'All checked imports are available to compile. No plans or management powers: a request can run and still be refused.'
+};
+
+function describeSystem(s) {
+  if (!s) return '';
+  if (s.profile === 'probe') return 'Probe · No management authority · Status 1 means unavailable.';
+  if (s.profile === 'lifecycle') return `Target ${s.target} · Context ${s.context} ${s.targetState}`;
+  const child = s.domain === null ? 'Child not created' : `Child ${s.domain} suspended`;
+  const policy = s.profile === 'authority' ? `Peer ${s.peer}: ${s.granted ? 'grant accepted' : 'no grant'} · Worker: ${s.dropped ? 'power dropped' : 'create allowed'}` :
+    s.profile === 'domain' ? 'domain · create only' : 'denied · no create permission';
+  return `${policy} · Launch ${s.launch}${s.domain !== null ? ' spent' : ''} · ${child}`;
+}
+
+// Use typed zeros to exercise refusal without inventing handles or a host approval.
+function probeExample(row) {
+  const operands = row.params.split(' ').map(type => `    ${type}.const 0`).join('\n');
+  const expected = row.results === 'i64' ? 'handle 0 (status discarded)' : row.results === 'i32' ? 'status 1' : 'handle 0 and status 1';
+  return { language: 'wat', args: '', system: 'probe', source: `;; ${row.help.summary}
+;; No approval or valid handles. Expect ${expected}.
+(module
+  (import "c1" "${row.name}" (func $request (param ${row.params}) (result ${row.results})))
+  (func (export "run") (result ${row.results})
+${operands}
+    call $request))
+` };
+}
+
+function compileInput(language, source, optimized, entry, rawArgs, system = '') {
   const args = rawArgs.trim() ? rawArgs.split(',').map(arg => arg.trim()) : [];
   if (args.some(arg => !arg)) throw new Error('Arguments must be comma-separated with no empty entries.');
   if (!entry.trim()) throw new Error('Enter an exported function name.');
   if (!source.trim()) throw new Error('Enter source code or choose an example.');
-  return { language, source, optimized: language === 'rust' && optimized, entry: entry.trim(), args };
+  if (!Object.hasOwn(policies, system)) throw new Error('Choose a listed C1 system preset.');
+  return { language, source, optimized: language === 'rust' && optimized, entry: entry.trim(), args,
+    ...(system === '' ? {} : { system }) };
 }
 
 // Source and Wasm breakpoints resolve to the first native instruction at each location.
@@ -511,6 +719,12 @@ function editValue(format, input) {
   return Array.from(new Uint8Array(data.buffer, 0, width / 8), b => b.toString(16).padStart(2, '0')).join('');
 }
 
+function verifyBlock(state) {
+  if (state?.system) return 'Verify unavailable: the reference engine does not provide C1 system imports.';
+  if (state?.edited) return 'Reset before verifying. The independent engine starts with the original data.';
+  return '';
+}
+
 function canAdvance(view) {
   return !!view.state && !['done', 'fault'].includes(view.state.stop);
 }
@@ -549,6 +763,9 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
         if (error.stale || payload.action === 'step' || (['edit', 'control'].includes(payload.action) && !error.rejected)) clearSession();
         view.running = false;
         view.error = error.message || String(error);
+        if (payload.action === 'compile' && payload.system && view.error.includes('unsupported module section')) {
+          view.error += ' — This server may predate C1 imports. Rebuild and restart c1-lab, then reload this tab.';
+        }
       }
       return false;
     } finally {
@@ -561,9 +778,12 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     clearSession();
     view.dirty = false;
     return request({ action: 'compile', ...input }, data => {
-      // The HTML reloads from disk, but an older server can still be running.
+      // A tab can outlive the server that supplied its UI.
       if (data.wasm?.length && !data.docs?.length) {
         throw new Error('Missing instruction reference. Rebuild and restart c1-lab to use the updated debugger.');
+      }
+      if (data.state?.system?.profile !== input.system) {
+        throw new Error('Server did not confirm the requested C1 system preset. Rebuild and restart c1-lab.');
       }
       Object.assign(view, { program: data, state: data.state, stopMode: '' });
     });
@@ -626,7 +846,7 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     if (!view.pending) void refresh(runPage);
   }
   async function verify() {
-    if (!view.program || view.state.edited || view.pending || view.running) return;
+    if (!view.program || verifyBlock(view.state) || view.pending || view.running) return;
     view.verification = null;
     return request({ action: 'verify', id: view.program.id, revision: view.state.revision }, data => { view.verification = data; });
   }
@@ -994,11 +1214,13 @@ function mount() {
         else if (state.results || state.stop === 'done') message('Execution completed without return values.');
         else message('Execution has not returned.');
         break;
-      case 'verify':
-        if (state.edited) message('Reset before verifying. The independent engine starts with the original data.');
+      case 'verify': {
+        const blocked = verifyBlock(state);
+        if (blocked) message(blocked);
         else if (verification) details.replaceChildren(node('div', 'details-title', verification.status), node('pre', 'data-text', verification.detail));
         else message('Select Verify for the reference-engine comparison.');
         break;
+      }
     }
   }
   function drawMachine({ state }) {
@@ -1051,6 +1273,7 @@ function mount() {
   function render(view) {
     hideHint();
     const { program, state } = view;
+    const system = state?.system;
     const rebuilt = program !== lastProgram || source.value !== renderedSource || $('language').value !== renderedLanguage;
     if (rebuilt) {
       links = program ? breakpointMap(program) : breakpointMap({ isa: [] });
@@ -1080,6 +1303,8 @@ function mount() {
     $('browse').inert = !!view.pending || view.running;
     $('details').classList.toggle('editable', !!state?.revision && canAdvance(view) && !irq && !view.pending && !view.running && !!targets[inspector]);
     $('modified').hidden = !state?.edited;
+    const modified = system ? 'Machine modified · Reset to restore compiled data' : 'Machine modified · Reset to verify the original';
+    if ($('modified').textContent !== modified) $('modified').textContent = modified;
     $('guide').hidden = !!state?.edited;
     for (const reg of ['pc', 'sp', 'fp', 'csp', 'depth', 'function', 'steps']) {
       const value = state?.[reg];
@@ -1098,6 +1323,11 @@ function mount() {
     const count = view.breakpoints.size;
     $('activity').textContent = count ? `${count} breakpoint${count === 1 ? '' : 's'}` : state ? 'No breakpoints' : 'Compile to begin';
     $('optimized').disabled = $('language').value !== 'rust';
+    $('system-policy').textContent = policies[$('system').value];
+    const systemStatus = describeSystem(system);
+    $('imports-panel').inert = !!view.pending || view.running;
+    $('system-status').hidden = !system;
+    if ($('system-status').textContent !== systemStatus) $('system-status').textContent = systemStatus;
     $('compile').disabled = !!view.pending || view.running;
     const machineLocked = !state?.machine || !!view.pending || view.running;
     $('back').disabled = machineLocked || !state?.machine?.back;
@@ -1108,7 +1338,11 @@ function mount() {
     $('page-form').inert = machineLocked || !canAdvance(view) || irq;
     $('run').textContent = view.running ? 'Pause' : 'Run';
     $('run').disabled = !view.running && (!!view.pending || !canAdvance(view));
-    $('verify').disabled = !program || !!view.pending || view.running || !!state?.edited;
+    const blocked = verifyBlock(state);
+    $('verify').disabled = !program || !!view.pending || view.running || !!blocked;
+    $('verify').setAttribute('aria-describedby', system ? 'system-verify' : 'comparison-scope');
+    $('system-verify').hidden = !system;
+    $('system-verify').textContent = system ? blocked : '';
     const noLines = renderedLanguage !== 'rust' || (!!program && !links.source.size);
     $('no-lines').hidden = !noLines;
     for (const button of stepButtons) {
@@ -1449,6 +1683,7 @@ function mount() {
     $('language').value = example.language;
     $('entry').value = example.entry ?? 'run';
     $('args').value = example.args;
+    $('system').value = example.system ?? '';
     $('optimized').checked = example.optimized ?? false;
     source.value = example.source;
     source.scrollTop = 0;
@@ -1457,8 +1692,48 @@ function mount() {
   const drafts = new Map();
   function saveDraft() {
     drafts.set(renderedLanguage, { language: renderedLanguage, source: source.value,
-      entry: $('entry').value, args: $('args').value, optimized: $('optimized').checked });
+      entry: $('entry').value, args: $('args').value, optimized: $('optimized').checked, system: $('system').value });
   }
+  // Listing imports is read-only and does not invalidate the current paused session.
+  const picker = $('import-name');
+  let catalog;
+  function describeImport() {
+    const row = catalog[picker.selectedIndex];
+    const hint = ({ domain_create: 'Try Rust · create a domain for a successful request. This wrapper drops the native status.',
+      domain_create_checked: 'Try WAT · reuse a launch for success followed by refusal.',
+      auth_grant: 'Try WAT · grant then drop.', auth_drop: 'Try Rust · give up creation.',
+      domain_retire: 'Try WAT · retire and release.', context_release: 'Try WAT · retire and release.'
+    })[row.name] || 'Probe only in this workbench. Success requires platform setup outside these presets.';
+    $('import-help').replaceChildren(
+      node('code', '', `c1.${row.name} (${row.params}) → (${row.results})`),
+      node('p', '', row.help.summary), node('p', 'tag', `${row.text} · ${row.word} · ${row.help.stack}`),
+      node('p', '', row.help.note), node('p', 'recommendation', hint));
+  }
+  $('imports-panel').addEventListener('toggle', async event => {
+    if (!event.target.open || catalog) return;
+    catalog = [];
+    $('import-help').textContent = 'Loading signatures…';
+    try {
+      catalog = await post({ action: 'imports' });
+      picker.replaceChildren(...catalog.map(row => new Option(`c1.${row.name}`, row.name)));
+      describeImport();
+      picker.disabled = false;
+      $('probe').disabled = false;
+    } catch (error) {
+      catalog = null;
+      $('import-help').textContent = `Could not load the import list. Rebuild and restart c1-lab, then reload. ${error.message}`;
+    }
+  });
+  picker.addEventListener('change', describeImport);
+  $('probe').addEventListener('click', () => {
+    if (!catalog?.length || model.view.pending || model.view.running) return;
+    if (renderedLanguage !== 'wat') saveDraft();
+    loadExample(probeExample(catalog[picker.selectedIndex]));
+    $('examples').value = '';
+    $('imports-panel').open = false;
+    changed();
+    $('compile').focus();
+  });
   $('examples').addEventListener('change', event => {
     const example = examples[event.target.value];
     if (!example) return;
@@ -1477,11 +1752,12 @@ function mount() {
   source.addEventListener('input', () => { $('examples').value = ''; changed(); });
   source.addEventListener('scroll', syncEditor, { passive: true });
   for (const id of ['entry', 'args', 'optimized', 'feature-div', 'feature-fp', 'feature-bulk', 'operand-bytes', 'control-bytes', 'memory-pages']) $(id).addEventListener('input', changed);
+  $('system').addEventListener('change', changed);
   $('build').addEventListener('submit', event => {
     event.preventDefault();
     if (model.view.pending || model.view.running) return;
     try {
-      const input = compileInput($('language').value, source.value, $('optimized').checked, $('entry').value, $('args').value);
+      const input = compileInput($('language').value, source.value, $('optimized').checked, $('entry').value, $('args').value, $('system').value);
       input.config = compileConfig({ features: ($('feature-div').checked ? 2 : 0) | ($('feature-fp').checked ? 4 : 0) | ($('feature-bulk').checked ? 8 : 0),
         operandBytes: $('operand-bytes').valueAsNumber, controlBytes: $('control-bytes').valueAsNumber,
         memoryPages: $('memory-pages').valueAsNumber, timer: $('timer').valueAsNumber });

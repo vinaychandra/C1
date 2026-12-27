@@ -50,6 +50,164 @@ fn post_api(url: &str, msg: Value, origin: &str) -> Value {
     serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
+/// A system import needs permission to translate and a live, one-use grant to succeed.
+#[test]
+fn domain_import_requires_approval_and_live_authority() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let wat = r#"(module
+        (import "c1" "domain_create_checked" (func $new (param i64) (result i64 i32)))
+        (func (export "run") (param i64) (result i64 i32 i64 i32)
+            local.get 0 call $new local.get 0 call $new))"#;
+    let mut req = json!({"action":"compile", "language":"wat", "source":wat, "args":["$launch"]});
+    assert!(post(req.clone())["error"].is_string());
+    req["system"] = json!("domain");
+    let listing = post(req.clone());
+    let state = &listing["state"];
+    assert_eq!(state["system"]["profile"], "domain", "{listing}");
+    assert!(state["system"]["launch"].is_string());
+    assert!(state["system"]["domain"].is_null());
+    let words = listing["isa"].as_array().unwrap();
+    let create = words.iter().find(|w| w["word"] == "E0300001").unwrap();
+    let step = |mode: &str| post(json!({"action":"step", "mode":mode, "id":listing["id"]}));
+    assert_eq!(step("wasm")["pc"], create["pc"]);
+    let after = step("isa");
+    let domain = &after["system"]["domain"];
+    assert!(domain.is_string() && domain != "0", "{after}");
+    let back = post(
+        json!({"action":"control", "command":"back", "id":listing["id"], "revision":after["revision"]}),
+    );
+    assert_eq!(back["pc"], create["pc"], "{back}");
+    assert!(back["system"]["domain"].is_null());
+    let expected = json!([domain, "0", "0", "1"]);
+    assert_eq!(step("run")["results"], expected);
+    assert!(step("reset")["system"]["domain"].is_null());
+    assert_eq!(step("run")["results"], expected);
+    assert_eq!(
+        post(json!({"action":"verify", "id":listing["id"]}))["status"],
+        "unavailable"
+    );
+    req["system"] = json!("denied");
+    let denied = post(req.clone());
+    assert_eq!(denied["isa"], listing["isa"]);
+    let end = post(json!({"action":"step", "mode":"run", "id":denied["id"]}));
+    assert_eq!(end["results"], json!(["0", "1", "0", "1"]));
+    assert!(end["system"]["domain"].is_null());
+    req["system"] = json!("all");
+    assert!(post(req)["error"].is_string());
+}
+
+/// The browser catalog comes from the translator. Every probe must reach a real checked refusal.
+#[test]
+fn import_catalog_executes_without_ambient_authority() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let rows = post(json!({"action":"imports"}));
+    let rows = rows.as_array().unwrap_or_else(|| panic!("{rows}"));
+    assert_eq!(rows.len(), 27);
+    let mut forms = std::collections::BTreeSet::new();
+    for row in rows {
+        let name = row["name"].as_str().unwrap();
+        assert!(row["help"]["summary"].is_string(), "{row}");
+        let params = row["params"].as_str().unwrap();
+        let results = row["results"].as_str().unwrap();
+        let args = params
+            .split_whitespace()
+            .map(|ty| format!("{ty}.const 0 "))
+            .collect::<String>();
+        let wat = format!(
+            r#"(module (import "c1" "{name}" (func $call (param {params}) (result {results})))
+            (func (export "run") (result {results}) {args}call $call))"#
+        );
+        let listing =
+            post(json!({"action":"compile","system":"probe","language":"wat","source":wat}));
+        assert_eq!(listing["state"]["system"]["profile"], "probe", "{listing}");
+        let word = row["word"].as_str().unwrap();
+        assert!(
+            listing["isa"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i["word"] == word)
+        );
+        forms.insert(word);
+        let done = post(json!({"action":"step","mode":"run","id":listing["id"]}));
+        let expected = match results {
+            "i64 i32" => json!(["0", "1"]),
+            "i32" => json!(["1"]),
+            "i64" => json!(["0"]),
+            _ => panic!("unknown result: {row}"),
+        };
+        assert_eq!(done["results"], expected, "{name}: {done}");
+    }
+    assert_eq!(forms.len(), 26);
+}
+
+/// Delegation does not preserve the grantor's power after surrender, even with an unspent plan.
+#[test]
+fn authority_lesson_checks_real_permissions() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let wat = r#"(module
+      (import "c1" "auth_grant" (func $grant (param i64 i32 i64) (result i32)))
+      (import "c1" "auth_drop" (func $drop (param i32 i64) (result i32)))
+      (import "c1" "domain_create_checked" (func $create (param i64) (result i64 i32)))
+      (func (export "run") (param i64 i64) (result i32 i32 i32 i64 i32)
+        local.get 1 i32.const 1 local.get 0 call $grant
+        i32.const 1 local.get 0 call $drop
+        local.get 1 i32.const 1 local.get 0 call $grant
+        local.get 0 call $create))"#;
+    let mut req = json!({"action":"compile","language":"wat","system":"authority","args":["$launch","$peer"],"source":wat});
+    let listing = post(req.clone());
+    assert!(listing["state"]["system"]["peer"].is_string(), "{listing}");
+    let step = |mode| post(json!({"action":"step","id":listing["id"],"mode":mode}));
+    let done = step("run");
+    assert_eq!(done["results"], json!(["0", "0", "1", "0", "1"]));
+    assert_eq!(done["system"]["dropped"], true);
+    assert_eq!(done["system"]["granted"], true);
+    assert_eq!(step("reset")["system"], listing["state"]["system"]);
+    req["system"] = json!("domain");
+    assert!(post(req)["error"].as_str().unwrap().contains("auth_grant"));
+}
+
+/// A live suspended target cannot be released; only its authorized lifetime can be retired.
+#[test]
+fn lifecycle_lesson_pins_the_target_and_rewinds_release() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let wat = r#"(module
+      (import "c1" "domain_retire" (func $end (param i64) (result i32)))
+      (import "c1" "context_release" (func $free (param i64) (result i32)))
+      (func (export "run") (param i64 i64) (result i32 i32 i32)
+        local.get 1 call $free local.get 0 call $end local.get 1 call $free))"#;
+    let mut req = json!({"action":"compile","language":"wat","system":"lifecycle","args":["$target","$context"],"source":wat});
+    let listing = post(req.clone());
+    assert_eq!(
+        listing["state"]["system"]["targetState"], "suspended",
+        "{listing}"
+    );
+    let step = |mode| post(json!({"action":"step","id":listing["id"],"mode":mode}));
+    for _ in 0..5 {
+        step("wasm");
+    }
+    let released = step("wasm");
+    assert_eq!(released["system"]["targetState"], "released");
+    let back = post(
+        json!({"action":"control","command":"back","id":listing["id"],"revision":released["revision"]}),
+    );
+    assert_eq!(back["system"]["targetState"], "terminated", "{back}");
+    let done = step("run");
+    assert_eq!(done["system"]["targetState"], "released");
+    assert_eq!(done["results"], json!(["1", "0", "0"]));
+    req["args"] = json!(["1", "$context"]);
+    let other = post(req.clone());
+    let denied = post(json!({"action":"step","id":other["id"],"mode":"run"}));
+    assert_eq!(denied["results"], json!(["1", "1", "1"]));
+    assert_eq!(denied["system"]["targetState"], "suspended");
+    req["args"] = json!(["$launch", "$context"]);
+    assert!(post(req)["error"].is_string());
+}
+
 /// Rejects foreign origins and replaced session IDs, then checks when a breakpoint is eligible to fire again.
 #[test]
 fn loopback_api_rejects_foreign_requests_and_preserves_state() {

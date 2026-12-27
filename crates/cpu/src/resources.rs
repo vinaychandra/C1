@@ -13,6 +13,9 @@ pub use tables::TableBackingPlan;
 impl Cpu<'_> {
     /// Trusted instantiation: native global/table operations use these objects.
     pub fn attach_shared_resources(&mut self, bindings: SharedBindings) -> Result<(), String> {
+        if self.image.requires_owned_table {
+            return Err("software table operations require private tables".into());
+        }
         bindings.validate(self.image)?;
         self.shared = Some(bindings);
         Ok(())

@@ -6,7 +6,7 @@
 //! even when execution returns to the same PC. Stale requests receive HTTP 409.
 
 use anyhow::{Result, anyhow, bail, ensure};
-use c1_lab::{Control, Debugger, Mode, Program, Settings, verify_configured};
+use c1_lab::{Control, Debugger, Mode, Program, Settings, SystemProfile, verify_configured};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -16,6 +16,8 @@ use tiny_http::{Header, Method, Request, Response, Server};
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 enum Action {
+    /// Read the checked signatures without replacing or stepping the session.
+    Imports,
     /// Loading errors keep the old session. If the new program loads but machine setup fails,
     /// the server clears the session.
     Compile {
@@ -32,6 +34,8 @@ enum Action {
         /// Typed argument strings parsed using the selected export's signature.
         #[serde(default)]
         args: Vec<String>,
+        /// Optional local exercise; never take an opcode or an authority list from guest code.
+        system: Option<SystemProfile>,
         /// CPU features, resource limits, and timer cadence for the new session.
         #[serde(default)]
         config: Settings,
@@ -174,13 +178,12 @@ fn decode(req: &mut Request, addr: &str) -> Result<Option<Action>> {
 /// Send the workbench page, JSON result, or typed error with no-cache and browser safety headers.
 fn reply(req: Request, result: Result<Option<Value>>) {
     let (status, mime, body) = match result {
-        Ok(None) => match std::fs::read_to_string(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../web/index.html"
-        )) {
-            Ok(html) => (200, "text/html; charset=utf-8", html),
-            Err(e) => (500, "text/plain", e.to_string()),
-        },
+        // Ship the UI and translator together so old servers cannot serve newer controls.
+        Ok(None) => (
+            200,
+            "text/html; charset=utf-8",
+            include_str!("../../../web/index.html").to_owned(),
+        ),
         Ok(Some(value)) => (200, "application/json", value.to_string()),
         Err(e) => (
             if e.is::<StaleSession>() { 409 } else { 400 },
@@ -201,6 +204,28 @@ fn reply(req: Request, result: Result<Option<Value>>) {
         response = response.with_header(Header::from_bytes(key, value).unwrap());
     }
     let _ = req.respond(response);
+}
+
+/// Attach the disassembler's own help to the signatures accepted by the translator.
+fn import_catalog() -> Value {
+    let types = |slots: &[c1_isa::Ty]| {
+        slots
+            .iter()
+            .map(|ty| format!("{ty:?}").to_lowercase())
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    Value::Array(
+        c1_translate::SYSTEM_IMPORTS
+            .iter()
+            .map(|abi| {
+                let text = c1_isa::disassemble(abi.word, 0, &Default::default());
+                json!({"name":abi.name, "word":format!("{:08X}", abi.word), "text":text,
+            "params":types(abi.params), "results":types(abi.results),
+            "help":c1_lab::instruction_help::explain(true, &text)})
+            })
+            .collect(),
+    )
 }
 
 /// A new successful compile replaces the only live session, including its CPU.
@@ -226,21 +251,24 @@ pub fn serve(port: u16) -> Result<()> {
             }
         };
         let result = match action {
+            Action::Imports => Ok(import_catalog()),
             Action::Compile {
                 language,
                 source,
                 optimized,
                 entry,
                 args,
+                system,
                 config,
             } => match config.validate().and_then(|_| {
-                Program::load_for(
+                Program::load_profile(
                     &language,
                     &source,
                     optimized,
                     &entry,
                     &args,
                     config.features,
+                    system,
                 )
             }) {
                 Ok(p) => {
@@ -318,6 +346,6 @@ fn dispatch(
             let values = d.inspect(&access.target, access.index, access.offset)?;
             Ok(json!({"values": values}))
         }
-        Action::Compile { .. } => unreachable!("handled before dispatch"),
+        Action::Imports | Action::Compile { .. } => unreachable!("handled before dispatch"),
     }
 }

@@ -43,8 +43,13 @@ static HANDLER: LazyLock<Image> = LazyLock::new(|| {
     code
 });
 
+mod system;
+use system::SystemState;
+
 /// Single-core platform fixture with retained worker identity and bounded IRQ diagnostics.
 pub(super) struct Rig<'a> {
+    /// Optional checked-request exercise, isolated from interrupt handling.
+    system: Option<SystemState>,
     /// Authoritative contexts, CPUs, and devices used by every debugger execution mode.
     pub(super) machine: Machine<'a>,
     /// Original program context, retained for inspection while interrupted.
@@ -130,13 +135,27 @@ impl<'a> Rig<'a> {
                 next_timer.unwrap_or(u64::MAX),
             )
             .map_err(|e| anyhow!("{e:?}"))?;
+        let mut args = program.args.clone();
+        let system = program
+            .system
+            .map(|profile| {
+                SystemState::prepare(
+                    profile,
+                    &mut machine,
+                    worker_domain,
+                    permission,
+                    &program.handles,
+                    &mut args,
+                )
+            })
+            .transpose()?;
         let worker = machine
             .provision(
                 worker_domain,
                 ContextSpec::worker(1, 1, 1, config.features),
                 &program.image,
                 &program.entry,
-                &program.args,
+                &args,
                 config,
             )
             .map_err(anyhow::Error::msg)?;
@@ -179,6 +198,7 @@ impl<'a> Rig<'a> {
         machine.contexts.drop_authority(0, &[permission]);
         machine.devices.exchange_ie(true, 1);
         Ok(Self {
+            system,
             machine,
             worker,
             irq,
@@ -193,6 +213,18 @@ impl<'a> Rig<'a> {
             irq_steps: 0,
             events: Default::default(),
         })
+    }
+
+    /// Record a checked worker instruction, never an interrupt-handler instruction.
+    pub(super) fn observe_request(&mut self, word: u32) {
+        if let Some(system) = &mut self.system {
+            system.observe(&self.machine, self.worker, word);
+        }
+    }
+
+    /// Read target lifetimes from the machine at the current replay boundary.
+    pub(super) fn system_state(&self) -> Option<Value> {
+        self.system.as_ref().map(|s| s.snapshot(&self.machine))
     }
 
     /// Execute one machine boundary, advancing worker time and rearming timers after claims.

@@ -14,15 +14,17 @@
 
 ## Design direction
 
-A standalone, microcontroller-first CPU with a path to a general-purpose OS written in Wasm. Portable input is standard Wasm. The working starting point from Draft 1 is validated translation to fixed 32-bit instructions, a 64-bit stack machine without general-purpose architectural registers, uniform untagged slots, separate operand and control stacks, in-place parameters, function-entry capacity checks and a module context pointer (MCP). Retain these unless a concrete reason emerges to change them.
+C1 targets general-purpose computing, including an operating system and applications written for Wasm. References to a first MCU in the decision history describe an implementation option, not the architectural target.
 
-**Working principle:** Wasm defines computation. Ownership defines authority. The kernel manages resources. Hardware enforces the boundaries.
+Portable input is standard Wasm. The working starting point from Draft 1 is validated translation to fixed 32-bit instructions, a 64-bit stack machine without general-purpose architectural registers, uniform untagged slots, separate operand and control stacks, in-place parameters, function-entry capacity checks and a module context pointer (MCP). Retain these unless a concrete reason emerges to change them.
+
+**Working principle:** Wasm defines computation. Ownership defines authority. The kernel manages resources. Hardware enforces the boundaries. The device owner chooses which translators to trust; neither the manufacturer nor the running kernel has the final say.
 
 Resolve what can be proven statically during translation. Prefer a few composable operations, but keep common execution paths efficient. Separate core ISA, system architecture, Wasm execution ABI, platform contracts and implementation choices. A software-supported Wasm feature need not have its own instruction.
 
 ## Privacy requirement
 
-Memory has an owner. Others, **including the kernel**, need the owner's authorization to read it. The kernel may force reclamation, but hardware must ensure the old contents are cleared before anyone else can access the reclaimed storage. Reclamation is not a way to obtain a readable snapshot. Revocation, outstanding accesses, caches, DMA, reset and identity reuse must respect that guarantee. Mechanisms remain open.
+Others, **including the kernel**, need the owner's authorization to read a domain's private code or memory. Scheduling a program does not confer that authorization. The kernel may force reclamation, but hardware must ensure the old contents are cleared before anyone else can access the reclaimed storage. Reclamation is not a way to obtain a readable snapshot. Revocation, outstanding accesses, caches, DMA, reset and identity reuse must respect that guarantee. Mechanisms remain open.
 
 The goal is confidentiality even against a hostile kernel, not protection against termination or denial of service. Protecting RAM alone is insufficient: a kernel that can inspect stacks, change a saved PC, replace code or substitute bindings could extract the same secrets. We need to define what execution integrity is guaranteed and how trust is established. No claims yet about trusted user I/O, physical attacks, side channels or persistent storage.
 
@@ -285,6 +287,8 @@ If the kernel can approve its own translator, it can produce altered native code
 
 - **A — Protected owner policy (chosen):** the device owner's policy authorizes translators or build authorities subject to the application contract. The kernel can deliver an update but cannot authorize it by itself. The manufacturer may supply defaults but must not have permanent exclusive control. This needs a trusted provisioning and update path outside ordinary kernel control, not necessarily a permanent extra domain.
 - **B — Kernel approval:** simpler toolchain updates, but the kernel is trusted for code integrity on every new launch. Incompatible with the hostile-kernel guarantee unless translation correctness is independently established.
+
+**Owner inspection (04b–04e).** An app may disallow memory inspection. The device owner can still authorize a different translator to produce a version with inspection built in, without the publisher's or manufacturer's approval. Changing the privacy contract gives that version a distinct application identity. The translator update alone grants no access to an existing protected domain. This is an owner choice about what to run, not a kernel privilege or an external production debugger (§12f).
 
 How to implement the protected policy and whether to authorize individual builds or a release authority remain open.
 

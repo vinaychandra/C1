@@ -1,9 +1,10 @@
 //! Integer-only IEEE bit operations, emitted as private base-C1 functions.
 //!
 //! `Helpers::lower` handles sign operations, comparisons, min/max, integral
-//! rounding and float-to-integer conversions when FP is unavailable. Each call
+//! rounding and integer/float conversions when FP is unavailable. Each call
 //! gets a separate body so traps and stepping retain its Wasm origin. General
-//! arithmetic and the remaining conversions still require the native FP feature.
+//! arithmetic and float-width conversions still require the native FP feature.
+mod int_to_float;
 use super::{Emitter, Function, Result, Signature, Ty, ensure};
 
 /// Pending software-FP calls whose function indices are assigned after other helpers.
@@ -13,7 +14,7 @@ pub(super) struct Helpers(/** Call word index and Wasm selector for each site. *
 impl Helpers {
     /// Recognize supported bitwise FP forms and reserve a call only for reachable code.
     pub(super) fn lower(&mut self, e: &mut Emitter, selector: u8) -> bool {
-        if !matches!(selector, 0..=7 | 0x5b..=0x66 | 0x8b..=0x90 | 0x96..=0x9e | 0xa4..=0xa6 | 0xa8..=0xab | 0xae..=0xb1)
+        if !matches!(selector, 0..=7 | 0x5b..=0x66 | 0x8b..=0x90 | 0x96..=0x9e | 0xa4..=0xa6 | 0xa8..=0xab | 0xae..=0xb5 | 0xb7..=0xba)
         {
             return false;
         }
@@ -41,11 +42,16 @@ impl Helpers {
                 0xae..=0xb1 => Some(selector - 0xae + 4),
                 _ => None,
             };
+            let from_int = match selector {
+                0xb2..=0xb5 => Some(selector - 0xb2),
+                0xb7..=0xba => Some(selector - 0xb7),
+                _ => None,
+            };
             let comparison = (0x5b..=0x66).contains(&selector);
             let minmax = matches!(selector, 0x96 | 0x97 | 0xa4 | 0xa5);
             let rounding = matches!(selector, 0x8d..=0x90 | 0x9b..=0x9e);
             let narrow = conversion.map_or(
-                matches!(selector, 0x5b..=0x60 | 0x8b..=0x90 | 0x96..=0x98),
+                matches!(selector, 0x5b..=0x60 | 0x8b..=0x90 | 0x96..=0x98 | 0xb2..=0xb5),
                 |form| form & 2 == 0,
             );
             let ty = if narrow { Ty::F32 } else { Ty::F64 };
@@ -54,7 +60,12 @@ impl Helpers {
                 name: format!("[C1 helper: {}]", e.image.wasm[origin].text),
                 entry: e.image.words.len() as u64 * 4,
                 sig: Signature {
-                    params: vec![ty; if binary { 2 } else { 1 }],
+                    params: vec![
+                        from_int.map_or(ty, |form| {
+                            if form & 2 == 0 { Ty::I32 } else { Ty::I64 }
+                        });
+                        if binary { 2 } else { 1 }
+                    ],
                     results: vec![conversion.map_or(
                         if comparison { Ty::I32 } else { ty },
                         |form| {
@@ -62,7 +73,9 @@ impl Helpers {
                         },
                     )],
                 },
-                locals: if rounding {
+                locals: if from_int.is_some() {
+                    6
+                } else if rounding {
                     3
                 } else if conversion.is_some() || comparison || minmax {
                     2
@@ -74,7 +87,9 @@ impl Helpers {
             e.origin = Some(origin);
             e.dead = false;
             let mut body = Body { e, narrow };
-            if let Some(form) = conversion {
+            if let Some(form) = from_int {
+                body.convert_integer(form)?;
+            } else if let Some(form) = conversion {
                 body.truncate(selector, form)?;
             } else if rounding {
                 body.round(selector - if narrow { 0x8d } else { 0x9b })?;

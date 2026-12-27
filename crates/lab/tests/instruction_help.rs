@@ -11,6 +11,22 @@ fn documented(native: bool, text: &str) {
     assert!(h.stack.starts_with("Bottom → top:"), "{text}: {}", h.stack);
 }
 
+/// The table operations use element indices, not byte addresses.
+#[test]
+fn explain_bulk_table_forms() {
+    for text in ["table.grow 0", "table.fill 1", "table.copy 0 1"] {
+        documented(false, text);
+    }
+}
+
+/// The table lookup consumes an index, but the tail call never returns to this frame.
+#[test]
+fn table_tail_call_explains_the_missing_return() {
+    let text = "return_call_indirect table=1 type=2";
+    documented(false, text);
+    assert!(explain(false, text).unwrap().stack.contains("index"));
+}
+
 /// Sweeps encoded words and operand records so recognized rows get help and raw `.word` fallbacks do not.
 #[test]
 fn every_native_primary_selector_and_extended_variant_is_documented() {

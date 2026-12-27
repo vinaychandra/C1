@@ -91,7 +91,8 @@ The workspace suite goes beyond the scenario list. Run it in both build modes:
 ```sh
 cargo test --workspace --locked
 cargo test --workspace --locked --release
-node --test web/*.test.cjs crates/lab/tests/oracle.mjs
+cargo build --locked -p c1-lab
+C1_LAB_BIN=target/debug/c1-lab node --test web/*.test.cjs crates/lab/tests/oracle.mjs
 ```
 
 On macOS, install the [Wasm target](../README.md#run-the-lab) for the Rust

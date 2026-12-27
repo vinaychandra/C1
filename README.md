@@ -7,6 +7,11 @@ the instructions the simulator actually runs.
 C1 is the current [Draft 2 instruction set](DRAFT2-ISA.md). The lab models instruction
 behavior, not hardware timing.
 
+**New to C1?** Start with [Why C1?](docs/why-c1.html). Mira wants to keep her
+survey private from the kernel and inspect a map app on her own laptop. Who
+gets to decide? Then read [Inside C1](docs/book.html) to follow
+a branch and a timer interrupt through the processor. Both books open offline.
+
 ## Run the lab
 
 Use Rust 1.88 or later. On macOS, install the Wasm target for Rust snippets:
@@ -28,7 +33,8 @@ To try your own Rust code, paste a top-level `pub fn run` and enter its argument
 in order, separated by commas. The lab supplies `no_std` and a panic handler.
 
 Keep the server local. It holds one program at a time, so compiling in another
-tab replaces your session.
+tab replaces your session. The executable includes the web page. After changing
+the UI or simulator, stop the server, rerun the Cargo command and reload the tab.
 
 ## Follow a call
 
@@ -78,6 +84,37 @@ interrupts alone. **Reset** restores the period you chose at compile time.
 Use **Compile configuration** to change CPU extensions, stack sizes or the memory
 budget. To see a fault, deny access to a page or fail the next worker fetch under
 **Development faults & page permissions**.
+
+## Try a system instruction
+
+Choose **WAT · domain create denied**, compile and run. The program can ask for a
+child, but it lacks the power to create one. The result is `0, 1`: no domain,
+status `UNAVAILABLE`. Change **C1 system imports** to **Domain create** and
+compile again. Step through `domain.create`. This time a child appears, suspended,
+and the status is `0`. Select **Off** and compile once more. The translator now
+rejects the import before the worker can start.
+
+On macOS, **Rust · create a domain** makes the same request and returns just
+the domain ID, or zero on refusal. `$launch` names the lab's one-use plan.
+The simulated child has no management powers and never runs in this exercise.
+
+The **Example** menu also sets up the resources each lesson needs:
+
+| Try | Watch for |
+| --- | --- |
+| WAT · reuse a launch | The first call creates a child. The same handle fails on the second call. |
+| Rust · give up creation | The worker drops its right before using a still-valid launch. Creation returns zero. |
+| WAT · grant then drop | The worker gives its peer a right, then gives up its own. Watch the two permissions change. |
+| WAT · retire and release | The first release fails. Retire the domain, release the context, then try the stale handle. |
+
+Open **Browse C1 system imports** to see every checked request. **Load WAT probe**
+puts a small call in the editor with every argument set to zero and no management rights.
+Run it to see how C1 refuses the request. A signature tells you how to ask,
+not whether the machine will agree. [Preset details](docs/contracts.md#a-system-request)
+
+The [translation guide](crates/translate/README.md#choose-a-translation-path)
+also shows how to link an ordinary Wasm function or try relaxed vector operations
+from the command line.
 
 ## Check a result
 

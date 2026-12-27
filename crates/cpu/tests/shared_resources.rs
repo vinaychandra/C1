@@ -51,6 +51,16 @@ fn stale_global_binding_never_falls_back_after_storage_reuse() {
     assert_eq!(replacement.read_global(0, true).unwrap(), 0);
 }
 
+/// A software table loop must never observe external aliases through shared bindings.
+#[test]
+fn private_table_images_reject_late_shared_bindings() {
+    let mut i = table_image(vec![0x01000000]);
+    i.requires_owned_table = true;
+    let mut cpu = Cpu::new(&i, "run", &[]).unwrap();
+    let bindings = SharedBindings::from_image(&i).unwrap();
+    assert!(cpu.attach_shared_resources(bindings).is_err());
+}
+
 /// Seeds a two-entry table with distinct values and a defining maximum of five entries.
 fn table_image(words: Vec<u32>) -> Image {
     let mut i = image(words);

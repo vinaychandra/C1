@@ -4,7 +4,9 @@
 //! initial extents. `lower` selects inline or record-backed accesses, preserving
 //! byte offsets; growth deliberately refuses positive requests without mutation.
 use super::*;
+mod table_bulk;
 use c1_isa::{Memory, Table};
+pub(super) use table_bulk::TableHelpers;
 use wasmparser::{ConstExpr, DataKind, ElementItems, ElementKind, MemArg, TableInit};
 
 /// Decode a single constant initializer into slot bits, rejecting extended expressions.
@@ -255,6 +257,23 @@ pub(super) fn lower(
                 let end = e.emit(0x10000000);
                 e.patch_jump(zero, e.image.words.len())?;
                 e.index(0x2b, 0x3b, *mem as u64);
+                e.patch_jump(end, e.image.words.len())?;
+            }
+        }
+        Operator::TableGrow { table } => {
+            if !e.dead {
+                // Refuse positive requests without touching backing or published size.
+                let wide = e.image.tables[*table as usize].wide;
+                if !wide {
+                    e.emit(0x08ad0000); // normalize the i32 delta before testing zero
+                }
+                let zero = e.emit(0x11000000); // consumes delta, leaving initializer
+                e.emit(0x02000001); // consume initializer even on refusal
+                e.constant(if wide { u64::MAX } else { u32::MAX as u64 }, !wide);
+                let end = e.emit(0x10000000);
+                e.patch_jump(zero, e.image.words.len())?;
+                e.emit(0x02000001); // zero growth also consumes initializer
+                e.index(0x2a, 0x3a, *table as u64);
                 e.patch_jump(end, e.image.words.len())?;
             }
         }

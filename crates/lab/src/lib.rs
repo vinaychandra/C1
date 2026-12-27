@@ -79,4 +79,4 @@ mod verify;
 pub use verify::{verify, verify_configured};
 
 pub use debugger::{Control, Debugger, Mode, Settings};
-pub use program::Program;
+pub use program::{Program, SystemProfile, Translation};

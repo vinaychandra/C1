@@ -7,9 +7,89 @@
 use crate::instruction_help::{Help, explain};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use c1_isa::{Image, Signature, Ty};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::fmt::Write;
+
+/// A lab exercise, not permission for a guest to name arbitrary system operations.
+/// Each profile pairs an import list with a separate trusted machine setup.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SystemProfile {
+    /// Allow one approved launch of the lab's fixed child worker.
+    Domain,
+    /// Keep the launch valid but withhold the worker's creation power.
+    Denied,
+    /// Admit the complete checked ABI without providing any management authority.
+    Probe,
+    /// Grant or drop permission for a single launch before trying to use it.
+    Authority,
+    /// Retire and release a fixed, unrelated suspended worker.
+    Lifecycle,
+}
+
+/// Symbolic arguments are resolved only after the lab has provisioned the actual machine.
+#[derive(Clone, Copy)]
+pub(crate) enum Handle {
+    /// Approved one-use launch.
+    Launch,
+    /// Unstarted recipient whose ceiling allows the same launch.
+    Peer,
+    /// Domain the manager may retire.
+    Target,
+    /// Suspended worker the manager may release only after termination.
+    Context,
+}
+
+impl SystemProfile {
+    /// Keep the full ABI separate from exercises that supply live management powers.
+    fn imports(self) -> Vec<&'static str> {
+        match self {
+            Self::Probe => c1_translate::SYSTEM_IMPORTS
+                .iter()
+                .map(|abi| abi.name)
+                .collect(),
+            Self::Authority => vec![
+                "domain_create",
+                "domain_create_checked",
+                "auth_grant",
+                "auth_drop",
+            ],
+            Self::Lifecycle => vec!["domain_retire", "context_release"],
+            Self::Domain | Self::Denied => vec!["domain_create", "domain_create_checked"],
+        }
+    }
+
+    /// Reject handles outside their own exercise instead of substituting null.
+    fn handle(self, name: &str) -> Result<Handle> {
+        match (self, name) {
+            (Self::Domain | Self::Denied | Self::Authority, "$launch") => Ok(Handle::Launch),
+            (Self::Authority, "$peer") => Ok(Handle::Peer),
+            (Self::Lifecycle, "$target") => Ok(Handle::Target),
+            (Self::Lifecycle, "$context") => Ok(Handle::Context),
+            _ => bail!("{name} is not available in the {self:?} preset"),
+        }
+    }
+}
+
+/// Choose one translation path explicitly. A linked provider cannot authorize system imports.
+#[derive(Clone, Copy)]
+pub enum Translation<'a> {
+    /// Normal import-free C1 profile, eligible for independent verification.
+    Portable,
+    /// A fixed lab exercise with its own import and authority policy.
+    System(SystemProfile),
+    /// Bind ordinary functions to an explicitly selected, stateless Wasm module.
+    Linked {
+        /// Exact module name expected by the caller.
+        module: &'a str,
+        /// Binary Wasm provider; no native host callbacks.
+        provider: &'a [u8],
+    },
+    /// Opt-in scalarization of a small Relaxed SIMD subset outside Draft 2.
+    Relaxed,
+}
 
 /// Original bytes are retained for comparison, not for CPU execution.
 pub struct Program {
@@ -19,8 +99,14 @@ pub struct Program {
     pub bytes: Vec<u8>,
     /// Validated exported function selected for activation.
     pub entry: String,
-    /// Arguments encoded as raw slots according to the entry signature.
+    /// Initial slots. The lab fills symbolic launch arguments when it creates the machine.
     pub args: Vec<u64>,
+    /// Host-selected exercise, if any. It stays fixed across resets and replay.
+    pub(crate) system: Option<SystemProfile>,
+    /// Arguments supplied by the host, kept separate from literal integers, including zero.
+    pub(crate) handles: Vec<(usize, Handle)>,
+    /// Only the portable path has an independent, unmodified Node invocation.
+    pub(crate) portable: bool,
     /// Source line for each Wasm operation; zero denotes missing line information.
     pub lines: Vec<u32>,
 }
@@ -126,33 +212,73 @@ impl Program {
         args: &[String],
         features: u64,
     ) -> Result<Self> {
+        Self::load_profile(language, source, optimized, entry, args, features, None)
+    }
+
+    /// Select an isolated system exercise. Only `i64` parameters may name handles.
+    /// Omitting the profile keeps the normal import-free translation policy.
+    pub fn load_profile(
+        language: &str,
+        source: &str,
+        optimized: bool,
+        entry: &str,
+        args: &[String],
+        features: u64,
+        system: Option<SystemProfile>,
+    ) -> Result<Self> {
         let bytes = match language {
             "rust" => c1_frontend::compile(source, optimized)?,
             "wat" => wat::parse_str(source)?,
             "wasm" => unhex(source)?,
             _ => bail!("Expected rust, wat or wasm"),
         };
-        Self::translate(bytes, language == "rust", entry, args, features)
+        let path = system.map_or(Translation::Portable, Translation::System);
+        Self::translate(bytes, language == "rust", entry, args, features, path)
     }
 
     /// Translate existing Wasm bytes, optionally reading Rust names and source-line metadata.
     pub fn from_bytes(bytes: Vec<u8>, rust: bool, entry: &str, args: &[String]) -> Result<Self> {
-        Self::translate(bytes, rust, entry, args, c1_isa::DEFAULT_FEATURES)
+        Self::translate(
+            bytes,
+            rust,
+            entry,
+            args,
+            c1_isa::DEFAULT_FEATURES,
+            Translation::Portable,
+        )
     }
 
-    /// Enforce interactive size limits, validate entry arguments, and align source lines to Wasm.
-    fn translate(
+    /// Translate binary Wasm for a specific target and host policy. Rewritten modules use
+    /// generated Wasm offsets, so only the original portable and system paths retain Rust lines.
+    pub fn translate(
         bytes: Vec<u8>,
         rust: bool,
         entry: &str,
         args: &[String],
         features: u64,
+        path: Translation<'_>,
     ) -> Result<Self> {
         ensure!(
             bytes.len() <= 16 << 20,
             "Wasm module exceeds the 16 MiB lab limit"
         );
-        let mut image = c1_translate::translate_with_features(&bytes, features)?;
+        let mut image = match path {
+            Translation::Portable => c1_translate::translate_with_features(&bytes, features)?,
+            Translation::System(profile) => {
+                c1_translate::translate_with_system_imports(&bytes, features, &profile.imports())?
+            }
+            Translation::Linked { module, provider } => {
+                c1_translate::link::translate_linked(&bytes, module, provider, features)?
+            }
+            Translation::Relaxed => {
+                c1_translate::relaxed::translate_experimental(&bytes, features)?
+            }
+        };
+        let portable = matches!(path, Translation::Portable);
+        let system = match path {
+            Translation::System(profile) => Some(profile),
+            _ => None,
+        };
         ensure!(
             image.words.len() <= 250_000,
             "Image exceeds the interactive instruction budget"
@@ -172,15 +298,23 @@ impl Program {
             sig.params,
             args.len()
         );
+        let mut handles = Vec::new();
         let args = sig
             .params
             .iter()
             .zip(args)
-            .map(|(&ty, s)| {
+            .enumerate()
+            .map(|(slot, (&ty, s))| {
+                if s.trim().starts_with('$') {
+                    let profile = system.context("Select a C1 system preset to use handles")?;
+                    ensure!(ty == Ty::I64, "{s} needs an i64 parameter");
+                    handles.push((slot, profile.handle(s.trim())?));
+                    return Ok(0);
+                }
                 argument(ty, s).with_context(|| format!("Invalid {ty:?} argument {s:?}"))
             })
             .collect::<Result<_>>()?;
-        let map = if rust {
+        let map = if rust && (portable || system.is_some()) {
             // Only the Rust frontend emits compiler names. Preserve literal WAT labels.
             for function in &mut image.functions {
                 if let Ok(name) = rustc_demangle::try_demangle(&function.name) {
@@ -201,6 +335,9 @@ impl Program {
             bytes,
             entry: entry.into(),
             args,
+            system,
+            handles,
+            portable,
             lines,
         })
     }

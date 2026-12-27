@@ -250,7 +250,7 @@ impl Emitter {
         Ok(())
     }
     /// Copy top count slots down without changing SP; low chunks go first.
-    fn place(&mut self, destination: u32, count: u32) -> Result<()> {
+    pub(super) fn place(&mut self, destination: u32, count: u32) -> Result<()> {
         ensure!(destination >= count, "placement outside live frame");
         if destination == count {
             return Ok(());

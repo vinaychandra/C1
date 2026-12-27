@@ -46,6 +46,32 @@ bytes. The [Rust compiler](../crates/frontend/README.md) has a smaller input lim
 `["6", "1"]`. The export signature determines how to parse them. `optimized`
 defaults to `false` and applies only to Rust.
 
+### A system request
+
+Omit `system` for normal compilation. Send `{"action":"imports"}` to browse
+the translator's accepted names, parameter and result types, native words and
+instruction help. This works before compilation and leaves a paused program alone.
+
+Set `system` on `compile` to choose a simulation. For example, pass
+`"system":"domain","args":["$launch"]` with [domain.wat](../examples/domain.wat).
+
+| `system` | Symbolic arguments | Imports and authority |
+| --- | --- | --- |
+| `domain` | `$launch` | `domain_create` and `domain_create_checked`. One successful creation consumes the plan. |
+| `denied` | `$launch` | Same imports and plan, but no creation power. |
+| `authority` | `$launch`, `$peer` | Also `auth_grant` and `auth_drop`. Power `1` means creation for this launch only. The peer starts without it. |
+| `lifecycle` | `$target`, `$context` | `domain_retire` and `context_release` for one disposable domain and its worker. |
+| `probe` | None | All checked imports; no management grants, backing plans or target setup. |
+
+Handles fill `i64` slots. A handle alone grants nothing. `state.system.profile`
+identifies the exercise. Creation reports `launch` and `domain` (null until
+creation); delegation adds `peer`, `granted` and `dropped`. Lifecycle reports
+`target`, `context` and `targetState` (suspended, terminated or released).
+IDs are decimal strings. Rewind reconstructs the exercise; Reset starts it over.
+`verify` returns `unavailable` because Node has no matching platform.
+
+### Machine limits
+
 Optional `config` fields:
 
 | Field | API default | Meaning |

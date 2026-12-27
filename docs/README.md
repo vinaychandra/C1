@@ -1,5 +1,9 @@
 # How C1 Lab runs a program
 
+Start with [Why C1?](why-c1.html) for the idea behind the processor. Then open
+[Inside C1](book.html) for a tour of the machine. This guide uses the second
+book’s branch example to help you find your way through the Rust code.
+
 A single Wasm operation can take several C1 instructions. You can see why with
 [branch.wat](../examples/branch.wat), a function that chooses between returning
 `7` and adding `5 + 7`.

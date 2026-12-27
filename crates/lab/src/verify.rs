@@ -25,6 +25,10 @@ pub fn verify_configured(program: &Program, mut settings: Settings) -> Value {
 
 /// Run both engines and compare raw result slots or trap causes, rejecting incomplete runs.
 fn compare(p: &Program, settings: Settings) -> Result<Value> {
+    ensure!(
+        p.portable,
+        "Verify requires the portable profile. It cannot reproduce system authority, provider bindings or relaxed choices."
+    );
     let mut native = Debugger::configured(p, settings)?;
     native.execute(Mode::Run, &[], 2_000_000);
     if let Some(error) = &native.error {

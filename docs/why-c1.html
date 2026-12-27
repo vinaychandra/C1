@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<meta name="description" content="Why should the kernel stay out of your private work, and who gets to inspect an app on your own computer? An illustrated introduction to the C1 general-purpose processor design.">
+<title>Why C1? · Who gets to see your work?</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --paper: #fafaf6; --ink: #162827; --green: #176151; --muted: #52615f;
+  --line: #cbd6d1; --wash: #ebf2e8; --wing: #749783; --sun: #bc632d;
+  --serif: Georgia, 'Times New Roman', serif;
+  --mono: 'SF Mono', ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #111719; --ink: #edf3ed; --green: #d4ee91; --muted: #a9bab9;
+    --line: #354247; --wash: #212c30; --wing: #8cae99; --sun: #f4ad77;
+  }
+}
+* { box-sizing: border-box }
+html { scroll-padding-top: 1.5rem }
+body { margin: 0; background: var(--paper); color: var(--ink); font: 17px/1.63 'Avenir Next', 'Segoe UI', sans-serif }
+main { width: min(88%, 41rem); margin: auto; padding: clamp(1.3rem, 5vw, 4rem) 0 }
+h1, h2, .lead, blockquote { font-family: var(--serif); font-weight: 400; text-wrap: balance }
+h1, h2 { line-height: 1.1; letter-spacing: -.036em }
+h1 { font-size: clamp(3.4rem, 10vw, 5.3rem); margin: .2em 0 }
+h2 { font-size: clamp(1.9rem, 5vw, 2.45rem); margin: .35em 0 .8em }
+p { margin: 1em 0; text-wrap: pretty }
+strong { font-weight: 600 }
+a { color: var(--green); text-underline-offset: .22em }
+a:hover, a:focus-visible { background: var(--wash) }
+a:focus-visible { outline: 2px solid var(--green); outline-offset: 3px }
+.kicker, .chapter, .label { font: .83rem/1.5 var(--mono); color: var(--muted); text-transform: uppercase; letter-spacing: .085em }
+.kicker { margin: 0 }
+.title { position: relative; padding: .25rem 0 .4rem }
+.bird { position: absolute; width: 32%; max-height: 100%; right: 0; bottom: 0; color: var(--green) }
+.lead { font-size: clamp(1.28rem, 3vw, 1.5rem); line-height: 1.43; margin: .5em 0 .85em }
+small, figcaption, footer, .back { color: var(--muted); font-size: .88rem; line-height: 1.55 }
+nav { margin: 2em 0 2.5em }
+nav ol { padding: 0; list-style: none; counter-reset: chapters }
+nav li { counter-increment: chapters; border-top: 1px solid var(--line) }
+nav li:last-child { border-bottom: 1px solid var(--line) }
+nav a { display: grid; align-items: center; grid-template-columns: 2.8rem 1fr; padding: .56em 0; min-height: 44px; text-decoration: none }
+nav a::before { content: counter(chapters, decimal-leading-zero); font: .81rem var(--mono); color: var(--muted) }
+section { margin: 3.25rem 0 0 }
+.chapter { display: flex; align-items: baseline; justify-content: space-between; border-top: 1px solid var(--line); padding-top: 1.25rem; gap: 1rem }
+.back { font: .84rem 'Avenir Next', 'Segoe UI', sans-serif; text-transform: none; letter-spacing: normal; padding: .6rem 0 .6rem .5rem }
+figure { border-block: 1px solid var(--line); margin: 1.55rem 0; padding: 1.15rem 0 }
+figcaption { margin-top: .95rem }
+blockquote { font-size: 1.35rem; color: var(--green); margin: 1.15em 0; line-height: 1.4 }
+.flow { display: grid; grid-template-columns: auto 1fr; gap: .55em 1.35em; margin: 0 }
+.flow dt { color: var(--green); font-weight: 600 }
+.flow dd { margin: 0 }
+.maps { display: block; width: 100%; height: auto }
+code { font: .88em/1.5 var(--mono); font-variant-ligatures: none; overflow-wrap: anywhere }
+footer { border-top: 1px solid var(--line); margin-top: 2rem; padding-top: .4rem }
+@media (max-width: 540px) {
+  body { font-size: 16px }
+  .flow { display: block } .flow dd + dt { margin-top: .75em }
+  .back { flex-shrink: 0 }
+  .bird { width: 30% } .chapter { letter-spacing: .05em }
+}
+@media print {
+  @page { size: 180mm 250mm; margin: 17mm 17mm 18mm;
+    @bottom-left { content: 'Why C1?'; font: italic 10pt Georgia,serif; color: #52615f }
+    @bottom-right { content: counter(page); font: 10pt Georgia,serif; color: #52615f }
+  }
+  :root { color-scheme: light; --paper: #fff; --ink: #162827; --green: #176151; --muted: #52615f; --line: #cbd6d1; --wash: #ebf2e8; --wing: #749783; --sun: #bc632d }
+  body { font-size: 12pt; line-height: 1.49; print-color-adjust: exact }
+  main { padding: 0; width: 100% }
+  h1 { font-size: 46pt } h2 { font-size: 23pt } .lead { font-size: 16pt }
+  .chapter { border: 0; padding-top: 0 } .chapter,.kicker,.label { font-size: 10pt }
+  section { break-before: page; margin: 0 } .back { display: none }
+  p { margin: .83em 0; orphans: 3; widows: 3 }
+  figure { margin: 1.1em 0; padding: .85em 0; break-inside: avoid }
+  blockquote { font-size: 15pt } figcaption,small,footer { font-size: 10.75pt }
+  header p { margin: .65em 0 }
+  nav { margin: 1em 0 0 } nav ol { margin: .5em 0 0 }
+  nav a { padding: .23em 0; min-height: 0 }
+  #lab p { margin: .65em 0 } footer { margin-top: .85em }
+}
+</style>
+</head>
+<body>
+<main>
+<header>
+<p class="kicker">C1 &nbsp;/&nbsp; A first encounter</p>
+<div class="title">
+<h1>Why C1?</h1>
+<svg class="bird" viewBox="0 0 230 112" aria-hidden="true">
+  <g fill="none" stroke="currentColor" stroke-linecap="round">
+    <path d="M4 99 Q75 92 136 94 T226 87 M169 94 Q189 87 196 75" stroke-width="1.6"/>
+    <path d="M196 76 Q191 60 207 55 Q209 68 196 76 M189 83 Q173 82 171 70 Q186 70 189 83" fill="var(--wing)" stroke="none"/>
+    <path d="M97 75 l-3 18 -7 2 M113 77 l4 16 -7 1" stroke-width="2"/>
+  </g>
+  <path fill="currentColor" d="M61 39 L77 35 C82 14 104 11 116 30 C129 50 137 49 173 65 L199 72 L184 75 L196 85 L136 70 Q123 86 101 82 Q75 76 75 44 Z"/>
+  <path fill="var(--wing)" d="M100 47 C119 39 131 56 157 65 Q123 70 100 47"/>
+  <path fill="var(--sun)" d="M76 44 Q89 57 101 54 Q115 70 107 81 Q77 78 76 44"/>
+  <circle cx="90" cy="31" r="2.7" fill="var(--paper)"/>
+  <path d="M52 28 Q43 36 51 45 M43 21 Q28 35 41 51 M33 14 Q12 35 30 58" stroke="currentColor" stroke-width="1.7" fill="none" stroke-linecap="round"/>
+</svg>
+</div>
+<p class="lead">Mira wants to keep the operating system out of her work. She also wants to look inside an app that says she can’t. It’s her laptop. Can she do both?</p>
+<p>Mira studies rare birds. She’s written a program that finds nests in thousands of photographs. Her code is unpublished, and the locations of the nests must stay private.</p>
+<p><strong>C1 is a design for a general-purpose processor.</strong> It starts with a distinction: the software that manages a computer doesn’t own it.</p>
+<p>On her laptop, Mira chooses which tools to trust, even if the manufacturer recommends others. The processor keeps her private code and memory off limits to anyone she hasn’t authorized, including the operating system’s kernel.</p>
+</header>
+<nav id="contents" aria-label="Contents">
+<div class="label">Contents</div>
+<ol>
+<li><a href="#kernel">What does the kernel need to know?</a></li>
+<li><a href="#domain">A private workspace</a></li>
+<li><a href="#launch">Who chooses the translator?</a></li>
+<li><a href="#owner">When an app says “don’t look”</a></li>
+<li><a href="#pause">What happens when a call comes in?</a></li>
+<li><a href="#share">One nest, one ranger</a></li>
+<li><a href="#reuse">After the survey ends</a></li>
+<li><a href="#lab">Try it in C1 Lab</a></li>
+</ol>
+</nav>
+<article aria-label="Mira’s survey">
+<section id="kernel" aria-labelledby="h-kernel">
+<div class="chapter">01 / The kernel<a class="back" href="#contents">Contents ↑</a></div>
+<h2 id="h-kernel">What does the kernel need to know?</h2>
+<p>It’s Friday afternoon. Mira starts the survey on her laptop, opens her mail and puts on some music. The survey could keep the processor busy for hours. She’d still like to hear the next song.</p>
+<p>The <strong>kernel</strong> is the part of the operating system that manages the computer’s resources. It decides when each program gets a turn on the processor and finds memory for the programs to use.</p>
+<p>On many computers, the kernel can also read that memory. A flaw in the kernel could expose every location Mira’s program finds, even if the program itself never shares a single one.</p>
+<blockquote>To give the music player a turn, the kernel needs to know which program to pause. Why should it need to know where a bird nests?</blockquote>
+<p>In C1, the processor keeps those powers separate. Mira relies on the kernel to give her program time to run. She doesn’t have to rely on its good behavior to keep her work private. Even someone who takes control of the kernel still needs permission to read it.</p>
+</section>
+<section id="domain" aria-labelledby="h-domain">
+<div class="chapter">02 / Ownership<a class="back" href="#contents">Contents ↑</a></div>
+<h2 id="h-domain">A private workspace</h2>
+<p>Imagine Mira’s laptop has a C1 processor. Her survey runs in a private workspace. C1 calls this a <strong>domain</strong>. It gives the running program an identity the kernel can’t impersonate.</p>
+<p>Mira’s program can use its own code and memory. Other programs can read only what she authorizes them to read.</p>
+<figure>
+<dl class="flow">
+<dt>Private code</dt><dd>Mira’s instructions for telling a nest from a tangle of branches.</dd>
+<dt>Private memory</dt><dd>The photographs she’s examining, the map she’s building and even the matches she’ll later discard.</dd>
+</dl>
+<figcaption>Saving the map to a file is a separate step. The locations already exist in memory before Mira ever presses Save.</figcaption>
+</figure>
+<p>Suppose the kernel tries to pass off a photograph as part of the music player’s memory. C1 checks who owns the storage. Giving the same bytes a different address doesn’t change their owner. The music player gets no access.</p>
+<p>Even if Mira runs the same program in a second domain, it can’t read the first survey’s results just because the code is identical.</p>
+</section>
+<section id="launch" aria-labelledby="h-launch">
+<div class="chapter">03 / Starting a program<a class="back" href="#contents">Contents ↑</a></div>
+<h2 id="h-launch">Who chooses the translator?</h2>
+<p>Suppose someone quietly changed Mira’s program so it sent them a copy of every photograph it opened. A private workspace wouldn’t help. The leak would come from inside.</p>
+<p>To understand how C1 prevents the kernel from making that change, follow the survey from Mira’s desk to the processor.</p>
+<figure>
+<dl class="flow">
+<dt>Source code</dt><dd>Mira writes her survey in Rust. A compiler turns it into a portable form called WebAssembly, or Wasm.</dd>
+<dt>Translation</dt><dd>A translator checks the Wasm and turns it into instructions the C1 processor understands.</dd>
+<dt>Execution</dt><dd>C1 runs the approved instructions. The kernel can’t slip in a replacement.</dd>
+</dl>
+<figcaption>Wasm is portable. Mira can take the same program to a different computer and use a translator for that machine. She doesn’t need a browser.</figcaption>
+</figure>
+<p>The translator sees the program and decides which instructions to produce. If the kernel could choose the translator, it could have that translator add the very instructions that leak Mira’s photographs.</p>
+<p>On Mira’s laptop, <strong>Mira chooses</strong>. The manufacturer can supply a translator. The kernel can deliver an update. Neither gets to decide on Mira’s behalf which translators the machine will trust.</p>
+</section>
+<section id="owner" aria-labelledby="h-owner">
+<div class="chapter">04 / Device ownership<a class="back" href="#contents">Contents ↑</a></div>
+<h2 id="h-owner">When an app says “don’t look”</h2>
+<p>While preparing a map for the park rangers, Mira deletes a pin. She switches maps and the pin reappears. Is the app still keeping the location in memory?</p>
+<p>The publisher has a rule: <em>don’t let anyone inspect this app’s memory.</em> Mira likes that rule when it keeps other programs out. She objects when it keeps <em>her</em> out.</p>
+<blockquote>If only the manufacturer could approve a translator, the manufacturer could decide what Mira is allowed to run or inspect.</blockquote>
+<p>As the device owner, Mira can replace the translator with one that lets her inspect the map app’s memory. She doesn’t need permission from the app’s publisher or the laptop manufacturer.</p>
+<p>She runs this version with a made-up location and deletes the pin. There it is, still in memory, in the list of changes the app keeps for its Undo button.</p>
+<p>C1 treats the inspectable version as a different app. It can’t open the original app’s private workspace. And Mira hasn’t given the kernel any new rights over her survey.</p>
+<p>On a borrowed computer, someone else gets to choose the translator. That’s a good reason to ask who owns the machine before trusting it with a secret.</p>
+</section>
+<section id="pause" aria-labelledby="h-pause">
+<div class="chapter">05 / Interruption<a class="back" href="#contents">Contents ↑</a></div>
+<h2 id="h-pause">What happens when a call comes in?</h2>
+<p>Mira’s laptop rings. The kernel pauses the survey so the call app can play the ringtone. At that instant, her program has just found a nest beside the north footbridge.</p>
+<p>To continue later, the computer must remember exactly where the program stopped and the values it was using. Those values might include the location of the nest.</p>
+<figure>
+<dl class="flow">
+<dt>C1 keeps</dt><dd>The location, the unfinished calculation and the next instruction, all inside the protected workspace.</dd>
+<dt>The kernel gets</dt><dd>A reference it can use to ask C1 to resume the survey.</dd>
+</dl>
+<figcaption>The reference identifies the paused job. It doesn’t contain a readable copy of the job.</figcaption>
+</figure>
+<p>Suppose the survey paused just before checking whether Mira approved sharing the location with a ranger. A dishonest kernel might try to restart it one step later, as if she’d already said yes.</p>
+<p>The kernel can say “continue.” It can’t say “skip a step.” The processor picks up where the survey stopped, so the program still checks Mira’s decision.</p>
+</section>
+<section id="share" aria-labelledby="h-share">
+<div class="chapter">06 / Sharing<a class="back" href="#contents">Contents ↑</a></div>
+<h2 id="h-share">One nest, one ranger</h2>
+<p>A maintenance crew plans to cut back the trees near the footbridge on Monday. Jo, the ranger responsible for that stretch of river, needs to know which tree to leave alone.</p>
+<p>Jo stops by. Mira opens the map app on her laptop, in a separate domain from the survey. She selects the area around the bridge. Her survey program copies that small section into a separate piece of memory and gives the map app permission to read it.</p>
+<figure>
+<svg class="maps" viewBox="0 0 520 180" role="img" aria-labelledby="map-title map-desc">
+<title id="map-title">Mira’s survey and the detail she shares with Jo</title>
+<desc id="map-desc">Three nest markers appear on Mira’s map. A dashed outline selects the one beside the bridge. Jo’s map shows only that site.</desc>
+<defs>
+  <g id="nest" fill="var(--sun)" stroke="var(--paper)" stroke-width="2"><circle r="7"/><circle r="2" fill="var(--paper)" stroke="none"/></g>
+  <g id="grove" fill="var(--wing)"><path d="M-4 0L0 -10L4 0Z M4 3L9 -10L14 3Z M-12 4L-8 -5L-4 4Z"/></g>
+  <g id="bridge" fill="none" stroke="var(--ink)" stroke-width="2"><path d="M-13 3L11 -6 M-11 8L13 -1 M-8 1L-6 6 M-1 -2L1 3 M6 -4L8 1"/></g>
+</defs>
+<g fill="var(--wash)"><rect y="26" width="238" height="148" rx="6"/><rect x="282" y="26" width="238" height="148" rx="6"/></g>
+<g fill="var(--ink)" font-family="Georgia,serif" font-size="19"><text x="0" y="18">Mira’s survey</text><text x="282" y="18">Jo’s map</text></g>
+<g fill="none" stroke="var(--green)" stroke-linecap="round">
+  <path d="M28 29 C23 81 123 45 142 88 S140 140 199 171" stroke-width="5"/>
+  <path d="M346 31 C386 45 382 79 398 107 S423 150 467 169" stroke-width="10"/>
+  <path d="M10 133 Q108 104 146 95 L229 67 M292 146 Q345 120 396 103 L512 65" stroke-dasharray="4 5" stroke-width="1.5"/>
+  <rect x="95" y="63" width="101" height="69" rx="3" stroke-dasharray="5 4"/>
+  <path d="M248 100h23m-7 -7l7 7 -7 7" stroke-width="2"/>
+</g>
+<use href="#grove" x="60" y="113"/><use href="#grove" x="82" y="55"/><use href="#grove" x="113" y="153"/><use href="#grove" x="213" y="47"/>
+<use href="#bridge" x="146" y="95"/><use href="#nest" x="55" y="82"/><use href="#nest" x="170" y="108"/><use href="#nest" x="74" y="145"/>
+<g transform="translate(396 103) scale(2.1)"><use href="#bridge"/><use href="#nest" x="24" y="13"/></g>
+</svg>
+<figcaption>The dots mark nests. Jo gets the part inside the dashed line. Mira’s code and the rest of her survey stay private.</figcaption>
+</figure>
+<p>The kernel can give both programs time to run without seeing either map. If the map app tries to read beyond the part Mira shared, the processor refuses.</p>
+<p>When Mira withdraws permission, the map app can’t read that memory again. But she’s seen what the Undo button can remember. That’s why she shared only one location in the first place.</p>
+</section>
+<section id="reuse" aria-labelledby="h-reuse">
+<div class="chapter">07 / The limits of trust<a class="back" href="#contents">Contents ↑</a></div>
+<h2 id="h-reuse">After the survey ends</h2>
+<p>That evening Mira closes the survey and starts editing a film. The video editor needs a lot of memory. Some of the space it gets could be the very space that held her map.</p>
+<p>C1 requires the system to clear that memory before another program gets it. If the kernel could hand over the old contents, it would only have to wait until Mira finished to read everything she’d kept private.</p>
+<p>A hostile kernel could also try to force the issue. A manager with permission to end the survey can cut it short. Even then, the same clearing rule applies.</p>
+<blockquote>Mira can lose an afternoon’s work without losing control of who can read it.</blockquote>
+<p>There are still things she has to trust. She needs a safe way to bring the photographs into her program and display the results. If she puts a copy on a public drive, the processor can’t make it private.</p>
+<p>On Monday, Jo flags the tree by the footbridge. The crew trims the rest of the path. Nobody had to circulate a map of every nest to save that one.</p>
+</section>
+<section id="lab" aria-labelledby="h-lab">
+<div class="chapter">08 / Optional exercise<a class="back" href="#contents">Contents ↑</a></div>
+<h2 id="h-lab">Try it in C1 Lab</h2>
+<p>C1 is a processor design. Today you can try its rules in a software simulator. The simulator lets you inspect the machine from outside, so don’t put private information into it.</p>
+<p>Try giving a program the same request twice, once without permission and once with it. The request is to create a new domain, like the private workspace Mira used.</p>
+<figure>
+<dl class="flow">
+<dt>First run</dt><dd>In <strong>Example</strong>, choose <strong>WAT · domain create denied</strong>. Click <strong>Compile</strong>, then <strong>Run</strong>. You’ll see <code>0, 1</code>: no domain, request refused.</dd>
+<dt>Second run</dt><dd>Change only <strong>C1 system imports</strong> to <strong>Domain create</strong>. Compile and run again. You’ll see a new domain number followed by <code>0</code> for success.</dd>
+</dl>
+</figure>
+<p>The instructions were identical. The difference was the permission the processor checked when the program ran.</p>
+<p>Notice the word <em>suspended</em> next to the new domain. The program created a workspace, but that alone gives it no right to read the code or memory inside.</p>
+<p>This small experiment shows how C1 checks permission to create a domain. It doesn’t test the privacy of Mira’s map.</p>
+</section>
+</article>
+<footer>
+<p>To start C1 Lab with Rust installed, run <code>cargo run --locked -p c1-lab -- serve</code> in the project folder and open the address it prints. For a closer look at the machine, read <cite>Inside C1</cite>.</p>
+</footer>
+</main>
+</body>
+</html>

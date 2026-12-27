@@ -184,13 +184,6 @@ fn remaining_fp_operations_require_extension_but_dead_code_does_not() {
                 "f{width}.const 1 f{width}.const 2 f{width}.{op} drop"
             ));
         }
-        for int in [32, 64] {
-            for sign in ["s", "u"] {
-                sources.push(format!(
-                    "i{int}.const 1 f{width}.convert_i{int}_{sign} drop"
-                ));
-            }
-        }
     }
     sources.extend([
         "f64.const 1 f32.demote_f64 drop".into(),

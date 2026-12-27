@@ -12,18 +12,70 @@ it cannot satisfy. The host decides whether to seal and run the resulting image.
 2. `control.rs` turns structured labels into jumps and places carried values only
    on taken edges. Ordinary calls, recursion, direct tail calls and multi-value
    results retain their Wasm stack behavior.
-3. `indirect.rs` lowers `call_indirect` to one table lookup followed by compatible
-   local-function comparisons and direct calls. `division.rs`, `bulk.rs` and
+3. `indirect.rs` reads a table entry once and checks its signature. `call_indirect`
+   calls the selected function; `return_call_indirect` reuses the caller's
+   frame instead. `division.rs`, `bulk.rs` and
    `soft_float.rs` supply portable helpers when their native features are absent.
 4. The emitter places aligned literal records and validates every final encoding,
    including record presence, padding and feature requirements. Locals are zeroed;
    reserve-only allocation is rejected because this producer has no initialization
    proof for it.
 
-Source mappings retain function names, original byte offsets and readable Wasm
+Ordinary translations retain function names, original byte offsets and readable Wasm
 operators, including erased and dead operations. Each emitted word has an origin
 or is marked synthetic. Frame metadata includes private scratch locals and
 conservative operand peaks. Debug metadata never controls execution.
+
+## Choose a translation path
+
+Normal translation rejects imports. The host can choose one of three alternatives.
+Run these commands from the repository root. Replace `run` immediately after
+`--` with `disasm` to see the instructions. `verify` is for the normal path only.
+
+**System imports.** A platform can call `translate_with_system_imports` with
+an explicit list of permitted names in module `c1`. Every declaration must
+match, even if unused. A direct call becomes a checked C1 request. The
+translator rejects re-exporting the import, taking its reference or tail-calling
+it. These modules cannot use a start function or indirect calls.
+
+```sh
+cargo run --locked -p c1-lab -- run --system domain examples/domain.wat run '$launch'
+cargo run --locked -p c1-lab -- run --system denied examples/domain.wat run '$launch'
+```
+
+The WAT calls `domain_create_checked` twice. With the grant, expect a nonzero
+domain ID, success `0`, then `0, 1` for the spent launch. Without it, both
+requests return `0, 1`. The [Rust example](../../examples/domain.rs) calls
+`domain_create`, which drops the status and returns the ID or zero. The
+[other lab presets](../../docs/contracts.md#a-system-request) let you try delegation,
+retirement and refusal. The [full translator ABI](src/system.rs) covers
+the [checked requests](../../DRAFT2-ISA.md#63-protected-operation-abi--proposed-packing).
+Approval to emit an instruction never supplies the caller's runtime authority.
+
+**Ordinary imports.** The host selects one Wasm provider by name. Here the
+provider doubles `6` and the caller adds one, returning `13`.
+
+```sh
+cargo run --locked -p c1-lab -- run --link arithmetic examples/provider.wat examples/import.wat run 6
+```
+
+[`link::translate_linked`](src/link.rs) checks names and signatures and combines
+the modules before lowering. The provider can call its own numeric functions
+but cannot have imports, memory, tables, globals or a start function. This is
+static composition, not a general host interface or a cross-domain call.
+
+**Relaxed SIMD experiment.** Draft 2 excludes vector instructions. The separate
+[`relaxed`](src/relaxed.rs) path expands a small straight-line subset into scalar
+Wasm and runs the result on C1. This example selects lanes from both inputs:
+
+```sh
+cargo run --locked -p c1-lab -- run --relaxed examples/relaxed.wat run 9 7
+```
+
+Expect `9, 7`. The four integer `relaxed_laneselect` widths use bit selection.
+`i8x16.relaxed_swizzle` returns zero for out-of-range indices. Functions need
+scalar interfaces. Neither this experiment nor the linker preserves original
+Wasm offsets: their listings refer to the generated module.
 
 ## Native and portable paths
 
@@ -36,7 +88,7 @@ Constants retain their bits and reinterpretations need no instruction.
 | Missing feature | Portable lowering |
 | --- | --- |
 | DIV | All signed/unsigned i32/i64 division and remainder forms, with native arithmetic trap diagnostics. |
-| FP | f32/f64 sign operations, comparisons, min/max, integral rounding and all trapping/saturating float-to-integer conversions. |
+| FP | Sign operations, comparisons, min/max, integral rounding, trapping and saturating float-to-integer conversions, and all eight integer-to-float conversions. |
 | BULK | `memory.fill` and `memory.copy` on private owned memories only. `memory.init` still requires BULK. |
 
 Each reachable helper site gets a private ordinary function and keeps its own
@@ -55,12 +107,17 @@ zero. The implementation emits integer instructions rather than executing host F
 
 ## Explicit limits
 
-**Unsupported inputs.** Imports, indirect tail calls, SIMD, GC, typed function
-references, exceptions, extended constant expressions, shared globals/tables,
-custom page sizes, atomic wait/notify, segment drop and table bulk/growth are
-rejected. Without FP, reachable add/sub/mul/div/sqrt, integer-to-float conversions,
-demote and promote are also rejected. `memory.grow 0` returns current pages;
-positive growth always returns the width-correct failure value without mutation.
+**Remaining gaps.** The translator rejects Wasm atomic wait/notify, `data.drop`,
+`elem.drop` and `table.init`. Without native FP it still rejects floating-point
+add/sub/mul/div/sqrt and demote/promote. The normal path also excludes SIMD,
+GC, typed function references, exceptions, extended constant expressions,
+shared globals/tables and custom page sizes.
+
+**Tables and growth.** `table.fill` and `table.copy` check whole ranges before
+writing, then use scalar loops over private, unexported tables. Overlap preserves
+the original entries. Images using these helpers reject shared bindings. A zero
+delta to `memory.grow` or `table.grow` returns the current size. The bounded
+allocator refuses positive growth with the width-correct all-ones result.
 
 **Indirect dispatch is single-instance only.** The trusted instantiator must keep
 references local: zero is null and function index `f` is represented by `f + 1`.

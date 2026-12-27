@@ -217,6 +217,11 @@ impl<'p> Debugger<'p> {
                     }
                     continue;
                 }
+                Ok(Step::Instruction { pc, .. }) if self.program.system.is_some() => {
+                    if let Some(&word) = self.program.image.words.get((pc / 4) as usize) {
+                        self.cpu.0.observe_request(word);
+                    }
+                }
                 Ok(Step::Instruction { .. } | Step::Transition(_)) => {}
                 other => {
                     self.error = Some(format!("Lab machine stopped: {other:?}"));
@@ -326,10 +331,14 @@ impl<'p> Debugger<'p> {
                 .collect::<Vec<_>>()
         });
         let base = c.stack.len().saturating_sub(PAGE_SIZE);
-        json!({"pc":c.pc,"sp":8*c.stack.len(),"fp":8*c.fp,"csp":24*c.depth,"depth":c.depth,"function":c.function,"steps":self.steps,"op":op,"line":line,
+        let mut state = json!({"pc":c.pc,"sp":8*c.stack.len(),"fp":8*c.fp,"csp":24*c.depth,"depth":c.depth,"function":c.function,"steps":self.steps,"op":op,"line":line,
         "stack":slots(&c.stack[base..]),"stackBase":base,"globals":slots(&c.globals[..c.globals.len().min(PAGE_SIZE)]),"memory":memory,
         "edited":self.edited,"globalCount":c.globals.len(),"memorySizes":c.memories.iter().map(Vec::len).collect::<Vec<_>>(),
         "machine":self.machine_state(),"results":results,
-        "fault":self.fault.as_ref().map(ToString::to_string).or_else(||self.error.clone()),"stop":self.stop})
+        "fault":self.fault.as_ref().map(ToString::to_string).or_else(||self.error.clone()),"stop":self.stop});
+        if let Some(system) = c.0.system_state() {
+            state["system"] = system;
+        }
+        state
     }
 }

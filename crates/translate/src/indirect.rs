@@ -1,7 +1,9 @@
 //! Dispatch local funcref handles using only sealed branches and direct calls.
 //!
-//! `Dispatch::lower` captures one table lookup, checks null, then searches only
-//! structurally compatible functions. References must belong to this image:
+//! `Dispatch::lower` and `Dispatch::lower_tail` capture one table lookup, check
+//! null, then search only structurally compatible functions. Tail arms preflight
+//! before argument placement and reuse the existing private frame. References
+//! must belong to this image:
 //! zero denotes null and function index plus one denotes a local function.
 use super::{Emitter, Result, ensure};
 use std::collections::BTreeMap;
@@ -60,6 +62,35 @@ impl Dispatch {
         table: u32,
         scratch: u32,
     ) -> Result<bool> {
+        self.lower_dispatch(e, types, ty, table, scratch, None)
+    }
+
+    /// Tail-dispatch one captured reference, reusing the current private frame.
+    /// `height` includes the table index before the Wasm operator; `scratch` is
+    /// the final local slot. Return whether any structurally matching arm exists,
+    /// not whether the caller remains live: every path here transfers or traps.
+    pub(super) fn lower_tail(
+        &mut self,
+        e: &mut Emitter,
+        types: TypesRef<'_>,
+        ty: u32,
+        table: u32,
+        scratch: u32,
+        height: u32,
+    ) -> Result<bool> {
+        self.lower_dispatch(e, types, ty, table, scratch, Some(height))
+    }
+
+    /// Share capture, structural matching, budget and traps across both call forms.
+    fn lower_dispatch(
+        &mut self,
+        e: &mut Emitter,
+        types: TypesRef<'_>,
+        ty: u32,
+        table: u32,
+        scratch: u32,
+        tail_height: Option<u32>,
+    ) -> Result<bool> {
         let index = self.index.get_or_insert_with(|| Index::new(types));
         let candidates = &index.buckets[index.by_type[&types.core_type_at_in_module(ty)]];
         self.arms += candidates.len();
@@ -88,8 +119,12 @@ impl Dispatch {
             e.emit(0x08510000); // i64.eq, not a truncated handle comparison
             let miss = e.emit(0x11000000);
             e.emit(0x02000001); // remove the saved index, leaving Wasm arguments
-            e.index(0x18, 0x1c, target.into());
-            exits.push(e.emit(0x10000000));
+            if let Some(height) = tail_height {
+                tail_entry(e, target, scratch, height)?;
+            } else {
+                e.index(0x18, 0x1c, target.into());
+                exits.push(e.emit(0x10000000));
+            }
             e.patch_jump(miss, e.image.words.len())?;
         }
         e.constant(table.into(), false);
@@ -102,4 +137,20 @@ impl Dispatch {
         }
         Ok(!candidates.is_empty())
     }
+}
+
+/// Preflight a sealed target before copying its arguments over the current frame.
+/// After dropping the index, SP is `scratch + height` slots above FP: the
+/// scratch local adds one slot and consuming the index removes one. Copy low
+/// chunks first so overlapping argument ranges remain intact, then commit the
+/// same direct target without consulting the mutable table again.
+fn tail_entry(e: &mut Emitter, target: u32, scratch: u32, height: u32) -> Result<()> {
+    let count = e.image.functions[target as usize].sig.params.len() as u32;
+    let destination = scratch
+        .checked_add(height)
+        .ok_or_else(|| anyhow::anyhow!("tail argument placement exceeds frame range"))?;
+    e.index(0x57, 0x58, target.into());
+    e.place(destination, count)?;
+    e.index(0x5a, 0x5b, target.into());
+    Ok(())
 }

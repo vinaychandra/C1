@@ -283,6 +283,11 @@ fn wasm_help(name: &str) -> Option<Help> {
             "[…, arguments…, index] → […, results…] after return",
             "The index is on top. An out-of-bounds index, a null entry or a function with the wrong signature traps before the call.",
         ),
+        "return_call_indirect" => (
+            "Look up a function in a table and replace the current call frame with its frame.",
+            "[…, arguments…, index] → callee; its results go directly to the caller",
+            "The lookup checks bounds, null and the signature before the transfer. No new return address is needed.",
+        ),
         "return_call" => (
             "Tail-call the indexed function instead of returning here.",
             "[…, arguments…] → callee; its results go to this function's caller",
@@ -297,6 +302,21 @@ fn wasm_help(name: &str) -> Option<Help> {
             "Pop a value and write a mutable global variable.",
             "[…, value] → […]",
             "Wasm validation rejects writes to immutable globals.",
+        ),
+        "table.grow" => (
+            "Request more table entries, each initialized to the supplied reference.",
+            "[…, reference, additional_elements] → […, old_size or −1]",
+            "Zero reads the current size. This bounded allocator refuses positive growth without changing the table.",
+        ),
+        "table.fill" => (
+            "Write the same reference into a range of table entries.",
+            "[…, start, reference, count] → […]",
+            "The complete range must fit before the first write. Counts are in elements, not bytes.",
+        ),
+        "table.copy" => (
+            "Copy references from one table range to another.",
+            "[…, destination, source, count] → […]",
+            "Both ranges must fit. Overlapping ranges in the same table copy the original values.",
         ),
         "memory.grow" => (
             "Request additional 64-KiB pages and return the previous size.",

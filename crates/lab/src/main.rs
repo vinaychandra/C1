@@ -6,12 +6,28 @@
 
 mod server;
 use anyhow::{Context, Result, bail, ensure};
-use c1_lab::{Debugger, Mode, Program, verify};
+use c1_lab::{Debugger, Mode, Program, SystemProfile, Translation, verify};
 use std::{env, fs, path::Path};
 
 /// Usage text shared by help output and invalid command or file diagnostics.
-const HELP: &str =
-    "c1-lab serve [port]\nc1-lab run|verify|disasm FILE.rs|FILE.wat|FILE.wasm [export [args...]]";
+const HELP: &str = "c1-lab serve [port]
+c1-lab run|disasm [--system domain|denied|authority|lifecycle|probe | --link MODULE PROVIDER | --relaxed] FILE [export [args...]]
+c1-lab verify FILE [export [args...]]
+FILE: .rs, .wat or .wasm. Quote handles: '$launch' (domain, denied, authority),
+'$peer' (authority), '$target' and '$context' (lifecycle). Probe grants no powers.";
+
+/// Keep file access in the CLI. No guest import or HTTP parameter can select a host path.
+fn module_bytes(file: &str) -> Result<(Vec<u8>, bool)> {
+    match Path::new(file).extension().and_then(|s| s.to_str()) {
+        Some("wasm") => Ok((fs::read(file)?, false)),
+        Some("wat") => Ok((wat::parse_str(fs::read_to_string(file)?)?, false)),
+        Some("rs") => Ok((
+            c1_frontend::compile(&fs::read_to_string(file)?, false)?,
+            true,
+        )),
+        _ => bail!("{HELP}"),
+    }
+}
 
 /// Select a server or file workflow and fail unsuccessful verification or bounded execution.
 fn main() -> Result<()> {
@@ -28,20 +44,38 @@ fn main() -> Result<()> {
         "run" | "verify" | "disasm" => (),
         _ => bail!("{HELP}"),
     }
-    let file = args.next().context(HELP)?;
+    let first = args.next().context(HELP)?;
+    let (module, provider);
+    let path = match first.as_str() {
+        "--system" => Translation::System(match args.next().as_deref() {
+            Some("domain") => SystemProfile::Domain,
+            Some("denied") => SystemProfile::Denied,
+            Some("authority") => SystemProfile::Authority,
+            Some("lifecycle") => SystemProfile::Lifecycle,
+            Some("probe") => SystemProfile::Probe,
+            _ => bail!("{HELP}"),
+        }),
+        "--link" => {
+            module = args.next().context(HELP)?;
+            (provider, _) = module_bytes(&args.next().context(HELP)?)?;
+            Translation::Linked {
+                module: &module,
+                provider: &provider,
+            }
+        }
+        "--relaxed" => Translation::Relaxed,
+        _ => Translation::Portable,
+    };
+    let file = if matches!(path, Translation::Portable) {
+        first
+    } else {
+        ensure!(command != "verify", "Verify requires the portable profile");
+        args.next().context(HELP)?
+    };
     let entry = args.next().unwrap_or_else(|| "run".into());
     let argv = args.collect::<Vec<_>>();
-    let p = match Path::new(&file).extension().and_then(|s| s.to_str()) {
-        Some("wasm") => Program::from_bytes(fs::read(&file)?, false, &entry, &argv)?,
-        Some(ext @ ("rs" | "wat")) => Program::load(
-            if ext == "rs" { "rust" } else { "wat" },
-            &fs::read_to_string(&file)?,
-            false,
-            &entry,
-            &argv,
-        )?,
-        _ => bail!("{HELP}"),
-    };
+    let (bytes, rust) = module_bytes(&file)?;
+    let p = Program::translate(bytes, rust, &entry, &argv, c1_isa::DEFAULT_FEATURES, path)?;
     match command.as_str() {
         "verify" => {
             let result = verify(&p);
@@ -49,6 +83,9 @@ fn main() -> Result<()> {
             ensure!(result["status"] == "match", "Verification did not match");
         }
         "disasm" => {
+            if matches!(path, Translation::Linked { .. } | Translation::Relaxed) {
+                println!("Wasm offsets refer to the generated module, not the original source.");
+            }
             for (i, &word) in p.image.words.iter().enumerate() {
                 let pc = i as u64 * 4;
                 let op = p.image.origins[i]
