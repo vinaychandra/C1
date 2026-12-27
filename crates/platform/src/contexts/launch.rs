@@ -17,6 +17,64 @@ pub(super) struct Launch {
     scheduler: Option<ContextId>,
 }
 impl Contexts {
+    /// Reserve identifiers without publishing a domain, root or admitted launch.
+    pub(crate) fn reserve_successor(
+        &mut self,
+        predecessor: ContextId,
+    ) -> Result<(LaunchId, DomainId, ContextId), Status> {
+        let old = self.contexts.get(&predecessor).ok_or(Status::Unavailable)?;
+        if !self.boot
+            || old.spec.role != Role::Worker
+            || old.state == State::Terminated
+            || !self.domain_live(old.domain)
+            || self.successors.values().any(|r| r.0 == predecessor)
+        {
+            return Err(Status::Unavailable);
+        }
+        let root = ContextId(
+            predecessor
+                .raw()
+                .checked_add(1 << 32)
+                .ok_or(Status::Unavailable)?,
+        );
+        let next = self.next.checked_add(2).ok_or(Status::Unavailable)?;
+        let launch = LaunchId(self.next);
+        let domain = DomainId(self.next + 1);
+        let spec = ContextSpec::worker(launch.raw(), domain.raw(), old.spec.stacks, 0);
+        self.next = next;
+        self.successors
+            .insert(launch, (predecessor, domain, root, spec));
+        Ok((launch, domain, root))
+    }
+
+    /// Admit the reserved root only after the predecessor's domain and slot are gone.
+    pub(crate) fn admit_successor(
+        &mut self,
+        launch: LaunchId,
+        scheduler: ContextId,
+    ) -> Result<ContextSpec, Status> {
+        let (old, _, _, spec) = self.successors.get(&launch).ok_or(Status::Unavailable)?;
+        if self.contexts.contains_key(old)
+            || self.launches.contains_key(&launch)
+            || !self.contexts.get(&scheduler).is_some_and(|w| {
+                w.state != State::Terminated
+                    && w.spec.role == Role::Worker
+                    && self.domain_live(w.domain)
+            })
+        {
+            return Err(Status::Unavailable);
+        }
+        let spec = spec.clone();
+        self.launches.insert(
+            launch,
+            Launch {
+                ceiling: BTreeSet::new(),
+                root: spec.clone(),
+                scheduler: Some(scheduler),
+            },
+        );
+        Ok(spec)
+    }
     /// Trusted admission hook, not a guest request. The host has verified the
     /// exact package, entry, argument types, resident stacks and launch contract.
     /// May be used after boot for newly approved offline translations.
@@ -74,8 +132,11 @@ impl Contexts {
             return Err(Status::Unavailable);
         }
         // Reserve both identities before publication so exhaustion changes nothing.
-        let domain = DomainId(self.next);
-        let context = self.context_id(true)?;
+        let (domain, context) = if let Some((_, domain, root, _)) = self.successors.get(&plan) {
+            (*domain, *root)
+        } else {
+            (DomainId(self.next), self.context_id(true)?)
+        };
         self.domains.insert(
             domain,
             Domain {
@@ -101,6 +162,7 @@ impl Contexts {
             self.routes.insert(Route::Scheduler(context), s);
         }
         self.launches.remove(&plan);
+        self.successors.remove(&plan);
         Ok((domain, context))
     }
 }

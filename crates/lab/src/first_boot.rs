@@ -9,7 +9,8 @@ mod monitor;
 use c1_isa::{Function, Image};
 use c1_platform::{
     contexts::{
-        ContextId, ContextSpec, Contexts, Permission, Power, Role, Route, Scope, Status, Transition,
+        ContextId, ContextSpec, Contexts, DomainId, LaunchId, Permission, Power, Role, Route,
+        Scope, Status, Transition,
     },
     devices::{Bank, BankRights, Devices},
     machine::{Machine, Step},
@@ -22,11 +23,69 @@ mod tests;
 /// Source and line numbers belong to the exact executable the CPU borrows.
 struct Code {
     image: Image,
-    source: &'static str,
+    source: String,
     lines: Vec<u32>,
 }
 
+/// Suggested input is text only; it is not compiled or linked into the initial board.
+const SAMPLE: &str = include_str!("../../../os/first-boot/replacement.rs");
+
 impl Code {
+    /// Translate the actual compiler output and retain its source map for inspection.
+    fn compile(source: &str, names: &[&str]) -> Result<Self> {
+        let wasm = c1_frontend::compile(source, true)?;
+        let image = c1_translate::translate_with_system_imports(&wasm, 0, names)?;
+        let map = c1_frontend::lines(&wasm)?;
+        let lines = image
+            .wasm
+            .iter()
+            .map(|op| {
+                map.range(..=op.offset)
+                    .next_back()
+                    .map_or(0, |(_, line)| *line)
+            })
+            .collect();
+        Ok(Self {
+            image,
+            source: source.into(),
+            lines,
+        })
+    }
+
+    /// Check a private, one-page worker before consuming a slot. It receives no OS imports.
+    fn replacement(source: &str) -> Result<Self> {
+        ensure!(
+            source.len() <= 16 * 1024,
+            "Program exceeds 16 KiB of Rust source"
+        );
+        let mut code = Self::compile(source, &[])?;
+        let image = &code.image;
+        let entry = *image
+            .exports
+            .get("run")
+            .context("Provide pub fn run() -> u32")?;
+        let sig = &image.functions[entry].sig;
+        ensure!(
+            sig.params.is_empty() && sig.results == [c1_isa::Ty::I32] && image.start.is_none(),
+            "Expected run() -> i32 in Wasm and no start function"
+        );
+        ensure!(
+            matches!(image.memories.as_slice(), [m] if m.min==1 && !m.wide && !m.shared),
+            "The replacement must fit one private 64 KiB page"
+        );
+        ensure!(
+            image.required == 0
+                && image.words.len() <= 16_384
+                && image.tables.iter().all(|t| t.min <= 1024),
+            "Replacement exceeds the board budget"
+        );
+        // This board allocates one page, even if the module omits a maximum.
+        code.image.memories[0].max = Some(1);
+        c1_cpu::Cpu::with_config(&code.image, "run", &[], board_config())
+            .map_err(anyhow::Error::msg)?;
+        Ok(code)
+    }
+
     /// Provide native-only listings for idle and three mapped views for Rust.
     fn listing(&self) -> Value {
         let mut listing = Program::image_listing(&self.image, &self.lines);
@@ -41,42 +100,53 @@ pub(super) struct Images {
     handler: Code,
     application: Code,
     idle: Code,
+    faulting: Option<Code>,
+    /// Once admitted, the external input is immutable for this board and all its replays.
+    replacement: std::cell::OnceCell<Code>,
 }
 
 impl Images {
     /// Compile only the bundled Rust sources. No application can select its own imports.
     pub(super) fn build() -> Result<Self> {
-        let compile = |source, names: &[&str]| -> Result<Code> {
-            let wasm = c1_frontend::compile(source, true)?;
-            let image = c1_translate::translate_with_system_imports(&wasm, 0, names)?;
-            let map = c1_frontend::lines(&wasm)?;
-            let lines = image
-                .wasm
-                .iter()
-                .map(|op| map.range(..=op.offset).next_back().map_or(0, |(_, v)| *v))
-                .collect();
-            Ok(Code {
-                image,
-                source,
-                lines,
-            })
+        Self::for_scenario(false)
+    }
+
+    /// Only bundled OS programs receive management imports. The replacement slot starts empty.
+    pub(super) fn for_scenario(lifecycle: bool) -> Result<Self> {
+        let (scheduler, faulting) = if lifecycle {
+            let scheduler = Code::compile(
+                include_str!("../../../os/first-boot/lifecycle.rs"),
+                &[
+                    "context_switch",
+                    "context_release",
+                    "device_write32",
+                    "device_write64",
+                    "domain_create",
+                    "domain_retire",
+                ],
+            )
+            .context("compiling lifecycle scheduler")?;
+            let worker = Code::replacement(include_str!("../../../os/first-boot/faulting.rs"))?;
+            (scheduler, Some(worker))
+        } else {
+            let scheduler = Code::compile(
+                include_str!("../../../os/first-boot/scheduler.rs"),
+                &[
+                    "context_switch",
+                    "context_release",
+                    "device_write32",
+                    "device_write64",
+                ],
+            )
+            .context("compiling scheduler")?;
+            (scheduler, None)
         };
-        let scheduler = compile(
-            include_str!("../../../os/first-boot/scheduler.rs"),
-            &[
-                "context_switch",
-                "context_release",
-                "device_write32",
-                "device_write64",
-            ],
-        )
-        .context("compiling scheduler")?;
-        let handler = compile(
+        let handler = Code::compile(
             include_str!("../../../os/first-boot/interrupt.rs"),
             &["device_write32", "device_write64", "irq_schedule"],
         )
         .context("compiling timer handler")?;
-        let application = compile(include_str!("../../../os/first-boot/application.rs"), &[])
+        let application = Code::compile(include_str!("../../../os/first-boot/application.rs"), &[])
             .context("compiling application")?;
         // WAIT is reserved for the idle role, not a general-purpose guest import.
         let mut idle = Image {
@@ -92,21 +162,40 @@ impl Images {
             scheduler,
             handler,
             application,
+            faulting,
+            replacement: Default::default(),
             idle: Code {
                 image: idle,
-                source: "",
+                source: String::new(),
                 lines: vec![],
             },
         })
     }
 }
 
-/// Trusted boot identities. Only the scheduler receives the two application handles.
+/// Only the slot and its rights are fixed at boot, not the future program or its state.
+#[derive(Clone, Copy)]
+struct Successor {
+    launch: LaunchId,
+    domain: DomainId,
+    root: ContextId,
+}
+
+/// Use one base-only feature profile for the initial board and later arrivals.
+fn board_config() -> Config {
+    Config {
+        features: 0,
+        ..Default::default()
+    }
+}
+
+/// Trusted boot identities. Only the scheduler receives the application handles.
 struct Board<'a> {
     images: &'a Images,
     domains: [u64; 3],
     machine: Machine<'a>,
     apps: [ContextId; 2],
+    successor: Option<Successor>,
     scheduler: ContextId,
     handler: ContextId,
     idle: ContextId,
@@ -123,13 +212,7 @@ impl<'a> Board<'a> {
         let mut contexts = Contexts::new([0]);
         let a = contexts.provision_domain([]).map_err(boot_error)?;
         let b = contexts.provision_domain([]).map_err(boot_error)?;
-        let rights = [a, b].into_iter().flat_map(|domain| {
-            [Power::Schedule, Power::Release].map(|power| Permission {
-                power,
-                scope: Scope::Domain(domain),
-            })
-        });
-        let os = contexts.provision_domain(rights).map_err(boot_error)?;
+        let os = contexts.provision_domain([]).map_err(boot_error)?;
         let mut devices = Devices::new(1, 0).context("timer controller")?;
         let mut assign = |bank, extent| {
             devices
@@ -140,40 +223,94 @@ impl<'a> Board<'a> {
         let complete = assign(Bank::Controller, 8..12)?;
         let timer = assign(Bank::Timer, 8..16)?;
         let mut machine = Machine::new(contexts, devices);
-        let mut resident = |domain, token, role, image, args: &[u64]| {
-            machine
-                .provision(
-                    domain,
-                    ContextSpec::worker(token, token, token, 0).with_role(role),
-                    image,
-                    "run",
-                    args,
-                    Config {
-                        features: 0,
-                        ..Default::default()
-                    },
-                )
-                .map_err(anyhow::Error::msg)
+        let resident =
+            |machine: &mut Machine<'a>, domain, token, role, image: &'a Image, args: &[u64]| {
+                machine
+                    .provision(
+                        domain,
+                        ContextSpec::worker(token, token, token, 0).with_role(role),
+                        image,
+                        "run",
+                        args,
+                        board_config(),
+                    )
+                    .map_err(anyhow::Error::msg)
+            };
+        let first = resident(
+            &mut machine,
+            a,
+            1,
+            Role::Worker,
+            &images.application.image,
+            &[32],
+        )?;
+        let second = if let Some(worker) = &images.faulting {
+            resident(&mut machine, b, 2, Role::Worker, &worker.image, &[])?
+        } else {
+            resident(
+                &mut machine,
+                b,
+                2,
+                Role::Worker,
+                &images.application.image,
+                &[24],
+            )?
         };
-        let apps = [
-            resident(a, 1, Role::Worker, &images.application.image, &[32])?,
-            resident(b, 2, Role::Worker, &images.application.image, &[24])?,
-        ];
+        let apps = [first, second];
+        let mut args = vec![first.raw(), second.raw()];
+        let mut domains = vec![a, b];
+        let mut rights = Vec::new();
+        let successor = if images.faulting.is_some() {
+            let (launch, domain, root) = machine
+                .reserve_successor(second)
+                .map_err(anyhow::Error::msg)?;
+            rights.push(Permission {
+                power: Power::CreateDomain,
+                scope: Scope::Launch(launch),
+            });
+            domains.push(domain);
+            args.extend([a.raw(), b.raw(), launch.raw(), root.raw()]);
+            Some(Successor {
+                launch,
+                domain,
+                root,
+            })
+        } else {
+            None
+        };
+        for domain in domains {
+            let scope = Scope::Domain(domain);
+            rights
+                .extend([Power::Schedule, Power::Release].map(|power| Permission { power, scope }));
+            if successor.is_some() {
+                rights.push(Permission {
+                    power: Power::Terminate,
+                    scope,
+                });
+            }
+        }
+        machine
+            .contexts
+            .provision_authority(os, rights.iter().copied(), rights.iter().copied())
+            .map_err(boot_error)?;
+        args.extend([enable, timer]);
         let scheduler = resident(
+            &mut machine,
             os,
             3,
             Role::Worker,
             &images.scheduler.image,
-            &[apps[0].raw(), apps[1].raw(), enable, timer],
+            &args,
         )?;
         let handler = resident(
+            &mut machine,
             os,
             4,
             Role::Irq(0),
             &images.handler.image,
             &[complete, timer],
         )?;
-        let idle = resident(os, 5, Role::Idle(0), &images.idle.image, &[])?;
+        let idle = resident(&mut machine, os, 5, Role::Idle(0), &images.idle.image, &[])?;
         for (route, target) in [
             (Route::Scheduler(apps[0]), scheduler),
             (Route::Scheduler(apps[1]), scheduler),
@@ -196,6 +333,7 @@ impl<'a> Board<'a> {
             domains: [a.raw(), b.raw(), os.raw()],
             machine,
             apps,
+            successor,
             scheduler,
             handler,
             idle,
@@ -219,10 +357,28 @@ impl<'a> Board<'a> {
                 ready: false,
             } if *context == self.idle => {
                 ensure!(
-                    self.apps.iter().all(|id| self.machine.cpu(*id).is_none()),
-                    "idle before both releases"
+                    self.apps.iter().all(|id| self.machine.cpu(*id).is_none())
+                        && self
+                            .successor
+                            .is_none_or(|s| self.machine.cpu(s.root).is_none()),
+                    "idle before worker release"
                 );
                 Ok(true)
+            }
+            // Only an unhandled application fault with verified retirement may continue.
+            Step::Fault {
+                context,
+                transition: Transition::Transferred { from, to },
+                ..
+            } if self
+                .successor
+                .is_some_and(|s| self.apps.contains(context) || *context == s.root)
+                && from == context
+                && *to == self.scheduler
+                && self.machine.contexts.state(*context)
+                    == Some(c1_platform::contexts::State::Terminated) =>
+            {
+                Ok(false)
             }
             Step::Instruction { .. }
             | Step::Interrupt { .. }
@@ -233,12 +389,25 @@ impl<'a> Board<'a> {
 }
 
 /// Print the same committed events a browser user can rewind to.
-pub(super) fn run() -> Result<()> {
-    let images = Images::build()?;
+pub(super) fn run(lifecycle: bool, file: Option<String>) -> Result<()> {
+    let images = if lifecycle {
+        Images::for_scenario(true)?
+    } else {
+        Images::build()?
+    };
     let mut monitor = Monitor::new(&images)?;
-    println!("C1 First Boot | base ISA | one core | two application domains");
-    monitor.execute(
-        |_, _, _| {},
-        |event| println!("{:5}  {}", event.tick, event.text),
-    )
+    println!("C1 First Boot | base ISA | one core | two application domains at boot");
+    let print = |event: &monitor::Event| println!("{:5}  {}", event.tick, event.text);
+    monitor.execute(|_, _, _| {}, print)?;
+    if lifecycle {
+        let source = match file {
+            Some(path) => {
+                std::fs::read_to_string(path).context("reading replacement Rust source")?
+            }
+            None => SAMPLE.to_owned(),
+        };
+        print(monitor.load(&source)?);
+        monitor.execute(|_, _, _| {}, print)?;
+    }
+    Ok(())
 }

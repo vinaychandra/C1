@@ -11,20 +11,20 @@ the design references. This roadmap describes what to build and what to test.
 
 ## 1. First Boot — run a small operating system
 
-**First working demo:** [Run the two-application scheduler](../os/first-boot/README.md).
+**Exit test passed on the single-core simulator.** Boot, launch, interrupt,
+resume, terminate and reuse resources without giving the scheduler access to
+application data.
 
-Start with a single core and two applications in separate domains. Write the
-scheduler and interrupt handler in Rust, translate them through Wasm, and run
-their C1 instructions on the same machine as the applications.
+Start with [two applications taking turns](../os/first-boot/README.md). Then
+[replace a failed application](../os/first-boot/README.md#replace-a-failed-application).
+B faults. A resumes. The OS retires B and releases its context. Supply new
+Rust code for C. The OS creates C, rejects B’s old handle and schedules C on
+the same core. C receives a fresh identity and a cleared, reused page.
 
-The host can provision the initial machine, advance a clock and record a trace.
-It must not pick the next task, acknowledge interrupts or copy private state
-between applications. First show a timer preempting A, a switch to B, and A
-resuming where it stopped. Then move from preloaded workers to launching a new
-program after boot, handling faults, retiring domains and reclaiming resources.
-
-**Exit test:** boot, launch, interrupt, resume, terminate and reuse resources.
-The scheduler needs neither application’s private data to do its job.
+The guest scheduler and interrupt handler execute translated C1 instructions.
+The host sets up the board, supplies time and trusted compilation, and records
+the trace. This test uses one reserved replacement slot, not a general loader
+or a hardware reset. The next experiment is a real request and reply.
 
 ## 2. Make a service call across domains
 

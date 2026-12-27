@@ -50,20 +50,52 @@ not data passed to the scheduler. Addresses and instruction counts can vary with
 compiler versions. This board uses absolute deadlines spaced 128 ticks apart,
 including OS instructions. The interval is not a promise of equal application time.
 
+## Replace a failed application
+
+Choose [Phase 1 · Lifecycle](http://127.0.0.1:7321/boot#lifecycle) and **Run to loader**.
+The [second scheduler](lifecycle.rs) uses 160-tick deadlines. A was interrupted,
+[B](faulting.rs) wrote `A5A5A5A5` into its private page and trapped, and A resumed.
+B has no local recovery handler, so the processor terminated just that worker.
+The OS saw `TERMINATED` on its next switch to B, retired the domain, and released
+the context. Only the host debugger sees the fault details and memory marker.
+
+1. Edit the [sample](replacement.rs) or paste a new `pub fn run() -> u32`.
+   Choose **Admit program**. The lab compiles it now. No CPU time passes and C
+   cannot run yet. A compile error leaves the board paused for another attempt.
+2. Choose **Next event**. The scheduler executes `DOMAIN.CREATE`. C is suspended
+   in a fresh domain. Compare the same four bytes in the debugger: the sample
+   sees `00000000`. A program with initialized data can see its own bytes there.
+3. Advance one event. A switch with B’s old handle returns `UNAVAILABLE` even
+   though C occupies the same slot. **Run to IRQ** to catch the sample in flight.
+4. **Run to idle**. A returns `528` and C returns `820`. Change `let mut next = 40;`
+   to `let mut next = 36;` on a fresh board: only C’s result changes, to `666`.
+
+**Reset** replays the accepted input at its original boundary. **Load fresh board**
+discards it. The CLI accepts an optional source file after `--lifecycle`:
+
+```sh
+cargo run --locked -p c1-lab -- first-boot --lifecycle os/first-boot/replacement.rs
+```
+
+This board accepts up to 16 KiB of Rust source, no system imports, a single
+private 64 KiB page and a no-argument Wasm `i32` result. A replacement that
+traps loses its worker. One that never yields loses its domain after 16 turns.
+Neither case fabricates a result or prevents the OS from reaching `WAIT`.
+
 ## What the host still does
 
 The [board](../../crates/lab/src/first_boot.rs) starts from a cold, preconfigured
-machine, not a firmware loader. It installs two application domains, one OS domain,
-separate contexts and routes, and a two-word native idle loop. The OS has scheduling
-and release rights for just those application domains and write access to three
-registers. The applications have no system imports or management grants.
+machine, not a firmware loader. It installs two workers, the OS, routes and a
+two-word idle loop. The host advances the clock and observes execution. Guest
+code chooses the next worker and acknowledges interrupts.
 
-After bootstrap the host steps the machine, advances virtual time and records events.
-It does not select a worker or complete an interrupt. A missing grant or invalid
-handle is not repaired by the host. This is a bounded demo: a single timer source,
-no dynamic loading, no general fault recovery and no domain or physical-page reuse.
+Lifecycle reserves a single future slot, not C’s code. At boot the OS receives
+a launch ticket, the future root handle and separate, narrowly scoped rights.
+`DOMAIN.CREATE` still returns a domain ID, not a context handle. Scheduling
+uses the reserved handle only after publication. No new opcode is needed.
 
-For the [next milestone](../../docs/roadmap.md), replace the fixed roster with a
-post-boot launch. Creation returns a domain ID, but dispatch needs a context ID.
-Trace how the authorized scheduler obtains it without reading private state or
-relying on the lab's host-only root lookup.
+Trusted admission runs on the host, not on a simulated translator core. It
+overwrites B’s actual private allocation with C’s zero-based initial image.
+The [native tests](../../crates/platform/tests/machine_successor.rs) check the
+allocation identity and every byte. This demonstrates simulator reuse, not
+physical hardware erasure or a general-purpose memory allocator.

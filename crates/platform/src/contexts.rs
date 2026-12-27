@@ -214,6 +214,8 @@ pub struct Contexts {
     faults: BTreeMap<u64, faults::PendingFault>,
     /// Trusted launch contracts awaiting authorized consumption.
     launches: BTreeMap<LaunchId, launch::Launch>,
+    /// Protected future lifetimes, excluded from ordinary slot recycling.
+    successors: BTreeMap<LaunchId, (ContextId, DomainId, ContextId, ContextSpec)>,
 }
 impl Contexts {
     /// Start an independent protection system with one feature bitmask per core.
@@ -229,6 +231,7 @@ impl Contexts {
             routes: BTreeMap::new(),
             faults: BTreeMap::new(),
             launches: BTreeMap::new(),
+            successors: BTreeMap::new(),
             cores: features
                 .into_iter()
                 .map(|features| Core {

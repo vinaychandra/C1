@@ -13,12 +13,25 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+/// The original two-worker example remains the default for existing clients.
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Scenario {
+    Lifecycle,
+}
+
 /// Tagged JSON protocol for compilation, execution, comparison, and data access.
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 enum Action {
-    /// Start the fixed, bundled OS without replacing the editor's live CPU.
-    Boot,
+    /// Start an OS without replacing the editor's live CPU.
+    Boot { scenario: Option<Scenario> },
+    /// Admit a single import-free program, only at the board's input boundary.
+    BootLoad {
+        id: String,
+        revision: String,
+        source: String,
+    },
     /// Only the exact pause in the system debugger can be advanced.
     BootStep {
         id: String,
@@ -256,7 +269,7 @@ pub fn serve(port: u16) -> Result<()> {
     let server_id = u128::from_le_bytes(nonce);
     let mut current_id = String::new();
     let mut revision = Revision::default();
-    let images = std::cell::OnceCell::new();
+    let mut images;
     let mut boot_revision = Revision::default();
     let mut boot = None;
     for mut req in server.incoming_requests() {
@@ -268,16 +281,33 @@ pub fn serve(port: u16) -> Result<()> {
             }
         };
         let result = match action {
-            Action::Boot => (|| {
-                if images.get().is_none() {
-                    images.set(Images::build()?).ok();
+            Action::Boot { scenario } => match Images::for_scenario(scenario.is_some()) {
+                Err(error) => Err(error),
+                Ok(fresh) => {
+                    // Never retain an earlier board’s admitted source in a new session.
+                    boot = None;
+                    images = fresh;
+                    Monitor::new(&images).and_then(|monitor| {
+                        let state = boot_revision.change(|| Ok(monitor.state()))?;
+                        let id = format!("{server_id:032x}-boot-{}", boot_revision.0);
+                        let reply = monitor.listing(&id, state);
+                        boot = Some((id, monitor));
+                        Ok(reply)
+                    })
                 }
-                let monitor = Monitor::new(images.get().unwrap())?;
-                let state = boot_revision.change(|| Ok(monitor.state()))?;
-                let id = format!("{server_id:032x}-boot-{}", boot_revision.0);
-                let reply = monitor.listing(&id, state);
-                boot = Some((id, monitor));
-                Ok(reply)
+            },
+            Action::BootLoad {
+                id,
+                revision: expected,
+                source,
+            } => (|| {
+                let (current, monitor) = boot.as_mut().ok_or(StaleSession)?;
+                boot_revision.check(&id, current, Some(&expected))?;
+                let state = boot_revision.change(|| {
+                    monitor.load(&source)?;
+                    Ok(monitor.state())
+                })?;
+                Ok(monitor.listing(&id, state))
             })(),
             Action::Imports => Ok(import_catalog()),
             Action::BootStep {
@@ -383,7 +413,11 @@ fn dispatch(
             let values = d.inspect(&access.target, access.index, access.offset)?;
             Ok(json!({"values": values}))
         }
-        Action::BootStep { .. } | Action::Boot | Action::Imports | Action::Compile { .. } => {
+        Action::BootStep { .. }
+        | Action::Boot { .. }
+        | Action::BootLoad { .. }
+        | Action::Imports
+        | Action::Compile { .. } => {
             unreachable!("handled before dispatch")
         }
     }

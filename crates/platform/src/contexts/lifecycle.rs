@@ -289,7 +289,9 @@ impl Contexts {
             return Status::Unavailable;
         }
         self.contexts.remove(&target);
-        if let Some(fresh) = target.raw().checked_add(1 << 32) {
+        if let Some(fresh) = target.raw().checked_add(1 << 32)
+            && !self.successors.values().any(|r| r.2 == ContextId(fresh))
+        {
             self.recycled.push(ContextId(fresh));
         }
         Status::Success

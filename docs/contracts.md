@@ -42,8 +42,8 @@ the server clears the session. Compile again before stepping.
 `GET /boot` serves the [system debugger](../os/first-boot/README.md). The page
 sends `{"action":"boot"}` to the same guarded `/api` endpoint. This replaces only
 the board. The reply contains its `id`, initial `state` and `images` for the
-scheduler, application, handler and idle loop. The Rust sources are bundled;
-clients cannot supply code or choose which context gets the CPU.
+scheduler, application, handler and idle loop. The default board uses bundled
+sources. Neither board lets clients choose which context gets the CPU.
 
 ```json
 {"action":"bootstep","id":"<board id>","revision":"<state.revision>","mode":"irq"}
@@ -59,7 +59,7 @@ or a server restart invalidates the previous pair. Rewind also issues a new revi
 | `back`, `reset`, `seek` | Replay to the previous boundary, the beginning or a numeric `target` at or before the current boundary. |
 
 Forward commands honor up to 256 `breakpoints`, e.g. `[{"context":"b","pc":16}]`.
-Use a byte PC from the selected image. A and B share code but not breakpoints.
+Use a byte PC from the selected image. Even contexts sharing code have separate breakpoints.
 Use `state.active` to find the current row in `contexts` by `key`. Each row names
 its image and includes decimal slot strings, frame pointers in bytes, and up to
 64 bytes of bank zero as hex. These are debugger observations, not guest access.
@@ -69,6 +69,25 @@ interrupted instruction did not run. That is why replay uses `boundary`, not
 `tick`. The board retains the last 256 `events` and stops after at most 100,000
 boundaries. An earlier event’s `pc` belongs to its originating context, not the
 one that gained the CPU.
+
+### Lifecycle input
+
+Start with `{"action":"boot","scenario":"lifecycle"}`. The reply adds `sample`,
+editable Rust text. Run until `awaitingProgram` is true. This pause comes after
+B’s release, before the scheduler creates C. Send the current tokens:
+
+```json
+{"action":"bootload","id":"<board id>","revision":"<revision>","source":"pub fn run() -> u32 { 91 }"}
+```
+
+On success, replace the listing with the reply, including `images.replacement`
+and the new `state`. Admission advances the boundary but not the tick. It creates
+no running context. The next `event` shows guest publication. `reuse` compares
+the marker at B’s fault and C’s creation, without exposing a host pointer.
+
+An invalid program returns `400` without consuming the pause. A stale token
+returns `409`. Once accepted, the input is fixed for replay. Reset preserves C’s
+breakpoint namespace; a new `boot` discards it. See the [board limits](../os/first-boot/README.md#replace-a-failed-application).
 
 ## Compile
 

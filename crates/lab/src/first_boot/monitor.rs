@@ -16,10 +16,21 @@ struct Task<'a> {
 }
 
 impl<'a> Board<'a> {
-    /// A and B intentionally share an executable, not a breakpoint namespace or CPU.
-    fn tasks(&self) -> [Task<'a>; 5] {
+    /// Stable debugger names identify lifetimes, even after a context slot is reused.
+    fn tasks(&self) -> impl Iterator<Item = Task<'a>> + use<'a> {
         let [a, b, os] = self.domains;
         let images = self.images;
+        let replacement = self
+            .successor
+            .zip(images.replacement.get())
+            .map(|(slot, code)| Task {
+                key: "c",
+                label: "App C",
+                image: "replacement",
+                code,
+                id: slot.root,
+                domain: slot.domain.raw(),
+            });
         [
             Task {
                 key: "scheduler",
@@ -40,8 +51,12 @@ impl<'a> Board<'a> {
             Task {
                 key: "b",
                 label: "App B",
-                image: "application",
-                code: &images.application,
+                image: if images.faulting.is_some() {
+                    "faulting"
+                } else {
+                    "application"
+                },
+                code: images.faulting.as_ref().unwrap_or(&images.application),
                 id: self.apps[1],
                 domain: b,
             },
@@ -62,12 +77,14 @@ impl<'a> Board<'a> {
                 domain: os,
             },
         ]
+        .into_iter()
+        .chain(replacement)
     }
 }
 
 /// An interrupt can have the same tick as the preceding instruction. Seek by boundary.
 #[derive(Serialize)]
-pub(super) struct Event {
+pub(crate) struct Event {
     boundary: u64,
     pub(super) tick: u64,
     kind: &'static str,
@@ -107,12 +124,58 @@ enum Mode {
     Seek,
 }
 
+/// Host-only evidence of the handoff. Never serialize a host address or pass it to the OS.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Reuse {
+    #[serde(skip)]
+    address: usize,
+    offset: usize,
+    before: String,
+    after: Option<String>,
+    same_page: Option<bool>,
+}
+
+impl Reuse {
+    /// Locate the demonstration marker dynamically; compiler versions may lay it out differently.
+    fn capture(page: &[u8]) -> Option<Self> {
+        let offset = page.windows(4).position(|word| word == [0xa5; 4])?;
+        Some(Self {
+            address: page.as_ptr().addr(),
+            offset,
+            before: Self::word(page, offset),
+            after: None,
+            same_page: None,
+        })
+    }
+
+    /// Render bytes in memory order rather than assuming a numeric type.
+    fn word(page: &[u8], offset: usize) -> String {
+        page[offset..offset + 4]
+            .iter()
+            .map(|byte| format!("{byte:02X}"))
+            .collect()
+    }
+
+    /// Sample C at publication, before scheduling it. Active initializers are already visible.
+    fn observe(&mut self, page: &[u8]) {
+        self.after = Some(Self::word(page, self.offset));
+        self.same_page = Some(self.address == page.as_ptr().addr());
+    }
+}
+
 /// One live board per server, independent of the single-program editor.
 pub(crate) struct Monitor<'a> {
     pub(super) board: Board<'a>,
     tick: u64,
     boundary: u64,
     interrupts: u64,
+    /// Protected lifecycle effects observed by the host, never fed back to the scheduler.
+    retired: HashSet<u64>,
+    pending_input: bool,
+    created: bool,
+    reuse: Option<Reuse>,
+    faulted: HashSet<ContextId>,
     started: HashSet<ContextId>,
     results: HashMap<ContextId, u64>,
     events: VecDeque<Event>,
@@ -129,6 +192,11 @@ impl<'a> Monitor<'a> {
             tick: 0,
             boundary: 0,
             interrupts: 0,
+            retired: HashSet::new(),
+            pending_input: false,
+            created: false,
+            reuse: None,
+            faulted: HashSet::new(),
             started: HashSet::new(),
             results: HashMap::new(),
             events: VecDeque::new(),
@@ -144,7 +212,6 @@ impl<'a> Monitor<'a> {
         let task = self
             .board
             .tasks()
-            .into_iter()
             .find(|t| Some(t.id) == m.contexts.current(0))
             .expect("running First Boot context");
         (task, m.cpu(task.id).unwrap().pc)
@@ -172,6 +239,20 @@ impl<'a> Monitor<'a> {
         let board = &self.board;
         let m = &board.machine;
         match *step {
+            Step::Fault { ref fault, .. } => {
+                self.faulted.insert(task.id);
+                if task.id == board.apps[1] {
+                    self.reuse = Reuse::capture(&m.cpu(task.id)?.memories[0]);
+                }
+                Some((
+                    "fault",
+                    format!(
+                        "{} fault {:#x} at {pc:#x} · worker terminated; scheduler resumed",
+                        task.label.trim_start_matches("App "),
+                        fault.cause
+                    ),
+                ))
+            }
             Step::Interrupt { .. } => {
                 self.interrupts += 1;
                 Some((
@@ -195,7 +276,11 @@ impl<'a> Monitor<'a> {
                     } else {
                         "resume"
                     };
-                    let name = if to == board.apps[0] { "A" } else { "B" };
+                    let name = board
+                        .tasks()
+                        .find(|t| t.id == to)?
+                        .label
+                        .trim_start_matches("App ");
                     return Some((
                         action,
                         format!("scheduler -> {name} ({action})  pc={:#x}", m.cpu(to)?.pc),
@@ -211,12 +296,23 @@ impl<'a> Monitor<'a> {
                     ),
                 ))
             }
+            Step::Transition(Transition::Stayed(Status::Unavailable))
+                if self.created && operand == Some(board.apps[1].raw()) =>
+            {
+                Some((
+                    "stale",
+                    "Rejected stale B handle · C remains suspended".into(),
+                ))
+            }
             Step::Transition(Transition::Stayed(status)) => {
                 Some(("status", format!("switch returned {status:?}")))
             }
             Step::Instruction { context, .. } => {
                 let word = task.code.image.words[pc as usize / 4];
-                if !matches!(word, 0xe0330006 | 0xe0330007 | 0xe0300021) {
+                if !matches!(
+                    word,
+                    0xe0330006 | 0xe0330007 | 0xe0300021 | 0xe0300001 | 0xe0300004
+                ) {
                     return None;
                 }
                 let status = *m.cpu(context)?.stack.last()?;
@@ -224,12 +320,46 @@ impl<'a> Monitor<'a> {
                     return Some(("status", format!("request refused: status {status}")));
                 }
                 match word {
-                    0xe0300021 => {
-                        let name = if operand? == board.apps[0].raw() {
-                            "A"
+                    0xe0300001 => {
+                        let slot = board.successor?;
+                        self.created = true;
+                        if let Some(reuse) = &mut self.reuse {
+                            reuse.observe(&m.cpu(slot.root)?.memories[0]);
+                        }
+                        Some((
+                            "create",
+                            format!(
+                                "scheduler created C · domain {}, context {} · B’s slot, fresh generation",
+                                slot.domain.raw(),
+                                slot.root.raw()
+                            ),
+                        ))
+                    }
+                    0xe0300004 => {
+                        let domain = operand?;
+                        self.retired.insert(domain);
+                        let task = board.tasks().find(|t| t.domain == domain)?;
+                        let name = task.label.trim_start_matches("App ");
+                        let expiry = if task.key == "c"
+                            && !self.results.contains_key(&task.id)
+                            && !self.faulted.contains(&task.id)
+                        {
+                            " · turn lease expired"
                         } else {
-                            "B"
+                            ""
                         };
+                        Some((
+                            "retire",
+                            format!("scheduler retired {name} · domain {domain}{expiry}"),
+                        ))
+                    }
+                    0xe0300021 => {
+                        let raw = operand?;
+                        let worker = board.tasks().find(|t| t.id.raw() == raw)?;
+                        let name = worker.label.trim_start_matches("App ");
+                        if worker.id == board.apps[1] && board.successor.is_some() {
+                            self.pending_input = true;
+                        }
                         Some(("release", format!("scheduler released {name}")))
                     }
                     0xe0330006 if context == board.handler => {
@@ -247,12 +377,65 @@ impl<'a> Monitor<'a> {
         }
     }
 
+    /// A release opens the input port once. Replay supplies the already accepted module.
+    fn awaiting_program(&self) -> bool {
+        self.pending_input && self.board.images.replacement.get().is_none()
+    }
+
+    /// Compile untrusted input only at the loader pause, without transferring control.
+    pub(crate) fn load(&mut self, source: &str) -> Result<&Event> {
+        ensure!(
+            self.awaiting_program() && !self.done,
+            "Not at the replacement prompt"
+        );
+        let code = Code::replacement(source)?;
+        self.board
+            .images
+            .replacement
+            .set(code)
+            .map_err(|_| anyhow!("Program already loaded"))?;
+        self.admit()?;
+        self.stop = "admitted";
+        Ok(self.events.back().unwrap())
+    }
+
+    /// Admission is an external input boundary, not a guest instruction or a dispatch.
+    fn admit(&mut self) -> Result<()> {
+        let board = &mut self.board;
+        let slot = board.successor.context("Missing launch slot")?;
+        let code = board
+            .images
+            .replacement
+            .get()
+            .context("Missing replacement")?;
+        board
+            .machine
+            .approve_successor(slot.launch, board.scheduler, &code.image, board_config())
+            .map_err(anyhow::Error::msg)?;
+        self.pending_input = false;
+        self.boundary += 1;
+        self.last = None;
+        self.events.push_back(Event {
+            boundary: self.boundary,
+            tick: self.tick,
+            kind: "admit",
+            text: "Loader admitted C · cleared B’s page; awaiting DOMAIN.CREATE".into(),
+            context: "scheduler",
+            pc: None,
+        });
+        Ok(())
+    }
+
     /// The same boundary driver serves the CLI, tests and interactive stepping.
     fn next(&mut self, observe: impl FnOnce(&Board<'a>, u64, &Step)) -> Result<bool> {
         ensure!(
             self.boundary < 100_000,
             "First Boot exceeded 100000 boundaries"
         );
+        if self.pending_input {
+            self.admit()?;
+            return Ok(true);
+        }
         let (task, pc) = self.current();
         let operand = self
             .board
@@ -268,6 +451,12 @@ impl<'a> Monitor<'a> {
         self.tick += u64::from(issued);
         observe(&self.board, self.tick, &step);
         self.done = self.board.halted(&step)?;
+        if self.done && self.board.successor.is_some() {
+            ensure!(
+                self.created && self.retired.len() == 3,
+                "idle before all three domains retired"
+            );
+        }
         // A fault can dispatch another context without executing the faulting word.
         self.last = Some((task, issued.then_some(pc)));
         if let Some((kind, text)) = self.describe(task, pc, &step, operand) {
@@ -293,7 +482,7 @@ impl<'a> Monitor<'a> {
         mut observe: impl FnMut(&Board<'a>, u64, &Step),
         mut emit: impl FnMut(&Event),
     ) -> Result<()> {
-        while !self.done {
+        while !self.done && !self.awaiting_program() {
             if self.next(&mut observe)? {
                 emit(self.events.back().unwrap());
             }
@@ -308,7 +497,9 @@ impl<'a> Monitor<'a> {
         for _ in 0..target {
             replay.next(|_, _, _| {})?;
         }
-        replay.stop = if replay.done {
+        replay.stop = if replay.awaiting_program() {
+            "loader"
+        } else if replay.done {
             "idle"
         } else if target == 0 {
             "ready"
@@ -334,11 +525,11 @@ impl<'a> Monitor<'a> {
 
     /// Validate every requested stop before changing the machine or its revision.
     pub(crate) fn advance(&mut self, cmd: Command) -> Result<Value> {
-        let tasks = self.board.tasks();
         ensure!(cmd.breakpoints.len() <= 256, "Too many breakpoints");
         for bp in &cmd.breakpoints {
-            let valid = tasks
-                .iter()
+            let valid = self
+                .board
+                .tasks()
                 .any(|t| t.key == bp.context && bp.pc / 4 < t.code.image.words.len() as u64);
             ensure!(bp.pc.is_multiple_of(4) && valid, "Invalid context or PC");
         }
@@ -349,6 +540,7 @@ impl<'a> Monitor<'a> {
             _ => {}
         }
         ensure!(!self.done, "Already stopped; rewind or reset");
+        ensure!(!self.awaiting_program(), "Admit a Rust program to continue");
         let (start, pc) = self.current();
         let origin = Self::location(start, pc, &cmd.mode);
         let hit = |task: Task<'_>, pc| {
@@ -380,6 +572,9 @@ impl<'a> Monitor<'a> {
                     break "fault";
                 }
             };
+            if self.awaiting_program() {
+                break "loader";
+            }
             if self.done {
                 break "idle";
             }
@@ -407,12 +602,20 @@ impl<'a> Monitor<'a> {
         Ok(self.state())
     }
 
-    /// Send immutable code only once per session, separately from the pause token.
+    /// Send the listings at boot and when admission adds a new image, not on each step.
     pub(crate) fn listing(&self, id: &str, state: Value) -> Value {
         let images = self.board.images;
-        json!({"id": id, "state":state,"images":{
+        let mut listing = json!({"id": id, "state":state,"images":{
             "scheduler":images.scheduler.listing(),"application":images.application.listing(),
-            "handler":images.handler.listing(),"idle":images.idle.listing()}})
+            "handler":images.handler.listing(),"idle":images.idle.listing()}});
+        if let Some(worker) = &images.faulting {
+            listing["sample"] = json!(SAMPLE);
+            listing["images"]["faulting"] = worker.listing();
+        }
+        if let Some(worker) = images.replacement.get() {
+            listing["images"]["replacement"] = worker.listing();
+        }
+        listing
     }
 
     /// Expose private data to the development client only, never to a guest.
@@ -422,10 +625,11 @@ impl<'a> Monitor<'a> {
             Some(State::Running) => "running",
             Some(State::Suspended) => "suspended",
             Some(State::Terminated) => "terminated",
+            None if task.key == "c" && !self.created => "reserved",
             None => "released",
         };
         let mut row = json!({"key":task.key,"label":task.label,"image":task.image,
-            "id":task.id.raw().to_string(),"domain":task.domain.to_string(),"status":status,
+            "id":task.id.raw().to_string(),"domain":task.domain.to_string(),"status":status,"retired":self.retired.contains(&task.domain),"faulted":self.faulted.contains(&task.id),
             "pc":null,"fp":null,"stack":[],"frames":[],"globals":[],"memory":"","result":self.results.get(&task.id).map(u64::to_string)});
         if let Some(cpu) = machine.cpu(task.id) {
             let slots = |s: &[u64]| s.iter().map(u64::to_string).collect::<Vec<_>>();
@@ -456,13 +660,13 @@ impl<'a> Monitor<'a> {
     /// Keep task identity alongside every PC, including when two images have the same address.
     pub(crate) fn state(&self) -> Value {
         let m = &self.board.machine;
-        let tasks = self.board.tasks();
-        let active = tasks
-            .iter()
+        let active = self
+            .board
+            .tasks()
             .find(|task| Some(task.id) == m.contexts.current(0))
             .map(|t| t.key);
         json!({"active":active,"stop":self.stop,"done":self.done,"tick":self.tick,"boundary":self.boundary,
             "ie":m.devices.ie(),"ia":m.devices.ia(),"interrupts":self.interrupts,"last":self.last(),"events":self.events,
-            "contexts":tasks.map(|task|self.snapshot(task))})
+            "reuse":self.reuse,"awaitingProgram":self.awaiting_program(),"contexts":self.board.tasks().map(|task|self.snapshot(task)).collect::<Vec<_>>()})
     }
 }

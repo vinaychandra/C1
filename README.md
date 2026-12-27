@@ -58,6 +58,16 @@ Watch the timer interrupt A, the scheduler select B, and A resume at its saved
 address. The [scheduler](os/first-boot/scheduler.rs) and [IRQ handler](os/first-boot/interrupt.rs)
 run as C1 programs. See [First Boot](os/first-boot/README.md) for the trust boundary.
 
+## Launch a new program after boot
+
+Open [Phase 1 · Lifecycle](http://127.0.0.1:7321/boot#lifecycle) and choose
+**Run to loader**. B has trapped and A is still alive. Edit the suggested Rust
+program, choose **Admit program**, then **Next event**. The scheduler creates C
+in a fresh domain. Compare the bytes B left behind with what C can see.
+
+Run `cargo run --locked -p c1-lab -- first-boot --lifecycle` for the same
+[experiment](os/first-boot/README.md#replace-a-failed-application) in a terminal.
+
 ## Follow a call
 
 Select **Rust · function call** and compile without optimization. Use **Step into**

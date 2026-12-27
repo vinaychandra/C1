@@ -23,9 +23,114 @@ pub(super) struct Plans<'a> {
     pending: BTreeMap<u64, LaunchPlan<'a>>,
     /// Raw created-domain identity to its original root context.
     roots: BTreeMap<u64, ContextId>,
+    /// Reserved predecessor, its domain, and backing captured only by native release.
+    successors: BTreeMap<LaunchId, (ContextId, DomainId, Option<Vec<u8>>)>,
 }
 
 impl<'a> Machine<'a> {
+    /// Boot-only reservation of a future domain and the worker slot's next generation.
+    /// Handles grant no authority and cannot run until admission and native DOMAIN.CREATE.
+    pub fn reserve_successor(
+        &mut self,
+        predecessor: ContextId,
+    ) -> Result<(LaunchId, DomainId, ContextId), String> {
+        let resident = self
+            .residents
+            .get(&predecessor)
+            .ok_or("unknown predecessor")?;
+        if resident.role != Role::Worker
+            || resident.memory.is_some()
+            || resident.cpu.memories.len() != 1
+            || resident.cpu.memories[0].len() != 65536
+            || resident.image.memories[0].wide
+            || resident.image.memories[0].shared
+            || self.tables.attached.contains(&predecessor)
+        {
+            return Err("successor requires an ordinary private one-page worker".into());
+        }
+        let domain = resident.domain;
+        let result = self
+            .contexts
+            .reserve_successor(predecessor)
+            .map_err(|s| format!("{s:?}"))?;
+        self.domains
+            .successors
+            .insert(result.0, (predecessor, domain, None));
+        Ok(result)
+    }
+
+    /// Admit a reserved run() -> i32 root after native retirement and release.
+    /// Reuses the exact released Vec allocation, clearing old bytes before copying
+    /// validated active initializers. Admission does not publish or activate a root.
+    pub fn approve_successor(
+        &mut self,
+        launch: LaunchId,
+        scheduler: ContextId,
+        image: &'a Image,
+        config: Config,
+    ) -> Result<(), String> {
+        let (old, domain, backing) = self
+            .domains
+            .successors
+            .get(&launch)
+            .ok_or("unknown reservation")?;
+        if self.contexts.domain_live(*domain)
+            || self.residents.contains_key(old)
+            || backing.as_ref().is_none_or(|page| page.len() != 65_536)
+            || self.domains.pending.contains_key(&launch.raw())
+            || !self.residents.contains_key(&scheduler)
+            || image.start.is_some()
+            || image.required != 0
+            || config.features != 0
+            || config.control_bytes == 0
+            || config.operand_bytes == 0
+            || image.memories.len() != 1
+            || image.memories[0].wide
+            || image.memories[0].shared
+            || image.memories[0].min != 1
+            || image.memories[0].max != Some(1)
+            || !image
+                .exports
+                .get("run")
+                .and_then(|i| image.functions.get(*i))
+                .is_some_and(|f| f.sig.params.is_empty() && f.sig.results == [c1_isa::Ty::I32])
+        {
+            return Err("successor not released or unsupported admission shape".into());
+        }
+        let capacity = config.operand_bytes / 8;
+        let mut cpu = Cpu::with_config(image, "run", &[], config)?;
+        let spec = self
+            .contexts
+            .admit_successor(launch, scheduler)
+            .map_err(|s| format!("{s:?}"))?;
+        // Transfer ownership once. Overwrite every byte from the validated, zero-based
+        // instance (including active initializers) before it can be published.
+        let (_, _, page) = self.domains.successors.remove(&launch).unwrap();
+        let mut backing = page.unwrap();
+        backing.copy_from_slice(&cpu.memories[0]);
+        cpu.memories[0] = backing;
+        self.domains.pending.insert(
+            launch.raw(),
+            LaunchPlan {
+                launch,
+                spec,
+                cpu,
+                image,
+                capacity,
+                features: 0,
+            },
+        );
+        Ok(())
+    }
+
+    /// Move the actual private allocation out of a natively released resident.
+    pub(super) fn retain_successor_backing(&mut self, target: ContextId, cpu: &mut Cpu<'a>) {
+        self.domains.roots.retain(|_, root| *root != target);
+        if let Some((_, _, backing)) = self.domains.successors.values_mut().find(|r| r.0 == target)
+        {
+            *backing = Some(std::mem::take(&mut cpu.memories[0]));
+        }
+    }
     /// Trusted admission of an immutable launch plus its fully initialized CPU.
     /// The launch ID carries no authority: commitment checks the caller's scope.
     #[expect(

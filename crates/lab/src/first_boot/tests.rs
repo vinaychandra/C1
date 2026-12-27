@@ -132,3 +132,76 @@ fn a_worker_fetch_failure_keeps_the_last_inspectable_stop() {
     assert_eq!(state["last"]["text"], "context.switch");
     assert!(state["done"].as_bool().unwrap());
 }
+/// The live fixture must reuse B's actual dirty allocation and preserve A across the handoff.
+#[test]
+fn phase_one_reuses_the_dirty_page_and_resumes_each_saved_stack() {
+    let images = Images::for_scenario(true).unwrap();
+    let mut monitor = Monitor::new(&images).unwrap();
+    let [a, b] = monitor.board.apps;
+    let c = monitor.board.successor.unwrap().root;
+    let mut dirty = None;
+    let mut saved = std::collections::HashMap::new();
+    let mut resumed = std::collections::HashSet::new();
+    let mut saw_clean = false;
+    let mut observe = |board: &Board<'_>, _: u64, step: &Step| {
+        let cpu = |id| board.machine.cpu(id).unwrap();
+        match *step {
+            Step::Fault { context, .. } if context == b => {
+                let page = &cpu(b).memories[0];
+                assert!(page.windows(4).any(|bytes| bytes == [0xa5; 4]));
+                dirty = Some(page.as_ptr());
+            }
+            Step::Interrupt { from, .. } => {
+                assert!(saved.insert(from, continuation(cpu(from))).is_none());
+            }
+            Step::Transition(Transition::Transferred { to, .. }) if to == a || to == c => {
+                if let Some(old) = saved.remove(&to) {
+                    assert_eq!(old, continuation(cpu(to)));
+                    resumed.insert(to);
+                }
+                if to == c && !saw_clean {
+                    let page = &cpu(c).memories[0];
+                    assert_eq!(Some(page.as_ptr()), dirty);
+                    assert!(page.iter().all(|b| *b == 0));
+                    saw_clean = true;
+                }
+            }
+            _ => {}
+        }
+    };
+    monitor.execute(&mut observe, |_| {}).unwrap();
+    assert!(monitor.board.machine.cpu(b).is_none() && monitor.board.machine.cpu(c).is_none());
+    monitor.load(SAMPLE).unwrap();
+    assert!(monitor.board.machine.cpu(c).is_none());
+    monitor.execute(observe, |_| {}).unwrap();
+    assert!(saw_clean && resumed.contains(&a) && resumed.contains(&c));
+    assert!(saved.is_empty());
+    for id in [a, b, c] {
+        assert!(monitor.board.machine.cpu(id).is_none());
+    }
+}
+
+/// A looping program must not prevent cleanup; a fault must not produce a made-up result.
+#[test]
+fn phase_one_bounds_uncooperative_and_faulting_replacements() {
+    for (source, outcome) in [
+        ("pub fn run() -> u32 {loop {}}", "lease expired"),
+        (
+            "pub fn run() -> u32 {core::arch::wasm32::unreachable()}",
+            "C fault",
+        ),
+    ] {
+        let images = Images::for_scenario(true).unwrap();
+        let mut monitor = Monitor::new(&images).unwrap();
+        monitor.execute(|_, _, _| {}, |_| {}).unwrap();
+        monitor.load(source).unwrap();
+        let mut log = Vec::new();
+        monitor
+            .execute(|_, _, _| {}, |event| log.push(event.text.clone()))
+            .unwrap();
+        assert!(log.iter().any(|s| s.contains(outcome)), "missing {outcome}");
+        assert!(!log.iter().any(|s| s.contains("C finished")));
+        assert!(log.iter().any(|s| s.contains("released C")));
+        assert_eq!(log.last().unwrap(), "idle: WAIT");
+    }
+}

@@ -12,7 +12,7 @@ use std::{env, fs, path::Path};
 
 /// Usage text shared by help output and invalid command or file diagnostics.
 const HELP: &str = "c1-lab serve [port]
-c1-lab first-boot
+c1-lab first-boot [--lifecycle [replacement.rs]]
 c1-lab run|disasm [--system domain|dispatch|denied|authority|lifecycle|probe | --link MODULE PROVIDER | --relaxed] FILE [export [args...]]
 c1-lab verify FILE [export [args...]]
 FILE: .rs, .wat or .wasm. Quote handles: '$launch' (domain, dispatch, denied, authority),
@@ -37,8 +37,14 @@ fn main() -> Result<()> {
     let command = args.next().unwrap_or_else(|| "serve".into());
     match command.as_str() {
         "first-boot" => {
+            let scenario = args.next();
+            ensure!(
+                scenario.as_deref().is_none_or(|s| s == "--lifecycle"),
+                "{HELP}"
+            );
+            let file = args.next();
             ensure!(args.next().is_none(), "{HELP}");
-            return first_boot::run();
+            return first_boot::run(scenario.is_some(), file);
         }
         "serve" => {
             return server::serve(args.next().map(|p| p.parse()).transpose()?.unwrap_or(7321));

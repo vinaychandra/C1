@@ -40,6 +40,9 @@ button:hover:not(:disabled) { border-color: var(--muted); }
 .mast { margin-bottom: 9px; gap: 10px 20px; }
 .mark { font: 700 16px var(--mono); color: var(--signal); border: 1px solid #637657; border-radius: 5px; padding: 8px; }
 .intro { color: var(--muted); margin-bottom: 14px; }
+.scenario-nav { margin: 0 0 10px; }
+.scenario-nav a { border: 1px solid var(--line); border-radius: 5px; padding: 5px 9px; text-decoration: none; }
+.scenario-nav a[aria-current] { border-color: var(--signal); color: var(--signal); background: var(--signal-bg); }
 .panel { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
 .heading, .bar { padding: 8px 11px; }
 .heading, .bar + .bar { border-bottom: 1px solid var(--line); }
@@ -50,16 +53,24 @@ button:hover:not(:disabled) { border-color: var(--muted); }
 .primary:hover:not(:disabled) { background: #e3f9b8; }
 .command { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .command input { width: 16ch; font: 12px var(--mono); }
-#error { border: 1px solid #865654; padding: 9px 11px; border-radius: 6px; color: var(--red); overflow-wrap: anywhere; }
+.error { border: 1px solid #865654; padding: 9px 11px; border-radius: 6px; color: var(--red); overflow-wrap: anywhere; white-space: pre-wrap; }
+#load-error { margin: 8px 0; }
 #stop { padding: 10px 12px; margin-bottom: 11px; border-left: 3px solid var(--signal); }
 #stop-title { color: var(--signal); }
 #stop-detail { margin: 3px 0 7px; }
+#loader { padding: 10px 12px; margin-bottom: 11px; }
+#loader textarea {
+  display: block; width: 100%; min-height: 10rem; resize: vertical; margin: 6px 0 8px;
+  padding: 8px; border: 1px solid var(--line); border-radius: 5px;
+  background: var(--well); color: var(--text); font: 13px/1.5 var(--mono);
+}
 .metrics { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .metrics div { display: flex; gap: 6px; }
 .metrics dt, .positions dt { color: var(--muted); }
 .positions { display: grid; gap: 4px 18px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 7px; }
 .positions dd { overflow-wrap: anywhere; }
 #timer-note { margin-top: 4px; }
+#reuse-note { margin-top: 7px; color: var(--blue); overflow-wrap: anywhere; }
 #roster { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr)); gap: 6px; margin: 10px 0 1px; }
 #roster button { text-align: left; font-size: 13px; min-width: 0; padding: 5px 8px; }
 #roster button[aria-current] { background: var(--signal-bg); color: var(--signal); }
@@ -137,18 +148,26 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
   <header class="mast">
     <div class="brand">
       <span class="mark" aria-hidden="true">C1</span>
-      <div><p class="eyebrow">C1 Lab / System debugger</p><h1>First Boot</h1></div>
+      <div><p class="eyebrow">C1 Lab / System debugger</p><h1 id="scenario-title">First Boot</h1></div>
     </div>
     <a href="/">← Execution workbench</a>
   </header>
-  <p class="intro">Watch a timer interrupt make two apps take turns. Start with <strong>Next event</strong>,
+  <nav class="group scenario-nav" aria-label="Debugger scenario">
+    <a id="first-link" href="#first-boot" aria-current="page">First Boot</a>
+    <a id="lifecycle-link" href="#lifecycle">Phase 1 · Lifecycle</a>
+  </nav>
+  <p class="intro" id="first-intro">Watch a timer interrupt make two apps take turns. Start with <strong>Next event</strong>,
     or use <strong>Run to IRQ</strong> to stop when the processor enters the timer handler.</p>
+  <p class="intro" id="lifecycle-intro" hidden>A runs first. A timer preempts it; B runs, dirties private memory and faults.
+    The guest scheduler retires and releases B. Start with <strong>Run to loader</strong> to pause and supply a Rust replacement.</p>
+  <p class="intro" id="replay-intro" hidden>The guest scheduler creates and dispatches C. Use <strong>Next event</strong> to see each handoff
+    or <strong>Run to idle</strong> to finish. Reset and rewind keep the admitted code; <strong>Load fresh board</strong> discards it.</p>
   <section class="panel" id="controls" aria-label="Board execution controls">
     <div class="bar">
       <div class="group" role="group" aria-label="Run controls">
         <button type="button" class="primary" data-mode="event" disabled>Next event</button>
         <button type="button" data-mode="irq" disabled>Run to IRQ</button>
-        <button type="button" data-mode="run" disabled>Run to idle</button>
+        <button type="button" id="run" data-mode="run" disabled>Run to idle</button>
       </div>
       <div class="group" role="group" aria-label="Single steps">
         <button type="button" data-mode="isa" disabled>Step C1</button>
@@ -172,7 +191,7 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
       <button type="button" id="reload" hidden>Load fresh board</button>
     </div>
   </section>
-  <p id="error" role="alert" hidden></p>
+  <p id="error" class="error" role="alert" hidden></p>
   <section class="panel" id="stop" aria-label="Current CPU stop">
     <div role="status" aria-live="polite">
       <h2 id="stop-title">Loading First Boot…</h2>
@@ -192,8 +211,18 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
         <div><dt id="last-label">Last executed</dt><dd id="last"></dd></div>
       </dl>
       <div id="roster" role="group" aria-label="Inspect a context without switching the processor"></div>
+      <p class="mono" id="reuse-note" hidden></p>
     </div>
   </section>
+  <form class="panel" id="loader" hidden>
+    <h2><label for="replacement-source">Replacement Rust source</label></h2>
+    <p id="loader-hint" class="muted">Export <code>run() -&gt; u32</code> with no arguments or imports.
+      The program gets one Wasm memory page; source is limited to 16 KiB.</p>
+    <textarea id="replacement-source" rows="8" spellcheck="false" autocomplete="off" autocapitalize="off"
+      aria-describedby="loader-hint"></textarea>
+    <p id="load-error" class="error" role="alert" hidden></p>
+    <button type="submit" id="admit" class="primary" disabled>Admit program</button>
+  </form>
   <div class="workspace" id="workspace" hidden>
     <section class="panel code" aria-labelledby="code-heading">
       <div class="heading">
@@ -254,6 +283,7 @@ const commands = new Map([
 
 function parseCommand(input) {
   const text = input.trim().toLowerCase().replace(/\s+/g, ' ');
+  if (text === 'run to loader') return 'run';
   for (const [mode, name] of commands) {
     if (text === mode || text === name.toLowerCase()) return mode;
   }
@@ -269,31 +299,53 @@ async function post(payload) {
     throw new Error(`Expected JSON from /api (HTTP ${response.status}). Open First Boot through the C1 Lab server.`);
   });
   if (!response.ok) throw Object.assign(new Error(data?.error || `Request failed (HTTP ${response.status}).`), {
-    stale: response.status === 409
+    status: response.status, stale: response.status === 409
   });
   return data;
 }
 
-function createBoot(request, changed = () => {}) {
-  let id = null, images = null, state = null, selection = '', busy = false, error = '';
+function scenarioFromHash(hash) {
+  return hash === '#lifecycle' ? 'lifecycle' : 'first';
+}
+
+function createBoot(request, changed = () => {}, initialScenario = 'first') {
+  let id = null, images = null, state = null, sample = null, selection = '', busy = false, error = '';
+  let scenario = initialScenario, requestedScenario = scenario;
   const points = new Map();
   const context = key => state?.contexts.find(item => item.key === key);
   const isBreakpoint = (key, pc) => points.get(key)?.has(pc) ?? false;
 
-  async function transact(operation) {
+  async function transact(operation, keepOnBadRequest = false) {
     busy = true;
     error = '';
     changed();
     try {
       await operation();
     } catch (failure) {
-      // Even a lost or rejected reply can leave the server further along than this page.
-      id = images = state = null;
-      error = `${failure.stale ? 'Board session is out of date. ' : ''}${failure.message} Load a fresh board to continue.`;
+      if (keepOnBadRequest && failure.status === 400) error = failure.message;
+      else {
+        // A lost or stale reply can leave the server further along than this page.
+        id = images = state = null;
+        error = `${failure.stale ? 'Board session is out of date. ' : ''}${failure.message} Load a fresh board to continue.`;
+      }
     } finally {
       busy = false;
-      changed();
+      // Hash changes can arrive during a mutation. Let it settle before opening the latest selection.
+      if (scenario !== requestedScenario) await open();
+      else changed();
     }
+  }
+
+  function open() {
+    if (busy) return;
+    scenario = requestedScenario;
+    id = images = state = sample = null;
+    selection = '';
+    points.clear();
+    return transact(async () => {
+      ({ id, images, state, sample = null } = await request(scenario === 'lifecycle'
+        ? { action: 'boot', scenario } : { action: 'boot' }));
+    });
   }
 
   function canStep(mode, target) {
@@ -302,15 +354,20 @@ function createBoot(request, changed = () => {}) {
     if (mode === 'back') return state.boundary > 0;
     if (mode === 'seek') return Number.isSafeInteger(target) && target >= 0 && target < state.boundary
       && state.events.some(event => event.boundary === target);
-    return commands.has(mode) && !state.done;
+    return commands.has(mode) && !state.done && !state.awaitingProgram;
   }
 
+  const canLoad = () => scenario === 'lifecycle' && !!state?.awaitingProgram && !state.done && !busy;
+
   return {
+    get scenario() { return scenario; },
+    get sample() { return sample; },
+    get accepted() { return !!images?.replacement; },
     get state() { return state; }, get images() { return images; },
     get busy() { return busy; }, get error() { return error; },
     get selection() { return selection; },
-    get context() { return context(selection || state?.active); },
-    canStep, isBreakpoint,
+    get context() { return context(selection || state?.active) ?? state?.contexts[0]; },
+    canStep, canLoad, isBreakpoint,
     inspect(key) {
       if (key && !context(key)) return;
       selection = key;
@@ -323,20 +380,26 @@ function createBoot(request, changed = () => {}) {
       else points.get(key).add(pc);
       changed();
     },
-    open() {
-      if (busy) return;
+    open,
+    selectScenario(nextScenario) {
+      requestedScenario = nextScenario;
+      if (scenario !== requestedScenario) return open();
+    },
+    load(source) {
+      if (!canLoad()) return;
       return transact(async () => {
-        ({ id, images, state } = await request({ action: 'boot' }));
-        selection = '';
-        points.clear();
-      });
+        ({ id, images, state } = await request({ action: 'bootload', id, revision: state.revision, source }));
+      }, true);
     },
     step(mode, target) {
       if (!canStep(mode, target)) return;
       const breakpoints = [...points].flatMap(([context, pcs]) => [...pcs].map(pc => ({ context, pc })));
       const payload = { action: 'bootstep', id, revision: state.revision, mode, breakpoints };
       if (mode === 'seek') payload.target = target;
-      return transact(async () => { state = await request(payload); });
+      return transact(async () => {
+        state = await request(payload);
+        if (selection && !context(selection)) selection = '';
+      });
     }
   };
 }
@@ -367,6 +430,7 @@ const stopDescriptions = new Map([
 ]);
 
 function stopExplanation(state) {
+  if (state.awaitingProgram) return 'B has been released. Edit the Rust source below and admit a replacement; the guest scheduler will launch it.';
   const event = state.events.at(-1);
   if (event?.boundary === state.boundary) return event.text;
   return stopDescriptions.get(state.stop) || (state.done
@@ -374,8 +438,17 @@ function stopExplanation(state) {
 }
 
 function taskCaption(task) {
+  if (task.faulted) return `${task.status} · fault`;
   const value = task.result != null ? `result ${task.result}` : hex(task.pc);
   return `${task.status} · ${value}`;
+}
+
+function reuseCaption(reuse) {
+  if (!reuse) return '';
+  const before = `Debugger · offset ${hex(reuse.offset)} · B at fault: ${reuse.before}`;
+  if (reuse.after == null) return before;
+  const page = reuse.samePage ? 'same page' : 'different page';
+  return `${before} → C at creation (${page}): ${reuse.after}`;
 }
 
 function eventWord(event, contexts, images) {
@@ -395,8 +468,8 @@ function mount() {
     return node;
   };
   const controls = [...document.querySelectorAll('[data-mode]')];
-  const model = createBoot(post, render);
-  let renderedState, renderedKey, busyEvents, listing = {};
+  const model = createBoot(post, render, scenarioFromHash(location.hash));
+  let renderedState, renderedKey, renderedSample, busyEvents, listing = {};
 
   function showHelp(level, row, image) {
     const help = $(`${level}-help`);
@@ -549,11 +622,15 @@ function mount() {
   function describeStop(state) {
     const active = state.contexts.find(item => item.key === state.active);
     const last = state.last;
-    const word = findWord(model.images[active.image], active.pc);
+    const word = findWord(model.images[active?.image], active?.pc);
     const at = (holder, pc) => `${holder?.label ?? 'CPU'}${pc == null ? '' : ` · ${hex(pc)}`}`;
-    set('next', state.done || active.pc == null ? '—' : `${at(active, active.pc)}${word ? ` · ${word.text}` : ''}`);
+    set('next', state.done || active?.pc == null ? '—' : `${at(active, active.pc)}${word ? ` · ${word.text}` : ''}`);
     const previous = state.contexts.find(item => item.key === last?.context);
-    set('last-label', last && last.pc == null ? 'Last action (no instruction retired)' : 'Last executed');
+    const event = state.events.at(-1);
+    const fault = state.stop !== 'fault' && event?.boundary === state.boundary && event.kind === 'fault';
+    set('last-label', fault ? 'Faulting instruction' : last && last.pc == null ? 'Last action (no instruction retired)' : 'Last executed');
+    $('reuse-note').hidden = !state.reuse;
+    set('reuse-note', reuseCaption(state.reuse));
     set('last', last ? `${at(previous, last.pc)} · ${last.text}` : '—');
     set('boundary', state.boundary);
     set('tick', state.tick);
@@ -563,30 +640,54 @@ function mount() {
     const timer = state.events.findLast(event => event.kind === 'timer');
     set('timer-note', timer ? `Last timer change · ${timer.text}` : 'No timer change recorded yet.');
     const stop = state.stop === 'irq' ? 'IRQ accepted' : upperFirst(readable(state.stop));
-    set('stop-title', state.stop === 'idle' ? 'Idle · both applications released' : `${stop} · ${active.label} on CPU`);
+    const idle = model.scenario === 'lifecycle' ? 'Idle · lifecycle complete' : 'Idle · both applications released';
+    const cpu = active ? `${active.label} on CPU` : 'no active context';
+    set('stop-title', state.awaitingProgram ? 'Loader · awaiting replacement program'
+      : state.stop === 'idle' ? idle : `${stop} · ${cpu}`);
     set('stop-detail', stopExplanation(state));
   }
 
   function render() {
-    const { state, context, selection, busy, error } = model;
+    const { scenario, state, context, selection, sample, accepted, busy, error } = model;
+    const lifecycle = scenario === 'lifecycle';
+    const showLoader = lifecycle && !!state?.awaitingProgram && !state.done;
+    const title = lifecycle ? 'Phase 1 · Lifecycle' : 'First Boot';
+    document.title = `C1 Lab · ${title}`;
+    set('scenario-title', title);
+    $(lifecycle ? 'lifecycle-link' : 'first-link').setAttribute('aria-current', 'page');
+    $(lifecycle ? 'first-link' : 'lifecycle-link').removeAttribute('aria-current');
+    $('first-intro').hidden = lifecycle;
+    $('lifecycle-intro').hidden = !lifecycle || accepted;
+    $('replay-intro').hidden = !lifecycle || !accepted;
+    set('run', lifecycle && !accepted && !state?.done ? 'Run to loader' : 'Run to idle');
+    $('loader').hidden = !showLoader;
+    $('replacement-source').disabled = !model.canLoad();
+    $('admit').disabled = !model.canLoad();
+    if (sample !== renderedSample) {
+      $('replacement-source').value = sample ?? '';
+      renderedSample = sample;
+    }
     for (const button of controls) button.disabled = !model.canStep(button.dataset.mode);
     $('command-submit').disabled = !state || busy;
-    $('reload').hidden = !error;
+    $('reload').hidden = !lifecycle && !error;
     $('reload').disabled = busy;
-    $('error').hidden = !error;
-    set('error', error);
-    set('activity', state && busy ? 'Advancing board…' : '');
+    $('error').hidden = !error || showLoader;
+    $('load-error').hidden = !error || !showLoader;
+    set('error', showLoader ? '' : error);
+    set('load-error', showLoader ? error : '');
+    set('activity', state && busy ? (showLoader ? 'Updating loader…' : 'Advancing board…') : '');
     $('cpu-state').hidden = $('workspace').hidden = !state;
     $('download').disabled = !state?.events.length || busy;
     if (!state) {
       renderedState = renderedKey = null;
-      set('stop-title', busy ? 'Loading First Boot…' : 'No board loaded');
+      set('stop-title', busy ? `Loading ${title}…` : 'No board loaded');
       set('stop-detail', '');
       return;
     }
     if (state !== renderedState) {
       describeStop(state);
-      $('inspect').replaceChildren(...[['', 'Follow active CPU'], ...state.contexts.map(item =>
+      const follow = state.active ? 'Follow active CPU' : 'Default context (CPU inactive)';
+      $('inspect').replaceChildren(...[['', follow], ...state.contexts.map(item =>
         [item.key, `${item.label}${item.key === state.active ? ' · active' : ''}`])].map(([key, label]) => {
         const option = el('option', label);
         option.value = key;
@@ -614,6 +715,14 @@ function mount() {
   });
   $('inspect').addEventListener('change', event => model.inspect(event.target.value));
   $('reload').addEventListener('click', () => model.open());
+  $('loader').addEventListener('submit', event => {
+    event.preventDefault();
+    model.load($('replacement-source').value);
+  });
+  window.addEventListener('hashchange', () => {
+    set('command-note', '');
+    model.selectScenario(scenarioFromHash(location.hash));
+  });
   for (const [mode, label] of commands) {
     const option = el('option', label);
     option.value = mode;
@@ -637,7 +746,7 @@ function mount() {
     const url = URL.createObjectURL(blob);
     const link = el('a');
     link.href = url;
-    link.download = 'c1-first-boot-trace.json';
+    link.download = model.scenario === 'lifecycle' ? 'c1-lifecycle-trace.json' : 'c1-first-boot-trace.json';
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });

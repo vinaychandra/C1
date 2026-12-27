@@ -239,6 +239,77 @@ fn first_boot_replay_and_stops_are_context_specific() {
     assert_eq!(step(&again, "run")["events"], end["events"]);
 }
 
+/// The external input is admitted once, after boot. Only guest words may publish or run C.
+#[cfg(target_os = "macos")]
+#[test]
+fn first_boot_lifecycle_admits_new_source_and_replays_its_exact_lifetime() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let boot = post(json!({"action":"boot","scenario":"lifecycle"}));
+    let command = |s: &Value, mode: &str| {
+        post(json!({"action":"bootstep","id":boot["id"],"revision":s["revision"],"mode":mode}))
+    };
+    let load = |s: &Value, source: &str| {
+        post(json!({"action":"bootload","id":boot["id"],"revision":s["revision"],"source":source}))
+    };
+    let source = "pub fn run()->u32 { 91 }";
+    assert!(load(&boot["state"], source)["error"].is_string());
+    let waiting = command(&boot["state"], "run");
+    assert_eq!(waiting["stop"], "loader", "{}", boot["error"]);
+    assert_eq!(waiting["awaitingProgram"], true);
+    assert_eq!(waiting["active"], "scheduler");
+    assert!(boot["images"].get("replacement").is_none());
+    assert!(command(&waiting, "run")["error"].is_string());
+    for bad in [
+        "pub fn run(",
+        "pub fn run()->u64 { 3 }",
+        include_str!("../../../examples/domain.rs"),
+    ] {
+        assert!(load(&waiting, bad)["error"].is_string());
+    }
+    let reply = load(&waiting, source);
+    assert_eq!(reply["id"], boot["id"], "{}", reply["error"]);
+    assert_eq!(reply["images"]["replacement"]["source"], source);
+    let admitted = &reply["state"];
+    assert_eq!(admitted["tick"], waiting["tick"]);
+    assert_eq!(admitted["active"], "scheduler");
+    assert!(load(&waiting, source)["error"].is_string());
+    assert!(load(admitted, source)["error"].is_string());
+    let task = |s: &Value, key: &str| {
+        s["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == key)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(task(admitted, "c")["status"], "reserved");
+    let created = command(admitted, "event");
+    assert_eq!(task(&created, "c")["status"], "suspended");
+    assert_eq!(created["last"]["text"], "domain.create");
+    let mark = created["reuse"]["offset"]
+        .as_u64()
+        .expect("faulted B left a marker");
+    assert!(mark < 65536);
+    assert_eq!(created["reuse"]["before"], "A5A5A5A5");
+    assert_eq!(created["reuse"]["after"], "00000000");
+    assert_eq!(created["reuse"]["samePage"], true);
+    let end = command(&created, "run");
+    assert_eq!(end["stop"], "idle");
+    for key in ["a", "b", "c"] {
+        assert_eq!(task(&end, key)["status"], "released");
+    }
+    assert_eq!(task(&end, "a")["result"], "528");
+    assert!(task(&end, "b")["result"].is_null());
+    assert_eq!(task(&end, "c")["result"], "91");
+    let reset = command(&end, "reset");
+    assert!(reset["reuse"].is_null());
+    let replay = command(&reset, "run");
+    assert_eq!(replay["events"], end["events"]);
+    assert_eq!(replay["contexts"], end["contexts"]);
+}
+
 /// A system import needs permission to translate and a live, one-use grant to succeed.
 #[test]
 fn domain_import_requires_approval_and_live_authority() {

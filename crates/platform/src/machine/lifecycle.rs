@@ -41,6 +41,7 @@ impl Machine<'_> {
                 if status == Status::Success {
                     self.release_tables(target);
                     let mut resident = self.residents.remove(&target).unwrap();
+                    self.retain_successor_backing(target, &mut resident.cpu);
                     if let Some((actor, bindings)) = resident.memory {
                         if let Some((ticket, _)) = self.waits.remove(&target) {
                             let _ = self.ownership.abandon_wait(actor, ticket);
