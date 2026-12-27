@@ -7,10 +7,12 @@ the instructions the simulator actually runs.
 C1 is the current [Draft 2 instruction set](DRAFT2-ISA.md). The lab models instruction
 behavior, not hardware timing.
 
-**New to C1?** Start with [Why C1?](docs/why-c1.html). Mira wants to keep her
+**[New to C1?](https://vinaychandra.dev/C1/)** Start with
+[Why C1?](https://vinaychandra.dev/C1/why-c1.html). Mira wants to keep her
 survey private from the kernel and inspect a map app on her own laptop. Who
-gets to decide? Then read [Inside C1](docs/book.html) to follow
-a branch and a timer interrupt through the processor. Both books open offline.
+gets to decide? Then read [Inside C1](https://vinaychandra.dev/C1/book.html) to follow
+a branch and a timer interrupt through the processor. You can also open
+`docs/index.html` offline to read both books.
 
 ## Run the lab
 
