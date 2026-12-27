@@ -274,6 +274,12 @@ impl Ownership {
 
     pub fn terminate(&mut self, manager: DomainId, target: DomainId) -> Result<(), Unavailable> {
         self.require_retirement_scope(manager, target)?;
+        self.withdraw_domain(target)
+    }
+
+    /// Serialized Machine adapter only: current Contexts authority was checked
+    /// immediately before this call. Never install a persistent management grant.
+    pub(crate) fn withdraw_domain(&mut self, target: DomainId) -> Result<(), Unavailable> {
         self.resumable(target)?;
         let originals: Vec<_> = self
             .grants

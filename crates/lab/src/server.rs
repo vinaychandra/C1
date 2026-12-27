@@ -20,13 +20,70 @@ enum Action {
     },
     Step {
         id: String,
+        revision: Option<String>,
         mode: Mode,
         #[serde(default)]
         breakpoints: Vec<u64>,
     },
     Verify {
         id: String,
+        revision: Option<String>,
     },
+    Edit {
+        #[serde(flatten)]
+        access: DataAccess,
+        value: String,
+    },
+    Inspect {
+        #[serde(flatten)]
+        access: DataAccess,
+    },
+}
+
+#[derive(Deserialize)]
+struct DataAccess {
+    id: String,
+    revision: String,
+    target: String,
+    index: usize,
+    offset: usize,
+}
+
+#[derive(Debug)]
+struct StaleSession;
+
+impl std::fmt::Display for StaleSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("The session changed. Compile again before continuing.")
+    }
+}
+impl std::error::Error for StaleSession {}
+
+#[derive(Default)]
+struct Revision(u64);
+
+impl Revision {
+    /// The ID identifies a compilation; the revision distinguishes pauses within it, even after a
+    /// loop returns to the same PC.
+    fn check(&self, id: &str, current: &str, expected: Option<&str>) -> Result<()> {
+        if id != current || expected.is_some_and(|token| token != self.0.to_string()) {
+            bail!(StaleSession);
+        }
+        Ok(())
+    }
+
+    // Mint a new token for every successful state transition, including no-ops.
+    // Check availability before invoking anything that can mutate the CPU.
+    fn change(&mut self, update: impl FnOnce() -> Result<Value>) -> Result<Value> {
+        let next = self
+            .0
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("Revision limit reached"))?;
+        let mut state = update()?;
+        self.0 = next;
+        state["revision"] = json!(next.to_string());
+        Ok(state)
+    }
 }
 
 fn header<'r>(req: &'r Request, name: &'static str) -> Option<&'r str> {
@@ -73,7 +130,7 @@ fn reply(req: Request, result: Result<Option<Value>>) {
         },
         Ok(Some(value)) => (200, "application/json", value.to_string()),
         Err(e) => (
-            400,
+            if e.is::<StaleSession>() { 409 } else { 400 },
             "application/json",
             json!({"error":format!("{e:#}")}).to_string(),
         ),
@@ -101,7 +158,12 @@ pub fn serve(port: u16) -> Result<()> {
     std::io::stdout().flush()?;
     let mut program;
     let mut debugger: Option<Debugger<'_>> = None;
-    let mut generation = 0u64;
+    // An old tab can reconnect to the same port after a restart.
+    let mut nonce = [0; 16];
+    getrandom::fill(&mut nonce).map_err(|e| anyhow!("cannot initialize session: {e}"))?;
+    let server_id = u128::from_le_bytes(nonce);
+    let mut current_id = String::new();
+    let mut revision = Revision::default();
     for mut req in server.incoming_requests() {
         let action = match decode(&mut req, &addr) {
             Ok(Some(a)) => a,
@@ -120,12 +182,14 @@ pub fn serve(port: u16) -> Result<()> {
             } => match Program::load(&language, &source, optimized, &entry, &args) {
                 Ok(p) => {
                     program = p;
-                    generation += 1;
                     match Debugger::new(&program) {
                         Ok(d) => {
-                            let data = program.listing(&generation.to_string(), d.state());
+                            let data = revision.change(|| Ok(d.state())).map(|state| {
+                                current_id = format!("{server_id:032x}-{}", revision.0);
+                                program.listing(&current_id, state)
+                            });
                             debugger = Some(d);
-                            Ok(data)
+                            data
                         }
                         Err(e) => {
                             debugger = None;
@@ -135,27 +199,53 @@ pub fn serve(port: u16) -> Result<()> {
                 }
                 Err(e) => Err(e),
             },
-            other => dispatch(other, debugger.as_mut(), generation),
+            other => dispatch(other, debugger.as_mut(), &current_id, &mut revision),
         };
         reply(req, result.map(Some));
     }
     Ok(())
 }
 
-fn dispatch(action: Action, debugger: Option<&mut Debugger<'_>>, generation: u64) -> Result<Value> {
+fn dispatch(
+    action: Action,
+    debugger: Option<&mut Debugger<'_>>,
+    current_id: &str,
+    revision: &mut Revision,
+) -> Result<Value> {
     let Some(d) = debugger else {
-        bail!("Compile a program first");
+        bail!(StaleSession);
     };
     match action {
         Action::Step {
             id,
+            revision: expected,
             mode,
             breakpoints,
-        } if id == generation.to_string() => {
+        } => {
+            revision.check(&id, current_id, expected.as_deref())?;
             ensure!(breakpoints.len() <= 256, "Too many breakpoints");
-            d.advance(mode, &breakpoints)
+            revision.change(|| d.advance(mode, &breakpoints))
         }
-        Action::Verify { id } if id == generation.to_string() => Ok(verify(d.program)),
-        _ => bail!("Session replaced. Compile again."),
+        Action::Verify {
+            id,
+            revision: expected,
+        } => {
+            revision.check(&id, current_id, expected.as_deref())?;
+            ensure!(!d.edited(), "Cannot verify edited session; reset first");
+            Ok(verify(d.program))
+        }
+        Action::Edit { access, value } => {
+            revision.check(&access.id, current_id, Some(&access.revision))?;
+            revision.change(|| {
+                d.edit(&access.target, access.index, access.offset, &value)?;
+                Ok(d.state())
+            })
+        }
+        Action::Inspect { access } => {
+            revision.check(&access.id, current_id, Some(&access.revision))?;
+            let values = d.inspect(&access.target, access.index, access.offset)?;
+            Ok(json!({"values": values}))
+        }
+        Action::Compile { .. } => unreachable!("handled before dispatch"),
     }
 }

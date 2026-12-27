@@ -2,13 +2,60 @@
 //! not a production protected-state interface.
 use c1_isa::{Fault, Image};
 mod bulk;
+#[cfg(test)]
+mod control_tests;
 mod memory;
+mod physical;
+pub use physical::{PhysicalFailure, PhysicalSource};
 mod resources;
+pub use resources::SharedBindings;
 
 /// Trusted platform data port. Implementations check the complete access before
 /// committing effects and return architectural diagnostics at the supplied PC.
 pub trait MemoryAccess {
+    /// Protected continuation belongs to this CPU, never to operand memory.
+    fn bulk_copy(
+        &mut self,
+        request: BulkCopyRequest,
+        _state: &mut Option<Box<dyn std::any::Any + Send>>,
+    ) -> Result<(u64, bool), Fault> {
+        Err(Fault {
+            pc: request.pc,
+            cause: 0,
+            info0: 0,
+            info1: 0,
+        })
+    }
+    fn abandon_bulk(&mut self, _state: Box<dyn std::any::Any + Send>) {}
     fn access(&mut self, request: MemoryRequest) -> Result<u64, Fault>;
+    /// Commit a page-contained native bulk quantum, or reject without effects.
+    fn bulk_write(
+        &mut self,
+        pc: u64,
+        index: usize,
+        address: u64,
+        _bytes: &[u8],
+    ) -> Result<(), Fault> {
+        Err(Fault {
+            pc,
+            cause: 0,
+            info0: address,
+            info1: index as u64,
+        })
+    }
+    /// Current published extent, not the number of accessible backing pages.
+    fn size_pages(&self, _index: usize) -> Option<u64> {
+        None
+    }
+}
+#[derive(Clone, Copy, Debug)]
+pub struct BulkCopyRequest {
+    pub pc: u64,
+    pub dst: usize,
+    pub src: usize,
+    pub destination: u64,
+    pub source: u64,
+    pub len: u64,
 }
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryRequest {
@@ -79,6 +126,10 @@ impl Default for MemoryPolicy {
     }
 }
 pub struct Cpu<'a> {
+    physical_failure: std::cell::Cell<Option<PhysicalFailure>>,
+    physical_stop: Option<Fault>,
+    bulk_continuation: Option<Box<dyn std::any::Any + Send>>,
+    shared: Option<SharedBindings>,
     external_memory: bool,
     config: Config,
     image: &'a Image,
@@ -100,6 +151,12 @@ pub struct Cpu<'a> {
     pub result: Option<Vec<u64>>,
 }
 impl<'a> Cpu<'a> {
+    /// Trusted resident teardown: release outstanding bulk scratch references.
+    pub fn abandon_bulk(&mut self, memory: &mut dyn MemoryAccess) {
+        if let Some(state) = self.bulk_continuation.take() {
+            memory.abandon_bulk(state);
+        }
+    }
     pub fn new(image: &'a Image, export: &str, args: &[u64]) -> Result<Self, String> {
         Self::with_config(image, export, args, Config::default())
     }
@@ -211,6 +268,10 @@ impl<'a> Cpu<'a> {
             return Err("invalid start signature".into());
         }
         let cpu = Self {
+            physical_failure: Default::default(),
+            physical_stop: None,
+            bulk_continuation: None,
+            shared: None,
             external_memory,
             image,
             frames: vec![],
@@ -269,6 +330,7 @@ impl<'a> Cpu<'a> {
         if base < 0 || base + words * 8 - 1 > u64::MAX as i128 {
             return Err(self.fault(0, w as u64, 0));
         }
+        self.physical_before(PhysicalSource::OperandRecord, 1, 8)?;
         self.image
             .records
             .get(&(a as u64))
@@ -318,12 +380,16 @@ impl<'a> Cpu<'a> {
         }
     }
     pub fn step(&mut self) -> Result<(), Fault> {
+        if let Some(fault) = &self.physical_stop {
+            return Err(fault.clone());
+        }
         if self.result.is_some() {
             return Ok(());
         }
         if !self.pc.is_multiple_of(4) {
             return Err(self.fault(0x60, 0, 5 | 2 << 3 | 1 << 6 | 1 << 8 | 6 << 16));
         }
+        self.physical_before(PhysicalSource::Fetch, 5, 4)?;
         let w = *self
             .image
             .words
@@ -350,6 +416,9 @@ impl<'a> Cpu<'a> {
         w: u32,
         memory: Option<&mut dyn MemoryAccess>,
     ) -> Result<(), Fault> {
+        if let Some(fault) = &self.physical_stop {
+            return Err(fault.clone());
+        }
         if self.result.is_some() {
             return Ok(());
         }
@@ -360,7 +429,7 @@ impl<'a> Cpu<'a> {
             return Err(self.fault(0, w as u64, 0));
         }
         let op = w >> 24;
-        if self.external_memory && (memory.is_none() || matches!(op, 0x2b | 0x3b | 0xc1..=0xc6)) {
+        if self.external_memory && memory.is_none() {
             return Err(self.fault(0, w as u64, 0));
         }
         let imm = (w & 0xffffff) as u64;
@@ -448,6 +517,7 @@ impl<'a> Cpu<'a> {
                     return Err(self.fault(0x31, 0, 0));
                 }
                 if op == 0x20 {
+                    self.physical_before(PhysicalSource::OperandStack, 1, 8)?;
                     self.stack.push(self.stack[index]);
                 } else {
                     self.need(1)?;
@@ -575,12 +645,19 @@ impl<'a> Cpu<'a> {
                 }
             }
             0x16 | 0x17 | 0x2f => {
+                // Missing backing at non-root depth must never confer root exit.
+                if self.depth != self.frames.len() {
+                    return Err(self.fault(0x31, 0, 0));
+                }
                 let count = if op == 0x2f { self.record(w, 0)? } else { imm };
                 if count > u32::MAX as u64 {
                     return Err(self.fault(0, w as u64, 0));
                 }
                 let count = count as usize;
                 self.need(count)?;
+                if self.depth != 0 {
+                    self.physical_before(PhysicalSource::CallStack, 1, 8)?;
+                }
                 let start = if op == 0x16 {
                     self.stack.len() - count
                 } else {
@@ -607,11 +684,11 @@ impl<'a> Cpu<'a> {
             }
             0x24..=0x27 | 0x34..=0x37 => self.global(w)?,
             0x3e | 0x3f | 0x5d | 0x5e => self.table_publish(w)?,
-            0x28..=0x2b | 0x38..=0x3b => self.table_or_size(w)?,
+            0x28..=0x2b | 0x38..=0x3b => self.table_or_size(w, memory)?,
             0x80..=0xbf => self.atomic(w, memory)?,
             0xc0 => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
             0xc1..=0xc6 => {
-                if !self.bulk(w)? {
+                if !self.bulk(w, memory)? {
                     return Ok(());
                 }
             }

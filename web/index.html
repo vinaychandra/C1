@@ -124,6 +124,24 @@ button:hover .bp-dot, button:focus-visible .bp-dot { border-color: var(--red); }
 .slots dt { color: var(--muted); } .slots dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
 footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
 .active-dot { color: var(--signal); }
+#modified { color: #edc895; font: 12px var(--mono); }
+.data-tools { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 7px 13px; border-top: 1px solid var(--line); }
+.data-tools input, .data-tools select, .data-tools button { font: 12px var(--mono); min-height: 30px; }
+#address { width: 14ch; }
+#edit-tip { margin-left: auto; color: var(--blue); font-size: 12px; }
+#details.editable [data-slot], #details.editable .byte { cursor: pointer; }
+#details.editable [data-slot] dd { border-bottom: 1px dotted var(--dim); }
+#details.editable [data-slot]:hover dd, #details.editable [data-slot]:focus dd { color: var(--signal); }
+#edit-dialog { width: min(420px, calc(100% - 24px)); background: var(--surface); color: var(--text); padding: 0; border: 1px solid #536b72; border-radius: 10px; }
+#edit-dialog::backdrop { background: #060c10a3; }
+#edit-form { display: grid; gap: 12px; padding: 20px; }
+#edit-form h2 { font-size: 17px; }
+#edit-form label { display: grid; gap: 5px; min-width: 0; color: var(--muted); font-size: 13px; }
+#edit-form input, #edit-form select { width: 100%; min-width: 0; font: 14px var(--mono); padding: 8px; }
+#edit-form .group { justify-content: flex-end; }
+#edit-original, #edit-preview { font: 12px/1.6 var(--mono); color: var(--blue); overflow-wrap: anywhere; }
+#edit-error, #address-error { color: var(--red); font-size: 13px; }
+#edit-error:empty, #address-error:empty { display: none; }
 .code-row, .slots > div, .regs > div, .byte { cursor: help; }
 .related { box-shadow: inset 3px 0 var(--blue); }
 .related:not(.current), .slots > div:hover, .regs > div:hover, .byte:hover, .byte:focus { background: #23363d; }
@@ -165,7 +183,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
   <section class="controls" aria-label="Build and execution controls">
     <form class="bar" id="build">
       <label class="field">Input <select id="language"><option value="rust">Rust</option><option value="wat">WAT</option><option value="wasm">Wasm hex</option></select></label>
-      <label class="field">Example <select id="examples"><option value="">Choose…</option><option value="rustLoop">Rust · wrapping sum</option><option value="rustCall">Rust · function call</option><option value="watCall">WAT · function call</option><option value="watMemory">WAT · memory round-trip</option></select></label>
+      <label class="field">Example <select id="examples"><option value="">Choose…</option><option value="rustLoop">Rust · wrapping sum</option><option value="rustCall">Rust · function call</option><option value="watCall">WAT · function call</option><option value="watIndirect">WAT · indirect call</option><option value="watMemory">WAT · memory round-trip</option></select></label>
       <label class="field">Entry <input id="entry" value="run" spellcheck="false" autocomplete="off" required></label>
       <label class="field">Args <input id="args" value="8" placeholder="e.g. 8, -2" spellcheck="false" autocomplete="off"></label>
       <label class="field"><input id="optimized" type="checkbox"> Optimize</label>
@@ -177,7 +195,8 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
         <button type="button" id="reset" data-step="reset">Reset</button>
         <button type="button" id="verify">Verify</button>
       </div>
-      <span class="tag">Hover an instruction or value to inspect it</span>
+      <span class="tag" id="guide">Hover an instruction or value to inspect it</span>
+      <span id="modified" role="status" hidden>Data modified · Reset to verify the original</span>
       <span class="spacer"></span><span id="activity">Compile to begin</span>
     </div>
   </section>
@@ -216,11 +235,29 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
       <button type="button" data-inspect="result" aria-pressed="false" aria-controls="details">Results / fault</button>
       <button type="button" data-inspect="verify" aria-pressed="false" aria-controls="details">Verification</button>
     </div>
+    <form class="data-tools" id="browse" hidden>
+      <select id="bank" aria-label="Memory number"></select>
+      <label class="field"><span id="address-label">Address</span><input id="address" autocomplete="off" spellcheck="false" required></label>
+      <button type="submit">Go</button><button type="button" id="prev" aria-label="Previous page">←</button><button type="button" id="next" aria-label="Next page">→</button>
+      <span id="extent" class="tag"></span><span id="address-error" role="alert"></span>
+      <span id="edit-tip">Click a value to edit</span>
+    </form>
     <div id="details" tabindex="0" role="region" aria-label="Stack inspector"></div>
   </section>
   <footer class="legend"><span><span class="active-dot">▸</span> Highlight marks the next instruction or fault</span><span><span class="bp-dot"></span> Click a mapped gutter to toggle a breakpoint</span></footer>
 </main>
 <aside id="hint" role="tooltip" hidden></aside>
+<dialog id="edit-dialog" aria-labelledby="edit-title">
+  <form id="edit-form">
+    <h2 id="edit-title">Edit value</h2>
+    <p id="edit-original"></p>
+    <label id="format-label">Write as<select id="format"><option value="bytes">Hex bytes</option><option value="i8">8-bit integer</option><option value="i16">16-bit integer</option><option value="i32">32-bit integer</option><option value="i64">64-bit integer</option><option value="f32">32-bit float</option><option value="f64">64-bit float</option></select></label>
+    <label><span id="value-label">New value</span><input id="edit-value" spellcheck="false" maxlength="768" required autocomplete="off" aria-describedby="edit-preview edit-error"></label>
+    <p id="edit-preview"></p><p id="edit-error" role="alert"></p>
+    <p class="tag">Applies to this paused run only. Reset restores the original data.</p>
+    <div class="group"><button type="button" id="cancel-edit">Cancel</button><button class="primary" id="apply-edit" type="submit">Apply change</button></div>
+  </form>
+</dialog>
 <script>
 'use strict';
 
@@ -255,6 +292,22 @@ pub fn run(n: i32) -> i32 {
   (func (export "run") (param i32) (result i32)
     local.get 0
     call $double
+    i32.const 1
+    i32.add))
+` },
+  watIndirect: { language: 'wat', args: '6, 0', source: `;; run(value, index): 0 doubles, 1 squares, 2 is null, 3 has a different type.
+(module
+  (type $unary (func (param i32) (result i32)))
+  (table 4 funcref)
+  (func $double (type $unary) local.get 0 i32.const 2 i32.mul)
+  (func $square (type $unary) local.get 0 local.get 0 i32.mul)
+  (func $other (result i32) i32.const 7)
+  (elem (i32.const 0) $double $square)
+  (elem (i32.const 3) $other)
+  (func (export "run") (param i32 i32) (result i32)
+    local.get 0
+    local.get 1
+    call_indirect (type $unary)
     i32.const 1
     i32.add))
 ` },
@@ -338,17 +391,40 @@ function describeFunction(program, index) {
   return f.sig ? `${name}(${f.sig.params.join(', ')}) → ${f.sig.results.join(', ') || '()'}` : name;
 }
 
+// Slot edits are raw 64-bit patterns. Multi-byte memory values use Wasm byte order.
+function editValue(format, input) {
+  const text = input.trim();
+  if (format === 'bytes') {
+    if (!/^(?:[\da-f]{2}\s*){1,256}$/i.test(text)) throw new Error('Enter 1–256 complete hex bytes, e.g. 2A 00 00 00.');
+    return text.replace(/\s/g, '').toLowerCase();
+  }
+  const width = format === 'slot' ? 64 : Number(format.slice(1));
+  const data = new DataView(new ArrayBuffer(8));
+  if (format === 'f32' || format === 'f64') {
+    if (!text || !Number.isFinite(Number(text))) throw new Error('Enter a finite number. Use raw bits for non-finite values.');
+    data[`setFloat${width}`](0, Number(text), true);
+    if (!Number.isFinite(data[`getFloat${width}`](0, true))) throw new Error(`Outside ${format} range.`);
+  } else {
+    if (!/^(?:-?\d+|0x[\da-f]+)$/i.test(text)) throw new Error('Enter a decimal integer or hexadecimal with 0x.');
+    const value = BigInt(text);
+    if (value !== BigInt.asIntN(width, value) && value !== BigInt.asUintN(width, value)) throw new Error(`Outside ${width}-bit range.`);
+    if (format === 'slot') return '0x' + BigInt.asUintN(64, value).toString(16);
+    data.setBigUint64(0, value, true);
+  }
+  return Array.from(new Uint8Array(data.buffer, 0, width / 8), b => b.toString(16).padStart(2, '0')).join('');
+}
+
 function canAdvance(view) {
   return !!view.state && !['done', 'fault'].includes(view.state.stop);
 }
 
 function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
   const view = { program: null, state: null, breakpoints: new Set(), running: false,
-    pending: '', error: '', verification: null, dirty: false, stopMode: '' };
+    pending: '', error: '', verification: null, page: null, dirty: false, stopMode: '' };
   let revision = 0, runVersion = 0;
   const emit = () => render(view);
   function clearSession() {
-    Object.assign(view, { program: null, state: null, breakpoints: new Set(), verification: null });
+    Object.assign(view, { program: null, state: null, page: null, breakpoints: new Set(), verification: null });
   }
   function invalidate() {
     ++revision;
@@ -358,6 +434,8 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     // Keep the in-flight lock until the old request settles; aborting fetch need not abort the server.
     emit();
   }
+  // A draft can change while a request is in flight. Ignore its reply if the local editor has
+  // moved on.
   async function request(payload, accept) {
     const submitted = revision;
     view.pending = payload.mode || payload.action;
@@ -370,7 +448,8 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
       return true;
     } catch (error) {
       if (submitted === revision) {
-        if (payload.action === 'step') clearSession(); // The server may have advanced without a reply.
+        // A lost mutation reply leaves us unable to identify the actual paused state.
+        if (error.stale || payload.action === 'step' || (payload.action === 'edit' && !error.rejected)) clearSession();
         view.running = false;
         view.error = error.message || String(error);
       }
@@ -392,26 +471,53 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
       Object.assign(view, { program: data, state: data.state, stopMode: '' });
     });
   }
-  function move(mode) {
+  async function inspect({ target, index, offset }) {
+    if (!view.state?.revision || view.pending || view.running) return;
+    return request({ action: 'inspect', id: view.program.id, revision: view.state.revision, target, index, offset }, data => {
+      view.page = { target, index, offset, values: data.values };
+    });
+  }
+  // An edit invalidates both the cached page and the comparison against an unmodified Wasm
+  // instance.
+  async function edit({ target, index, offset }, value) {
+    if (!view.state?.revision || !canAdvance(view) || view.pending || view.running) return;
+    const page = view.page;
+    const ok = await request({ action: 'edit', id: view.program.id, revision: view.state.revision, target, index, offset, value }, data => {
+      Object.assign(view, { state: data, verification: null, page: null });
+    });
+    if (ok && page) await inspect(page);
+    return ok;
+  }
+  function refresh(page) {
+    if (page && canAdvance(view) && (page.target !== 'stack' || page.index < view.state.sp / 8)) return inspect(page);
+  }
+  async function move(mode, page = view.page) {
     const breakpoints = [...view.breakpoints].sort((a, b) => a - b);
-    return request({ action: 'step', id: view.program.id, mode, breakpoints }, data => {
+    const ok = await request({ action: 'step', id: view.program.id, revision: view.state.revision, mode, breakpoints }, data => {
       view.state = data;
+      view.page = null;
       view.stopMode = mode;
       view.verification = null;
       if (data.stop !== 'budget') view.running = false;
     });
+    if (ok && !view.running && mode !== 'reset') await refresh(page);
+    return ok;
   }
   async function step(mode) {
     if (!view.program || view.pending || view.running || (mode !== 'reset' && !canAdvance(view))) return;
     return move(mode);
   }
+  let runPage;
+  // Keep the selected address across execution budgets, but read its contents only once the CPU
+  // pauses.
   function run() {
     if (!canAdvance(view) || view.running || view.pending) return;
     const token = ++runVersion;
+    runPage = view.page;
     view.running = true;
     async function tick() {
       if (token !== runVersion || !view.running) return;
-      if (await move('run') && token === runVersion && view.running) schedule(tick);
+      if (await move('run', runPage) && token === runVersion && view.running) schedule(tick);
     }
     void tick();
   }
@@ -420,11 +526,12 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     ++runVersion;
     view.running = false;
     emit();
+    if (!view.pending) void refresh(runPage);
   }
   async function verify() {
-    if (!view.program || view.pending || view.running) return;
+    if (!view.program || view.state.edited || view.pending || view.running) return;
     view.verification = null;
-    return request({ action: 'verify', id: view.program.id }, data => { view.verification = data; });
+    return request({ action: 'verify', id: view.program.id, revision: view.state.revision }, data => { view.verification = data; });
   }
   function toggleBreakpoint(pc) {
     if (!view.program || view.running || view.pending) return;
@@ -433,7 +540,7 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     view.breakpoints = next;
     emit();
   }
-  return { view, invalidate, compile, step, run, pause, verify, toggleBreakpoint };
+  return { view, invalidate, compile, step, run, pause, verify, toggleBreakpoint, inspect, edit };
 }
 
 async function post(payload) {
@@ -445,7 +552,9 @@ async function post(payload) {
   const data = await response.json().catch(() => {
     throw new Error(`Expected JSON from /api (HTTP ${response.status}). Open the workbench through the C1 lab server.`);
   });
-  if (!response.ok) throw new Error(data?.error || `Request failed (HTTP ${response.status}).`);
+  if (!response.ok) throw Object.assign(new Error(data?.error || `Request failed (HTTP ${response.status}).`), {
+    rejected: response.status === 400, stale: response.status === 409
+  });
   return data;
 }
 
@@ -473,7 +582,7 @@ function mount() {
   const rows = { source: new Map(), gutter: new Map(), wasm: new Map(), isa: new Map() };
   const bpButtons = new Map();
   let links = breakpointMap({ isa: [] }), inspector = 'stack';
-  let lastProgram, lastState, lastBreakpoints, lastVerification, lastInspector, lastLock;
+  let lastProgram, lastState, lastBreakpoints, lastVerification, lastInspector, lastLock, lastPage;
   let renderedSource, renderedLanguage, localError = '';
   let markers = [];
   const model = createDebugger(post, render);
@@ -623,12 +732,12 @@ function mount() {
     lastLock = locked;
   }
   function message(text) { $('details').replaceChildren(node('p', 'tag', text)); }
-  function slots(values, offset) {
+  function slots(values, offset, base = 0) {
     const list = node('dl', 'slots');
     values.forEach((value, index) => {
       const row = node('div');
       row.tabIndex = 0;
-      row.dataset.slot = index;
+      row.dataset.slot = base + index;
       row.append(node('dt', '', offset(index)), node('dd', '', value));
       list.append(row);
     });
@@ -636,55 +745,131 @@ function mount() {
   }
   // Keep the server's formatted preview, but give each byte its own inspection target.
   const banks = new Map();
-  function memoryPreview(text) {
+  function memoryPreview(text, page, sizes) {
     banks.clear();
     const pre = node('pre', 'memory-text');
+    if (sizes?.[page?.index ?? 0] === 0) {
+      pre.textContent = 'This memory has no addressable bytes.';
+      return pre;
+    }
     let bank;
+    if (page) {
+      bank = String(page.index);
+      banks.set(bank, []);
+      for (let i = 0; i < page.values.length; i += 16) {
+        pre.append((page.offset + i).toString(16).toUpperCase().padStart(8, '0') + '  ');
+        appendBytes(page.values.slice(i, i + 16), page.offset + i);
+        pre.append('\n');
+      }
+      return pre;
+    }
     for (const part of text.split(/(?<=\n)/)) {
       const heading = part.match(/^Memory (\d+) ·/);
+      if (sizes && heading && heading[1] !== '0') break;
       if (heading) { bank = heading[1]; banks.set(bank, []); }
       const row = part.match(/^([0-9A-F]{8})  ((?:[0-9A-F]{2} )+)\n?$/);
       if (bank == null || !row) { pre.append(part); continue; }
       pre.append(row[1] + '  ');
-      let offset = parseInt(row[1], 16);
-      for (const value of row[2].trim().split(' ')) {
-        banks.get(bank)[offset] = parseInt(value, 16);
-        const cell = node('span', 'byte', value);
-        cell.dataset.bank = bank;
-        cell.dataset.offset = offset;
-        cell.tabIndex = offset++ === 0 ? 0 : -1;
-        pre.append(cell, ' ');
-      }
+      appendBytes(row[2].trim().split(' '), parseInt(row[1], 16));
       if (part.endsWith('\n')) pre.append('\n');
     }
     return pre;
+    function appendBytes(values, offset) {
+      const bytes = banks.get(bank);
+      for (const value of values) {
+        bytes.push(parseInt(value, 16));
+        const cell = node('span', 'byte', value);
+        cell.dataset.bank = bank;
+        cell.dataset.offset = offset++;
+        cell.dataset.position = bytes.length - 1;
+        cell.tabIndex = bytes.length === 1 ? 0 : -1;
+        pre.append(cell, ' ');
+      }
+    }
   }
+  const targets = { stack: 'stack', globals: 'global', memory: 'memory' };
+  function activePage(view) {
+    return view.page?.target === targets[inspector] ? view.page : null;
+  }
+  function extent(state, bank) {
+    if (inspector === 'memory') return state.memorySizes?.[bank] || 0;
+    if (inspector === 'globals') return state.globalCount;
+    return state.sp / 8;
+  }
+  function drawTools(view, page) {
+    const state = view.state;
+    const memory = inspector === 'memory';
+    const bank = memory ? page?.index ?? 0 : 0;
+    const start = memory ? page?.offset ?? 0 : page?.index ?? (inspector === 'stack' ? state?.stackBase : 0);
+    $('browse').hidden = !state?.revision || !targets[inspector];
+    if ($('browse').hidden) return;
+    const total = extent(state, bank);
+    const showPages = memory || total > 256;
+    $('bank').hidden = !memory || !state.memorySizes?.length;
+    if (memory) {
+      $('bank').replaceChildren(...state.memorySizes.map((size, i) => new Option(`Memory ${i} · ${size} B`, String(i))));
+      $('bank').value = bank;
+    }
+    $('address-label').textContent = memory ? 'Address' : inspector === 'stack' ? 'Slot' : 'Global';
+    $('address').value = memory ? hex(start, 4) : start;
+    $('address-error').textContent = '';
+    $('prev').disabled = !start;
+    $('next').disabled = start + 256 >= total;
+    for (const el of $('browse').querySelectorAll('label,button')) el.hidden = !showPages || !total;
+    $('extent').textContent = showPages && total ? `${start}–${Math.min(start+256,total)-1} of ${total}` : '';
+    $('edit-tip').hidden = !total || !canAdvance(view);
+  }
+  function browse(at) {
+    const { state } = model.view;
+    const memory = inspector === 'memory';
+    const bank = memory ? Number($('bank').value) : 0;
+    const size = extent(state, bank);
+    if (!Number.isSafeInteger(at) || at < 0 || (at >= size && !(memory && size === 0 && at === 0))) {
+      $('address-error').textContent = size ? `Enter a value from 0 to ${size-1}.` : 'Empty memory.';
+      return;
+    }
+    void model.inspect({ target: targets[inspector], index: memory ? bank : at, offset: memory ? at : 0 });
+  }
+  $('browse').addEventListener('submit', event => {
+    event.preventDefault();
+    const value = $('address').value.trim();
+    browse(/^(?:\d+|0x[\da-f]+)$/i.test(value) ? Number(value) : NaN);
+  });
+  $('bank').addEventListener('change', () => browse(0));
+  $('prev').addEventListener('click', () => browse(Math.max(0, Number($('address').value) - 256)));
+  $('next').addEventListener('click', () => browse(Number($('address').value) + 256));
   function drawInspector(view) {
     const details = $('details');
     const { state, verification } = view;
-    const stack = state?.stack || [], globals = state?.globals || [];
+    const page = activePage(view);
+    drawTools(view, page);
+    const stack = page?.target === 'stack' ? page.values : state?.stack || [];
+    const globals = page?.target === 'global' ? page.values : state?.globals || [];
     for (const button of inspectButtons) {
       const key = button.dataset.inspect;
       button.setAttribute('aria-pressed', String(inspector === key));
-      const counts = { stack: stack.length, globals: globals.length };
+      const counts = { stack: state ? state.sp / 8 : 0, globals: state?.globalCount ?? globals.length };
       const base = { result: 'Results / fault' }[key] || regions[key];
       button.textContent = base + (counts[key] ? ` · ${counts[key]}` : '') +
         (key === 'result' && state?.fault ? ' !' : '') + (key === 'verify' && verification ? ` · ${verification.status}` : '');
     }
     details.setAttribute('aria-label', regions[inspector] + ' inspector');
-    if (lastInspector !== inspector) details.scrollTop = 0;
+    if (lastInspector !== inspector || (page && page !== lastPage)) details.scrollTop = 0;
     if (!state) { message('No machine state. Compile a program to inspect it.'); return; }
     switch (inspector) {
       case 'stack':
-        if (stack.length) details.replaceChildren(slots(stack, index => hex(((state.stackBase ?? 0) + index) * 8, 4)));
+        if (stack.length) {
+          const base = page?.index ?? state.stackBase ?? 0;
+          details.replaceChildren(slots(stack, index => hex((base + index) * 8, 4), base));
+        }
         else message('Stack is empty.');
         break;
       case 'globals':
-        if (globals.length) details.replaceChildren(slots(globals, index => `#${index}`));
+        if (globals.length) details.replaceChildren(slots(globals, index => `#${(page?.index ?? 0) + index}`, page?.index));
         else message('No globals.');
         break;
       case 'memory':
-        if (state.memory) details.replaceChildren(memoryPreview(state.memory));
+        if (page || state.memory) details.replaceChildren(memoryPreview(state.memory, page, state.memorySizes));
         else message('No memory preview.');
         break;
       case 'result':
@@ -694,7 +879,8 @@ function mount() {
         else message('Execution has not returned.');
         break;
       case 'verify':
-        if (verification) details.replaceChildren(node('div', 'details-title', verification.status), node('pre', 'data-text', verification.detail));
+        if (state.edited) message('Reset before verifying. The independent engine starts with the original data.');
+        else if (verification) details.replaceChildren(node('div', 'details-title', verification.status), node('pre', 'data-text', verification.detail));
         else message('Select Verify for the reference-engine comparison.');
         break;
     }
@@ -716,8 +902,14 @@ function mount() {
     }
     if (rebuilt || view.breakpoints !== lastBreakpoints || (!!view.pending || view.running) !== lastLock) markBreakpoints(view);
     if (rebuilt || state !== lastState) drawPosition(state);
+    if (state !== lastState && view.stopMode === 'reset' && ['verify', 'result'].includes(inspector)) inspector = 'stack';
     if (state !== lastState && state && (state.stop === 'done' || state.stop === 'fault')) inspector = 'result';
-    if (state !== lastState || view.verification !== lastVerification || inspector !== lastInspector) drawInspector(view);
+    if (state !== lastState || view.verification !== lastVerification || inspector !== lastInspector || view.page !== lastPage) drawInspector(view);
+    lastPage = view.page;
+    $('browse').inert = !!view.pending || view.running;
+    $('details').classList.toggle('editable', !!state?.revision && canAdvance(view) && !view.pending && !view.running && !!targets[inspector]);
+    $('modified').hidden = !state?.edited;
+    $('guide').hidden = !!state?.edited;
     for (const reg of ['pc', 'sp', 'fp', 'csp', 'depth', 'function', 'steps']) {
       const value = state?.[reg];
       $('reg-' + reg).textContent = value == null ? '—' : reg === 'function'
@@ -738,7 +930,7 @@ function mount() {
     $('compile').disabled = !!view.pending || view.running;
     $('run').textContent = view.running ? 'Pause' : 'Run';
     $('run').disabled = !view.running && (!!view.pending || !canAdvance(view));
-    $('verify').disabled = !program || !!view.pending || view.running;
+    $('verify').disabled = !program || !!view.pending || view.running || !!state?.edited;
     const noLines = renderedLanguage !== 'rust' || (!!program && !links.source.size);
     $('no-lines').hidden = !noLines;
     for (const button of stepButtons) {
@@ -868,9 +1060,9 @@ function mount() {
     run: 'Execute until a breakpoint, fault or return. Pause takes effect after the current batch.',
     reset: 'Start again with the original arguments and memory. Keep breakpoints.',
     verify: 'Compare a fresh C1 run with Node WebAssembly without moving this CPU. Checks results or traps, not memory or interrupts.',
-    stack: 'Last 256 live slots, including parameters, locals and operands. Addresses are in bytes.',
-    memory: 'First 256 bytes of up to four memories. Inspect a byte for signed, unsigned, ASCII and little-endian values.',
-    globals: 'First 256 instance globals. The index is not a memory address.',
+    stack: 'Parameters, locals and operands. Addresses are in bytes. Click a slot to edit its 64 bits.',
+    memory: 'Go to a byte address. Click to change hex bytes or a little-endian number.',
+    globals: 'Instance globals by index. Click a slot to edit its raw bits.',
     result: 'Values from the exported function, or details about the instruction that faulted.'
   };
   function slotInfo(cell) {
@@ -884,8 +1076,8 @@ function mount() {
       return;
     }
     const stack = inspector === 'stack';
-    const slot = stack ? state.stackBase + i : i;
-    const value = state[inspector][i];
+    const slot = i;
+    const value = cell.querySelector('dd').textContent;
     detail(stack ? `Stack slot ${slot} · ${hex(slot * 8, 4)}` : `Global #${i}`, 'title');
     if (stack && state.stop !== 'done') {
       const f = program.functions[state.function];
@@ -909,7 +1101,7 @@ function mount() {
     else if (el.dataset.slot != null) slotInfo(el);
     else if (bank != null) {
       detail(`Memory ${bank} · ${hex(Number(offset), 8)} · 0x${el.textContent}`, 'title');
-      detail(memoryByte(banks.get(bank), Number(offset)).join('\n'), 'bits');
+      detail(memoryByte(banks.get(bank), Number(el.dataset.position)).join('\n'), 'bits');
     } else if (reg) {
       if (reg === 'function' && state) functionInfo(state.function);
       else detail(`${reg.toUpperCase()} · ${el.querySelector('dd').textContent}`, 'title');
@@ -987,6 +1179,73 @@ function mount() {
   document.documentElement.addEventListener('pointerleave', hideHint);
   window.addEventListener('resize', hideHint);
   window.addEventListener('blur', hideHint);
+
+  const dialog = $('edit-dialog');
+  let selection;
+  function previewEdit() {
+    const memory = selection.target === 'memory';
+    $('edit-error').textContent = '';
+    $('edit-preview').textContent = '';
+    $('apply-edit').disabled = true;
+    try {
+      const value = editValue(memory ? $('format').value : 'slot', $('edit-value').value);
+      if (memory && selection.offset + value.length / 2 > model.view.state.memorySizes[selection.index]) {
+        throw new Error('The write extends past the end of memory.');
+      }
+      $('edit-preview').textContent = memory ? `Bytes at ${hex(selection.offset)}: ${value.match(/../g).join(' ').toUpperCase()}` :
+        `New bits: 0x${value.slice(2).padStart(16, '0').toUpperCase()}`;
+      $('apply-edit').disabled = false;
+      return value;
+    } catch (error) {
+      $('edit-error').textContent = error.message;
+    }
+  }
+  function startEdit(event) {
+    if (!$('details').classList.contains('editable')) return;
+    const cell = event.target.closest('[data-slot], .byte');
+    if (!cell) return;
+    event.preventDefault();
+    hideHint();
+    const memory = inspector === 'memory';
+    const { slot, bank, offset } = cell.dataset;
+    const original = memory ? cell.textContent : cell.querySelector('dd').textContent;
+    selection = { target: targets[inspector], index: Number(memory ? bank : slot), offset: memory ? Number(offset) : 0 };
+    $('edit-title').textContent = memory ? `Memory ${bank} · ${hex(Number(offset), 8)}` :
+      inspector === 'stack' ? `Stack slot ${slot} · ${hex(Number(slot) * 8, 4)}` : `Global #${slot}`;
+    $('edit-original').textContent = `Current: ${original}`;
+    $('format-label').hidden = !memory;
+    $('format').value = 'bytes';
+    $('value-label').textContent = memory ? 'New bytes · hex pairs in address order' : 'New 64-bit value · decimal or 0x hex';
+    $('edit-value').value = original;
+    previewEdit();
+    dialog.showModal();
+    $('edit-value').select();
+  }
+  $('details').addEventListener('click', startEdit);
+  $('details').addEventListener('keydown', event => {
+    if (event.key === 'Enter' || event.key === ' ') startEdit(event);
+  });
+  $('format').addEventListener('change', () => {
+    $('value-label').textContent = $('format').value === 'bytes' ? 'New bytes · hex pairs in address order' : 'New number · little-endian';
+    $('edit-value').value = '';
+    $('edit-preview').textContent = $('edit-error').textContent = '';
+    $('apply-edit').disabled = true;
+    $('edit-value').focus();
+  });
+  $('edit-value').addEventListener('input', previewEdit);
+  $('cancel-edit').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('cancel', event => { if (model.view.pending) event.preventDefault(); });
+  $('edit-form').addEventListener('submit', async event => {
+    event.preventDefault();
+    if (model.view.pending) return;
+    const value = previewEdit();
+    if (!value) return;
+    $('edit-form').inert = true;
+    const saved = await model.edit(selection, value);
+    $('edit-form').inert = false;
+    if (saved || !model.view.state) dialog.close();
+    else $('edit-error').textContent = model.view.error;
+  });
 
   function changed() { localError = ''; model.invalidate(); }
   function loadExample(example) {

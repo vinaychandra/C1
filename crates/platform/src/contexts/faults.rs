@@ -106,6 +106,11 @@ pub(super) struct PendingFault {
 }
 
 impl Contexts {
+    /// Associate trusted bus repair evidence even if delivery to recovery is deferred.
+    pub(crate) fn pending_occurrence(&self, worker: ContextId) -> Option<u64> {
+        self.contexts.get(&worker)?.pending
+    }
+
     pub fn event_read(&self, core: usize, field: EventField) -> EventRead {
         if self.actor(core).is_none() {
             return EventRead::unavailable();

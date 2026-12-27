@@ -38,6 +38,29 @@ fn exhaustion_never_wraps_identity_or_suspension() {
 }
 
 #[test]
+fn exhausted_context_generation_never_wraps_back_to_a_stale_slot() {
+    let mut m = Contexts::new([0]);
+    let d = m.provision_domain([]).unwrap();
+    let release = Permission {
+        power: Power::Release,
+        scope: Scope::Domain(d),
+    };
+    m.provision_authority(d, [release], [release]).unwrap();
+    let a = m.provision_context(d, spec(1)).unwrap();
+    let slot = u64::from(u32::MAX);
+    m.recycled.push(ContextId(u64::MAX));
+    let last = m.provision_context(d, spec(2)).unwrap();
+    assert_eq!(last.raw(), u64::MAX);
+    m.bootstrap(0, a).unwrap();
+    m.retire_context(last);
+    assert_eq!(m.release_context(0, last), Status::Success);
+    assert!(m.recycled.is_empty());
+    m.next = slot + 1;
+    assert_eq!(m.context_id(false), Err(Status::Unavailable));
+    assert_eq!(m.next, slot + 1);
+}
+
+#[test]
 fn creation_rejects_reused_live_stacks_without_consuming_approval() {
     let mut m = Contexts::new([0]);
     let d = m.provision_domain([]).unwrap();

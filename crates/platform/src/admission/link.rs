@@ -1,0 +1,144 @@
+//! Bounded portable composition, not a general Wasm or cross-instance linker.
+use super::*;
+
+// Canonical anonymous Wasm: () -> i32; function 0 is an unreachable slot;
+// exported function 1 calls that slot then adds one. Exact bytes are the policy.
+const HEADER: &[u8] = b"\0asm\x01\0\0\0";
+const TYPE: &[u8] = b"\x01\x05\x01\x60\x00\x01\x7f";
+const CALLER_FUNCTIONS: &[u8] = b"\x03\x03\x02\x00\x00";
+const CALLER_EXPORT: &[u8] = b"\x07\x07\x01\x03run\x00\x01";
+const CALLER_CODE: &[u8] = b"\x0a\x0d\x02\x03\x00\x00\x0b\x07\x00\x10\x00\x41\x01\x6a\x0b";
+const PROVIDER_FUNCTIONS: &[u8] = b"\x03\x02\x01\x00";
+const PROVIDER_EXPORT: &[u8] = b"\x07\x07\x01\x03run\x00\x00";
+const WRAPPER_BODY: &[u8] = b"\x07\x00\x10\x00\x41\x01\x6a\x0b";
+const MAX_PACKAGE: usize = 65536;
+
+/// A fixed caller and a versioned callee. Each resolution owns immutable linked
+/// code; replacement never edits an active image, call record or private frame.
+pub struct LinkedBinding {
+    caller: Launch,
+    provider: Binding,
+    linked: Launch,
+}
+impl LinkedBinding {
+    pub fn version(&self) -> u64 {
+        self.provider.version()
+    }
+    pub fn resolve(&self) -> Result<Launch, String> {
+        self.linked.artifact.0.provider.epoch.check()?;
+        Ok(self.linked.clone())
+    }
+}
+impl Admission {
+    /// Authenticate both packages before composing or executing anything. The
+    /// caller must be the exact documented template, not arbitrary imported code.
+    pub fn bind_linked(
+        &self,
+        caller: &Artifact,
+        caller_policy: &Requirement,
+        provider: &Artifact,
+        provider_policy: &Requirement,
+    ) -> Result<LinkedBinding, String> {
+        let caller = self.authorize(caller, caller_policy, &[])?;
+        let provider = self.authorize(provider, provider_policy, &[])?;
+        let linked = self.link(&caller, &provider)?;
+        Ok(LinkedBinding {
+            caller,
+            provider: self.bind(provider)?,
+            linked,
+        })
+    }
+
+    /// Transactional owner publication: failed approval, profile validation or
+    /// contract matching leaves the previous callee and version unchanged.
+    pub fn replace_linked(
+        &self,
+        binding: &mut LinkedBinding,
+        provider: &Artifact,
+        policy: &Requirement,
+    ) -> Result<(), String> {
+        let provider = self.authorize(provider, policy, &[])?;
+        let linked = self.link(&binding.caller, &provider)?;
+        self.replace(&mut binding.provider, provider)?;
+        binding.linked = linked;
+        Ok(())
+    }
+
+    fn link(&self, caller: &Launch, provider: &Launch) -> Result<Launch, String> {
+        if !self.epoch.same(&caller.artifact.0.provider.epoch)
+            || !self.epoch.same(&provider.artifact.0.provider.epoch)
+        {
+            return Err("foreign or stale linked package".into());
+        }
+        let prefix = [HEADER, TYPE, CALLER_FUNCTIONS, CALLER_EXPORT].concat();
+        let expected = [prefix.as_slice(), CALLER_CODE].concat();
+        if caller.artifact.0.package != expected {
+            return Err("unsupported caller template".into());
+        }
+        let body = provider_body(&provider.artifact.0.package)?;
+        let mut code = vec![2];
+        put_u32(&mut code, body.len());
+        code.extend_from_slice(body);
+        code.extend_from_slice(WRAPPER_BODY);
+        let mut package = prefix;
+        package.push(10);
+        put_u32(&mut package, code.len());
+        package.extend_from_slice(&code);
+        // No native rewriting: validation, CALL records, peaks, debug metadata,
+        // and all code come from the actual approved standard producer.
+        let artifact = self.translate(&package, &caller.artifact.0.provider)?;
+        Ok(Launch {
+            artifact,
+            export: caller.export.clone(),
+            args: vec![],
+        })
+    }
+}
+
+fn provider_body(package: &[u8]) -> Result<&[u8], String> {
+    let prefix = [HEADER, TYPE, PROVIDER_FUNCTIONS, PROVIDER_EXPORT].concat();
+    if package.len() > MAX_PACKAGE || !package.starts_with(&prefix) {
+        return Err("unsupported provider profile".into());
+    }
+    let mut rest = &package[prefix.len()..];
+    if rest.first() != Some(&10) {
+        return Err("provider must contain only one code section".into());
+    }
+    rest = &rest[1..];
+    let length = take_u32(&mut rest)?;
+    if length != rest.len() || take_u32(&mut rest)? != 1 {
+        return Err("provider must have exactly one function body".into());
+    }
+    let length = take_u32(&mut rest)?;
+    if length != rest.len() {
+        return Err("invalid provider body length".into());
+    }
+    // Already validated independently. Function/type index 0 is unchanged;
+    // there are no imports, starts, resources, segments or other indices to move.
+    Ok(rest)
+}
+fn take_u32(bytes: &mut &[u8]) -> Result<usize, String> {
+    let mut value = 0u32;
+    for shift in (0..35).step_by(7) {
+        let (&byte, rest) = bytes.split_first().ok_or("truncated section length")?;
+        *bytes = rest;
+        if shift == 28 && byte > 15 {
+            return Err("section length overflow".into());
+        }
+        value |= u32::from(byte & 127) << shift;
+        if byte & 128 == 0 {
+            return Ok(value as usize);
+        }
+    }
+    Err("section length overflow".into())
+}
+fn put_u32(bytes: &mut Vec<u8>, mut value: usize) {
+    loop {
+        let byte = (value & 127) as u8;
+        value >>= 7;
+        bytes.push(byte | if value == 0 { 0 } else { 128 });
+        if value == 0 {
+            break;
+        }
+    }
+}

@@ -2,7 +2,9 @@
 mod bulk;
 mod control;
 mod division;
+mod indirect;
 mod resources;
+mod soft_float;
 use anyhow::{Result, bail, ensure};
 use c1_isa::{Function, Image, Signature, Ty, WasmOp};
 use wasmparser::{Operator, Parser, Payload, ValType, ValidPayload, Validator};
@@ -86,6 +88,10 @@ fn text(op: &Operator<'_>) -> String {
         Operator::Call { function_index }
         | Operator::ReturnCall { function_index }
         | Operator::RefFunc { function_index } => format!("{name} {function_index}"),
+        Operator::CallIndirect {
+            type_index,
+            table_index,
+        } => format!("{name} table={table_index} type={type_index}"),
         Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
             format!("{name} {relative_depth}")
         }
@@ -188,6 +194,22 @@ impl Emitter {
                 address += 8;
             }
         }
+        for (index, &word) in self.image.words.iter().enumerate() {
+            // This producer has no definite-initialization proof for reserve-only locals.
+            ensure!(
+                word >> 24 != 0x3d,
+                "unproved locals.reserve at word {index}"
+            );
+            ensure!(
+                c1_isa::validate_encoding(
+                    word,
+                    index as u64 * 4,
+                    self.image.required,
+                    &self.image.records
+                ),
+                "invalid emitted C1 encoding at word {index}"
+            );
+        }
         Ok(self.image)
     }
 }
@@ -201,6 +223,9 @@ pub fn translate(bytes: &[u8]) -> Result<Image> {
 /// and remainder use local C1 helpers. Without BULK, fill and copy use local C1
 /// helpers for private memories only. Instantiate those memories as stable,
 /// owned, non-aliasing RAM (including within each binding); see the crate README.
+/// Without FP, sign operations, comparisons, min/max, integral rounding and
+/// float-to-integer conversions use base C1 helpers; other FP arithmetic and
+/// conversions still require FP. Helpers consume ordinary call/frame capacity.
 pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     ensure!(
         target & !c1_isa::DEFAULT_FEATURES == 0,
@@ -223,11 +248,13 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
         | F::MULTI_MEMORY
         | F::MEMORY64
         | F::GC_TYPES;
-    Validator::new_with_features(features).validate_all(bytes)?;
+    let validated_types = Validator::new_with_features(features).validate_all(bytes)?;
     let mut validator = Validator::new_with_features(features);
     let mut e = Emitter::default();
     let mut bulk_helpers = bulk::Helpers::default();
     let mut division_helpers = division::Helpers::default();
+    let mut fp_helpers = soft_float::Helpers::default();
+    let mut indirect_calls = indirect::Dispatch::default();
     let mut types = Vec::new();
     let mut globals = Vec::new();
     let mut names = std::collections::BTreeMap::new();
@@ -301,7 +328,10 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                 let mut scan = body.get_operators_reader()?;
                 let mut scratch_needed = false;
                 while !scan.eof() {
-                    scratch_needed |= matches!(scan.read()?, Operator::BrTable { .. });
+                    scratch_needed |= matches!(
+                        scan.read()?,
+                        Operator::BrTable { .. } | Operator::CallIndirect { .. }
+                    );
                 }
                 let scratch = e.image.functions[f].sig.params.len() as u32 + locals;
                 locals += u32::from(scratch_needed);
@@ -327,8 +357,6 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                     let op = reader.read()?;
                     let height = fv.operand_stack_height();
                     fv.op(offset as u64, &op)?;
-                    e.image.functions[f].peak =
-                        e.image.functions[f].peak.max(fv.operand_stack_height());
                     e.origin = Some(e.image.wasm.len());
                     e.image.wasm.push(WasmOp {
                         function: f,
@@ -339,7 +367,36 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                     if matches!(op, Operator::BrTable { .. }) && control.live {
                         e.image.functions[f].peak = e.image.functions[f].peak.max(height + 1);
                     }
-                    if control.lower(&mut e, &op, height, &types)? {
+                    if let Operator::CallIndirect {
+                        type_index,
+                        table_index,
+                    } = op
+                    {
+                        if control.live {
+                            control.live = indirect_calls.lower(
+                                &mut e,
+                                validated_types.as_ref(),
+                                type_index,
+                                table_index,
+                                scratch,
+                            )?;
+                            // The lookup duplicates the index. Comparisons, if
+                            // present, also push a handle and its expected value.
+                            let extra = 1 + u32::from(control.live);
+                            let function = &mut e.image.functions[f];
+                            function.peak = function.peak.max(height + extra);
+                            if control.live {
+                                function.peak = function.peak.max(fv.operand_stack_height());
+                            }
+                        }
+                        continue;
+                    }
+                    let handled = control.lower(&mut e, &op, height, &types)?;
+                    if control.live {
+                        let function = &mut e.image.functions[f];
+                        function.peak = function.peak.max(fv.operand_stack_height());
+                    }
+                    if handled {
                         continue;
                     }
                     e.dead = !control.live;
@@ -403,6 +460,9 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                                 code
                             };
                             if !e.dead && group >= 9 {
+                                if target & c1_isa::FP == 0 && fp_helpers.lower(&mut e, selector) {
+                                    continue;
+                                }
                                 e.image.required |= c1_isa::FP;
                             }
                             if !e.dead
@@ -448,5 +508,34 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     );
     division_helpers.finish(&mut e)?;
     bulk_helpers.finish(&mut e)?;
+    fp_helpers.finish(&mut e)?;
     e.finish()
+}
+
+#[cfg(test)]
+mod publication {
+    use super::Emitter;
+
+    #[test]
+    fn d2_rejects_nonzero_record_padding_before_publication() {
+        for (padding, valid) in [(0, true), (1 << 32, false), (1 << 63, false)] {
+            let mut producer = Emitter::default();
+            producer.record(0x60, &[65536, padding]);
+            assert_eq!(producer.finish().is_ok(), valid);
+        }
+        let mut truncated = Emitter::default();
+        truncated.record(0x60, &[65536]);
+        assert!(truncated.finish().is_err());
+    }
+
+    #[test]
+    fn s2_rejects_unproved_local_read_before_publication() {
+        for (allocation, valid) in [(0x3c000000, true), (0x3d000001, false)] {
+            let mut producer = Emitter::default();
+            producer.emit(allocation);
+            producer.emit(0x20000000); // local.get 0
+            producer.emit(0x16000001);
+            assert_eq!(producer.finish().is_ok(), valid);
+        }
+    }
 }

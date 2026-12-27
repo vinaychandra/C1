@@ -62,6 +62,7 @@ dependencies = [
  "c1-isa",
  "c1-platform",
  "c1-translate",
+ "getrandom",
  "rustc-demangle",
  "serde",
  "serde_json",
@@ -76,6 +77,7 @@ version = "0.1.0"
 dependencies = [
  "c1-cpu",
  "c1-isa",
+ "c1-translate",
  "wat",
 ]
 

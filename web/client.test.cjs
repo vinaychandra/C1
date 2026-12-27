@@ -11,9 +11,15 @@ function loadCore() {
   const ctx = vm.createContext({ AbortSignal, setTimeout, clearTimeout });
   // Do not mount the DOM in the test runner. Parse the entire inline script.
   vm.runInContext(script, ctx);
-  return vm.runInContext('({ createDebugger, breakpointMap, compileInput, bitViews, localValue, describeFunction, memoryByte, liveInputs })', ctx);
+  return vm.runInContext('({ examples, createDebugger, breakpointMap, compileInput, bitViews, localValue, describeFunction, memoryByte, liveInputs, editValue })', ctx);
 }
 const plain = value => JSON.parse(JSON.stringify(value));
+
+test('the indirect-call example matches the CPU and oracle fixture', () => {
+  const sample = loadCore().examples.watIndirect;
+  assert.equal(sample?.source, fs.readFileSync(join(__dirname, '../examples/indirect.wat'), 'utf8'));
+  assert.equal(sample.args, '6, 0');
+});
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
 const state = stop => ({ pc: 4, stop });
 const session = (id = 'test') => ({ id, state: state('ready') });
@@ -30,6 +36,96 @@ function harness(createDebugger) {
   );
   return { model, requests, changes, scheduled };
 }
+
+test('edits are exact, little-endian and never silently narrowed', () => {
+  const { editValue } = loadCore();
+  assert.equal(editValue('slot', '-1'), '0xffffffffffffffff');
+  assert.equal(editValue('slot', '18446744073709551615'), '0xffffffffffffffff');
+  assert.equal(editValue('bytes', '0a ff 12'), '0aff12');
+  assert.equal(editValue('i32', '0x12345678'), '78563412');
+  assert.equal(editValue('i16', '-2'), 'feff');
+  assert.equal(editValue('f32', '1'), '0000803f');
+  assert.equal(editValue('f64', '-0'), '0000000000000080');
+  for (const [type, val] of [['i8','256'], ['i32','-2147483649'], ['bytes','a b'], ['bytes','00'.repeat(257)], ['slot',''], ['slot','0x10000000000000000'], ['f32','1e400'], ['slot','1.2']]) {
+    assert.throws(() => editValue(type, val));
+  }
+});
+
+test('paused edits preserve breakpoints, verify only after reset, and guard stale responses', async () => {
+  const { model, requests } = harness(loadCore().createDebugger);
+  const compiled = model.compile(input);
+  const paused = { ...state('breakpoint'), revision: '12', steps: 9 };
+  requests[0].resolve({ id: 'lab', state: paused });
+  await compiled;
+  model.toggleBreakpoint(4);
+  const patch = model.edit({ target: 'stack', index: 271, offset: 0 }, '18446744073709551615');
+  assert.deepEqual(plain(requests[1].payload), { action: 'edit', id: 'lab', revision: '12', target: 'stack', index: 271, offset: 0, value: '18446744073709551615' });
+  await model.step('isa');
+  assert.equal(requests.length, 2);
+  requests[1].resolve({ ...paused, revision: '13', edited: true });
+  await patch;
+  assert.equal(model.view.state.steps, 9);
+  assert.ok(model.view.breakpoints.has(4));
+  await model.verify();
+  assert.equal(requests.length, 2);
+  const inspect = model.inspect({ target: 'memory', index: 3, offset: 1024 });
+  assert.equal(requests[2].payload.revision, '13');
+  model.invalidate();
+  requests[2].resolve({ values: ['AA'] });
+  await inspect;
+  assert.equal(model.view.page, null);
+});
+
+test('a stale cursor discards the snapshot before any further actions', async () => {
+  for (const action of ['inspect', 'edit', 'step', 'verify']) {
+    const { model, requests } = harness(loadCore().createDebugger);
+    const compiled = model.compile(input);
+    requests[0].resolve({ id: 'lab', state: { ...state('step'), revision: '21' } });
+    await compiled;
+    const op = model[action](action === 'step' ? 'isa' : { target: 'stack', index: 0, offset: 0 }, '5');
+    assert.equal(requests[1].payload.revision, '21');
+    requests[1].reject(Object.assign(new Error('stale'), { rejected: true, stale: true }));
+    await op;
+    assert.equal(model.view.program, null);
+    assert.equal(model.view.state, null);
+    await model.step('isa');
+    assert.equal(requests.length, 2);
+  }
+});
+
+test('a run spanning multiple budgets refreshes the selected page at pause', async () => {
+  const { model, requests, scheduled } = harness(loadCore().createDebugger);
+  const compiled = model.compile(input);
+  requests[0].resolve({ id: 'lab', state: { ...state('ready'), revision: '1' } });
+  await compiled;
+  const selection = { target: 'memory', index: 1, offset: 512 };
+  const inspect = model.inspect(selection);
+  requests[1].resolve({ values: ['AA'] });
+  await inspect;
+  model.run();
+  requests[2].resolve({ ...state('budget'), revision: '2' });
+  await nextTurn();
+  scheduled.shift()();
+  requests[3].resolve({ ...state('breakpoint'), revision: '3' });
+  await nextTurn();
+  assert.deepEqual(plain(requests[4]?.payload ?? {}), { action: 'inspect', id: 'lab', revision: '3', ...selection });
+  requests[4].resolve({ values: ['BB'] });
+  await nextTurn();
+  assert.deepEqual(plain(model.view.page), { ...selection, values: ['BB'] });
+});
+
+test('rejected writes leave paused state intact; lost edit replies invalidate it', async () => {
+  const { model, requests } = harness(loadCore().createDebugger);
+  const compiled = model.compile(input);
+  requests[0].resolve({ id: 'lab', state: { ...state('step'), revision: 'a' } });
+  await compiled;
+  for (const rejected of [true, false]) {
+    const edit = model.edit({ target: 'memory', index: 0, offset: 256 }, '00');
+    requests.at(-1).reject(Object.assign(new Error('failed'), { rejected }));
+    await edit;
+    assert.equal(!!model.view.state, rejected);
+  }
+});
 
 test('compile sends contract fields and accepts only the current draft', async () => {
   const { model, requests } = harness(loadCore().createDebugger);

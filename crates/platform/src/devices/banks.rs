@@ -86,6 +86,7 @@ struct Assignment {
     owner: u64,
     extent: Range<u64>,
     rights: BankRights,
+    write_timeout_offset: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -159,6 +160,7 @@ impl Devices {
                 owner,
                 extent,
                 rights,
+                write_timeout_offset: None,
             },
         );
         Some(id)
@@ -169,6 +171,31 @@ impl Devices {
         self.banks.assignments.remove(&assignment).is_some()
     }
 
+    /// Host-only fault injection: lose confirmation of the next successful write to this
+    /// assignment and offset. No effect on rejected requests or reads. Control-bank stop
+    /// commands are outside this model; revocation or reset discards the injection with its
+    /// assignment. Returns false if that assignment is already armed, the core has stopped,
+    /// or the assignment does not authorize a naturally aligned non-control write at `offset`.
+    pub fn inject_write_timeout_once(&mut self, assignment: u64, offset: u64) -> bool {
+        let Some(a) = self.banks.assignments.get(&assignment) else {
+            return false;
+        };
+        if a.write_timeout_offset.is_some()
+            || a.bank == Bank::Control
+            || self
+                .authorize(a.owner, assignment, offset, a.bank.width(), true)
+                .is_err()
+        {
+            return false;
+        }
+        self.banks
+            .assignments
+            .get_mut(&assignment)
+            .unwrap()
+            .write_timeout_offset = Some(offset);
+        true
+    }
+
     fn authorize(
         &self,
         owner: u64,
@@ -176,7 +203,7 @@ impl Devices {
         offset: u64,
         bytes: u8,
         write: bool,
-    ) -> Result<Bank, AccessError> {
+    ) -> Result<&Assignment, AccessError> {
         if self.stop().is_some() {
             return Err(AccessError::Stopped);
         }
@@ -200,7 +227,7 @@ impl Devices {
         if !offset.is_multiple_of(u64::from(bytes)) {
             return Err(PhysicalReason::UnsupportedAlignment.into());
         }
-        Ok(a.bank)
+        Ok(a)
     }
 
     /// Issue an authorized, synchronous bank read. Width is in bytes; reads are zero-extended.
@@ -211,7 +238,10 @@ impl Devices {
         offset: u64,
         bytes: u8,
     ) -> Result<u64, AccessError> {
-        match self.authorize(owner, assignment, offset, bytes, false)? {
+        match self
+            .authorize(owner, assignment, offset, bytes, false)?
+            .bank
+        {
             Bank::Controller => Ok(u64::from(self.controller.read(offset)?)),
             Bank::Timer => match offset {
                 0 => Ok(self.banks.counter),
@@ -237,7 +267,9 @@ impl Devices {
         bytes: u8,
         value: u64,
     ) -> Result<WriteOutcome, AccessError> {
-        match self.authorize(owner, assignment, offset, bytes, true)? {
+        let a = self.authorize(owner, assignment, offset, bytes, true)?;
+        let lose_confirmation = a.write_timeout_offset == Some(offset);
+        match a.bank {
             Bank::Controller => self.controller.write(offset, value as u32)?,
             Bank::Timer => match offset {
                 0 | 16 => return Err(PhysicalReason::UnsupportedOperation.into()),
@@ -257,6 +289,14 @@ impl Devices {
                 self.banks.stop = Some(stop);
                 return Ok(WriteOutcome::Stop(stop));
             }
+        }
+        if lose_confirmation {
+            self.banks
+                .assignments
+                .get_mut(&assignment)
+                .unwrap()
+                .write_timeout_offset = None;
+            return Err(PhysicalReason::Timeout.into());
         }
         Ok(WriteOutcome::Continue)
     }

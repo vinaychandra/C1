@@ -27,7 +27,9 @@ all §10 CPU/device integration observations have run.
   Use a single owner or mutex across **all** cores. `&mut self` serializes each
   commitment; two activations of one suspension cannot both succeed. Never
   clone/restore the model to replay a continuation. IDs are typed, nonzero,
-  monotonically allocated, never recycled, and fail closed on exhaustion.
+  and never repeat. Context references pair a 32-bit slot with a 32-bit
+  generation. Only explicit release permits slot reuse. An exhausted generation
+  retires that slot permanently; a fresh slot must fit in the low half.
 - `provision_domain`, `provision_authority`, `provision_context`,
   `provision_route`, and `bootstrap` are **trusted boot operations**, not guest
   opcodes. Set up all cores before `finish_boot`; any executing management

@@ -155,6 +155,9 @@ impl Body<'_> {
         self.get(slot);
         self.int(0x54); // i64.lt_u: end < offset iff addition wrapped
         let no_wrap = self.0.emit(JZ);
+        // An exclusive end of 2^64 still has a representable last byte.
+        self.get(END);
+        let endpoint = self.0.emit(JZ);
         self.bounds_trap(slot, mem, write, true);
         self.jump_here(no_wrap)?;
 
@@ -164,6 +167,7 @@ impl Body<'_> {
         self.get(END);
         self.int(0x54); // i64.lt_u: size < end, even for empty ranges
         let valid = self.0.emit(JZ);
+        self.jump_here(endpoint)?;
         self.bounds_trap(slot, mem, write, false);
         self.jump_here(valid)
     }

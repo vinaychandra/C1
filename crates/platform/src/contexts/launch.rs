@@ -64,10 +64,8 @@ impl Contexts {
             return Err(Status::Unavailable);
         }
         // Reserve both identities before publication so exhaustion changes nothing.
-        let next = self.next.checked_add(2).ok_or(Status::Unavailable)?;
         let domain = DomainId(self.next);
-        let context = ContextId(self.next + 1);
-        self.next = next;
+        let context = self.context_id(true)?;
         self.domains.insert(
             domain,
             Domain {

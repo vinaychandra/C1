@@ -6,6 +6,9 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write;
 
+mod data;
+use data::{PAGE_SIZE, format_slot};
+
 /// Plain `isa`, `wasm`, and `source` step into calls. The suffixed modes
 /// select the same granularity for Over and Out; `over` and `out` are legacy.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -32,6 +35,7 @@ pub struct Debugger<'p> {
     pub steps: u64,
     pub fault: Option<Fault>,
     stop: &'static str,
+    edited: bool,
 }
 
 impl<'p> Debugger<'p> {
@@ -44,6 +48,7 @@ impl<'p> Debugger<'p> {
             steps: 0,
             fault: None,
             stop: "ready",
+            edited: false,
         })
     }
 
@@ -72,6 +77,8 @@ impl<'p> Debugger<'p> {
         Ok(self.state())
     }
 
+    /// All three views advance the same CPU. Origins, source lines and call depth determine only
+    /// where to stop.
     pub fn execute(&mut self, mode: Mode, breakpoints: &[u64], budget: usize) {
         if self.finished() {
             return;
@@ -106,6 +113,25 @@ impl<'p> Debugger<'p> {
             }
             let (next_op, next_line) = self.position();
             let opcode = self.program.image.words[(prev_pc / 4) as usize] >> 24;
+            // An indirect call returns to a native jump inside its own lowering.
+            // Only native steps or an explicit breakpoint should stop there.
+            if matches!(opcode, 0x16 | 0x17 | 0x2f)
+                && matches!(
+                    mode,
+                    Mode::Wasm
+                        | Mode::WasmOut
+                        | Mode::WasmOver
+                        | Mode::Source
+                        | Mode::SourceOver
+                        | Mode::SourceOut
+                )
+                && next_op.is_some()
+                && let Some(call) = (self.cpu.pc / 4).checked_sub(1)
+                && self.program.image.origins[call as usize] == next_op
+            {
+                frame_exited |= self.cpu.depth < depth;
+                continue;
+            }
             // Preserve old Into/Over stops. Explicit Over treats only branches
             // as back edges: a backward return can land on the current line.
             let back_edge = self.cpu.pc <= prev_pc
@@ -153,12 +179,7 @@ impl<'p> Debugger<'p> {
     pub fn state(&self) -> Value {
         let c = &self.cpu;
         let (op, line) = self.position();
-        let slots = |values: &[u64]| {
-            values
-                .iter()
-                .map(|v| format!("0x{v:016X}"))
-                .collect::<Vec<_>>()
-        };
+        let slots = |values: &[u64]| values.iter().map(format_slot).collect::<Vec<_>>();
         let mut memory = String::new();
         for (i, bytes) in c.memories.iter().take(4).enumerate() {
             writeln!(memory, "Memory {i} · {} bytes", bytes.len()).unwrap();
@@ -179,9 +200,10 @@ impl<'p> Debugger<'p> {
                 .map(|(&ty, &bits)| display(ty, bits))
                 .collect::<Vec<_>>()
         });
-        let base = c.stack.len().saturating_sub(256);
+        let base = c.stack.len().saturating_sub(PAGE_SIZE);
         json!({"pc":c.pc,"sp":8*c.stack.len(),"fp":8*c.fp,"csp":24*c.depth,"depth":c.depth,"function":c.function,"steps":self.steps,"op":op,"line":line,
-        "stack":slots(&c.stack[base..]),"stackBase":base,"globals":slots(&c.globals[..c.globals.len().min(256)]),"memory":memory,
+        "stack":slots(&c.stack[base..]),"stackBase":base,"globals":slots(&c.globals[..c.globals.len().min(PAGE_SIZE)]),"memory":memory,
+        "edited":self.edited,"globalCount":c.globals.len(),"memorySizes":c.memories.iter().map(Vec::len).collect::<Vec<_>>(),
         "results":results,"fault":self.fault.as_ref().map(ToString::to_string),"stop":self.stop})
     }
 }

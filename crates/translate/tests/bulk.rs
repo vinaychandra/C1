@@ -210,7 +210,10 @@ fn memory64_preflight_detects_wrapping_ends_and_does_not_truncate_addresses() {
         let image = image(source, features);
         for (dst, len, overflow) in [
             (u64::MAX, 2, true),
-            (1, u64::MAX, true),
+            (2, u64::MAX, true),
+            (1, u64::MAX, false),
+            (u64::MAX, 1, false),
+            (u64::MAX, 0, false),
             (1 << 32, 1, false),
         ] {
             let mut cpu = cpu(&image, &[dst, 0xff, len]);

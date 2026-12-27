@@ -12,7 +12,7 @@ mod encoding;
 pub mod numeric;
 pub use encoding::{
     branch_target, decode_hex_word, decode_words_le, disassemble, encode_hex_word, encode_words_le,
-    record_address, validate_word,
+    record_address, validate_encoding, validate_word,
 };
 
 pub const DIV: u64 = 2;

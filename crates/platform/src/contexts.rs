@@ -108,6 +108,7 @@ struct Core {
 /// Provisioning and inspection APIs are trusted host APIs, never guest exports.
 pub struct Contexts {
     next: u64,
+    recycled: Vec<ContextId>,
     boot: bool,
     domains: BTreeMap<DomainId, Domain>,
     contexts: BTreeMap<ContextId, Context>,
@@ -121,6 +122,7 @@ impl Contexts {
     pub fn new(features: impl IntoIterator<Item = u64>) -> Self {
         Self {
             next: 1,
+            recycled: Vec::new(),
             boot: true,
             domains: BTreeMap::new(),
             contexts: BTreeMap::new(),
@@ -146,8 +148,29 @@ impl Contexts {
         self.next = self.next.checked_add(1).ok_or(Status::Unavailable)?;
         Ok(id)
     }
+    /// Reserve a lifetime, optionally alongside the launch domain's preceding ID.
+    /// Only released slots can be recycled; the high half never wraps.
+    fn context_id(&mut self, launching: bool) -> Result<ContextId, Status> {
+        let slot = self
+            .next
+            .checked_add(u64::from(launching))
+            .ok_or(Status::Unavailable)?;
+        if let Some(id) = self.recycled.pop() {
+            self.next = slot;
+            return Ok(id);
+        }
+        if slot > u64::from(u32::MAX) {
+            return Err(Status::Unavailable);
+        }
+        self.next = slot + 1;
+        Ok(ContextId(slot))
+    }
+
     pub(crate) fn domain_live(&self, domain: DomainId) -> bool {
         self.domains.get(&domain).is_some_and(|d| !d.dead)
+    }
+    pub(crate) fn stack_identity(&self, id: ContextId) -> Option<u64> {
+        self.contexts.get(&id).map(|worker| worker.spec.stacks)
     }
     pub fn provision_domain(
         &mut self,
@@ -216,6 +239,30 @@ impl Contexts {
         d.authority.extend(requested.iter().copied());
         Status::Success
     }
+    /// Resolve a sealed permission against current authority, never the suspension's old scope.
+    pub(crate) fn request_permission(
+        &mut self,
+        core: usize,
+        recipient: Option<u64>,
+        permission: Permission,
+    ) -> bool {
+        if let Scope::Domain(d) = permission.scope
+            && !self.domain_live(d)
+        {
+            return false;
+        }
+        let Some(actor) = self.actor(core) else {
+            return false;
+        };
+        if !self.has(actor, permission.power, permission.scope) {
+            return false;
+        }
+        match recipient {
+            Some(raw) => self.grant(core, DomainId(raw), &[permission]) == Status::Success,
+            None => self.drop_authority(core, &[permission]) == Status::Success,
+        }
+    }
+
     pub fn drop_authority(&mut self, core: usize, requested: &[Permission]) -> Status {
         self.boot = false;
         let Some(actor) = self.actor(core) else {
@@ -249,7 +296,7 @@ impl Contexts {
         {
             return Err(Status::Unavailable);
         }
-        let id = ContextId(self.id()?);
+        let id = self.context_id(false)?;
         self.contexts.insert(
             id,
             Context {

@@ -43,6 +43,24 @@ ids!(
     CopyId
 );
 
+// Slot conversion carries identity only. Each service checks the named object,
+// live holder and rights; a revoked grant ID can still guard WINDOW.RELEASE.
+macro_rules! slot_ids {
+    ($($id:ident),+) => { $(
+        impl $id {
+            pub fn raw(self) -> u64 { self.0 }
+            pub(crate) fn from_slot(slot: u64) -> Self { Self(slot) }
+        }
+    )+ };
+}
+slot_ids!(MemoryId, WindowId, GrantId);
+
+impl MappingVersion {
+    pub fn raw(self) -> u64 {
+        self.0
+    }
+}
+
 /// Generic checked-management refusal (not an architectural data fault).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Unavailable;
@@ -58,7 +76,7 @@ impl Rights {
         (bits <= 3).then_some(Self(bits as u8))
     }
 
-    fn contains(self, other: Self) -> bool {
+    pub(crate) fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 }

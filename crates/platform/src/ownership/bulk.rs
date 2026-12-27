@@ -68,6 +68,7 @@ pub(super) struct CopyState {
 }
 
 impl CopyState {
+    /// Stop at either page boundary so a chunk never crosses into a different mapping or grant.
     fn quantum(&self, progress: usize) -> usize {
         let src = self.src.start + progress as u64;
         let dst = self.dst.start + progress as u64;
@@ -80,6 +81,38 @@ impl CopyState {
 }
 
 impl Ownership {
+    /// Commit a single page-contained native fill/init quantum.
+    pub fn write_bulk(
+        &mut self,
+        actor: DomainId,
+        binding: BindingId,
+        address: u64,
+        bytes: &[u8],
+    ) -> Result<(), AccessFault> {
+        let range = self
+            .copy_range(
+                actor,
+                binding,
+                address,
+                bytes.len() as u64,
+                CopySide::Destination,
+            )
+            .map_err(|e| match e {
+                CopyError::Access { fault, .. } => fault,
+                _ => unreachable!(),
+            })?;
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        assert!(
+            bytes.len() <= QUANTUM && bytes.len() <= PAGE_BYTES - address as usize % PAGE_BYTES
+        );
+        Self::require(range.binding, address, Rights::WRITE, VARIABLE)?;
+        let r = self.resolve(range.binding, address, Rights::WRITE, VARIABLE)?;
+        self.frames[r.frame][r.offset..r.offset + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+
     fn copy_range(
         &self,
         actor: DomainId,

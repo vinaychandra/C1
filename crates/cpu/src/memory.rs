@@ -1,4 +1,4 @@
-use super::Cpu;
+use super::{Cpu, PhysicalSource};
 use c1_isa::Fault;
 impl Cpu<'_> {
     pub(super) fn memory_operand(
@@ -23,6 +23,7 @@ impl Cpu<'_> {
         rights: u64,
         atomic: bool,
     ) -> Result<usize, Fault> {
+        self.physical_before(PhysicalSource::ModuleHeader, 1, 8)?;
         let desc = self
             .image
             .memories
@@ -79,6 +80,7 @@ impl Cpu<'_> {
         if let Some(policy) = self.config.memory_policy.get(m) {
             for page in start / 65536..=last / 65536 {
                 let byte = start.max(page * 65536);
+                self.physical_before(PhysicalSource::PageWalk, 1, 8)?;
                 match policy.pages.get(&page) {
                     Some(super::PageState::Revoked) => return Err(self.fault(0x24, byte, info)),
                     Some(super::PageState::Unmapped) => return Err(self.fault(0x22, byte, info)),
@@ -183,6 +185,14 @@ impl Cpu<'_> {
             },
             true,
         )?;
+        let flags = (if operation == 0 {
+            1
+        } else if operation == 1 {
+            2
+        } else {
+            3
+        }) | 1 << 7;
+        self.physical_before(PhysicalSource::Ram, flags, width)?;
         let mut bytes = [0u8; 8];
         bytes[..width].copy_from_slice(&self.memories[m][start..start + width]);
         let old = u64::from_le_bytes(bytes);
@@ -211,6 +221,7 @@ impl Cpu<'_> {
         };
         if operation != 0 {
             self.memories[m][start..start + width].copy_from_slice(&new.to_le_bytes()[..width]);
+            self.physical_after_ram_write(flags, width)?;
         }
         self.stack.truncate(len - count);
         if operation != 1 {
@@ -271,10 +282,14 @@ impl Cpu<'_> {
         } else {
             self.memory_range(m, address, offset, width, if store { 2 } else { 1 }, false)?
         };
+        if external.is_none() {
+            self.physical_before(PhysicalSource::Ram, if store { 2 } else { 1 }, width)?;
+        }
         if store {
             let value = self.stack[len - 1].to_le_bytes();
             if external.is_none() {
                 self.memories[m][start..start + width].copy_from_slice(&value[..width]);
+                self.physical_after_ram_write(2, width)?;
             }
             self.stack.truncate(len - 2);
         } else {

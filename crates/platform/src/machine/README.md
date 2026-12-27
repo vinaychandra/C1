@@ -1,10 +1,12 @@
-# Native single-core machine adapter
+# Native machine adapter
 
 `c1_platform::machine::Machine` retains a real `c1_cpu::Cpu` per protected
 `ContextId` and delegates transitions to `Contexts` and register effects to
 `Devices`. There is no second instruction evaluator, scheduler, or controller.
-The adapter executes core 0 only. Its fields, inspection, provisioning and
-failure injection are trusted development APIs, not guest exports.
+Core 0 owns the controller. `step_remote` serializes other cores' worker
+instructions (`i32.const`, `drop`, `i32.add`, SWITCH and YIELD) for migration
+and activation tests. Unsupported issue fails before effects. Inspection,
+provisioning and failure injection are trusted development APIs, not guest exports.
 
 ## Running and provisioning
 
@@ -25,8 +27,8 @@ claim through, or independently dispatch the two component models while stepping
 such host operations can violate the adapter contract. External events use
 `devices.pend`, `set_input` or `advance_ticks` between `step()` calls.
 
-A step is either one native instruction/progressive CPU quantum, an IRQ boundary
-acceptance, or a stopped observation. Acceptance precedes next fetch, including
+A step observes one native instruction/progressive CPU quantum, an IRQ boundary,
+a wait outcome or a stop. IRQ acceptance precedes next fetch, including
 immediately after final IRQ dispatch. An acceptance itself executes no word and
 pushes no arguments. `Step` is a trusted trace, not a guest diagnostic ABI.
 No timer ticks advance implicitly: the test driver determines virtual time.
@@ -66,21 +68,46 @@ hole does not authorize retry of an already faulted instruction.
 
 This bounded path rejects active image data segments and `Config::memory_policy`
 instead of silently applying local initialization/policy to an external object.
-The host must initialize approved shared backing explicitly. Mapped MEMORY.SIZE
-is not supported in this slice. Images marked `requires_owned_memory` by the
-trusted producer (including the private-RAM software bulk fallback) are rejected
-before execution; those helpers cannot be rebound to hidden aliases. Mapped SIZE
-and all `C1..C6` bulk/data-drop forms currently fault as illegal before effects;
-they never fall back to local CPU memory. Guest grant/map/revoke, growth,
-wait/notify and other unrelated E030 services are **not** implemented by this
-integration. Legacy `Machine::new`/`provision` and standalone CPU APIs retain
+The host must initialize approved shared backing explicitly. Both MEMORY.SIZE
+forms report current ordinary extent or window capacity, not occupied slots.
+Images marked `requires_owned_memory` (including the private-RAM software bulk
+fallback) are rejected before execution. Mapped native fill, copy and initialization
+use Ownership. Progressive copy retains original source bytes across aliases;
+revocation stops the continuation without replaying committed writes.
+`runtime_wait`, `runtime_notify` and `runtime_advance_time` are trusted runtime
+calls, not Wasm thread opcodes. A waiting resident cannot fetch until the
+authoritative outcome has been delivered. Legacy `Machine::new`/`provision` and standalone CPU APIs retain
 their existing independent-memory behavior; selecting them does not exercise
 Ownership enforcement. An externally backed CPU requires
 `step_word_with_memory`; calling its ordinary stepping API fails closed.
 
-Context-domain retirement and Ownership-domain lifecycle are not yet coupled.
-The host remains responsible for ordering both services, withdrawal and cleanup;
-do not independently reset/replace either service or use bindings from another
+## Native ownership requests
+
+For `GRANT.ISSUE` and `GRANT.DELEGATE`, provision both `memory_domain` associations
+and call `allow_grants(sender, recipient, ceiling)` on the trusted Machine.
+The default policy permits no sends. Changing this policy affects new sends,
+not existing grants. The recipient operand is a **Contexts** domain reference.
+Use `raw()` on the relevant memory, window or grant for other object operands;
+these values identify objects but confer no authority by themselves.
+
+`E0300040..0044` issue, delegate, map, release a slot or revoke the original.
+Refusal consumes inputs, returns status 1 and zeroes any handle result. A revoked
+slot remains reserved until its holder releases it with the exact expected ID.
+`tests/machine_grants.rs` passes grant IDs through a shared mailbox using native
+loads and stores, then verifies the next load through the revoked derivative faults.
+
+`E0300002..0003` grant or drop a permission defined by `define_permission`.
+`E0300020` consumes a one-use `approve_creation` plan for a private worker.
+`E0300030`, `0032`, `0033` and `0034` publish growth, surrender a page,
+reacquire a page or publish remapping. Except for surrender, each requires a
+matching `plan_backing` tied to the current memory version. No raw frame
+address is an input. Authority is checked again at the native instruction.
+
+`E0300004` checks current termination authority and withdraws the target's owned
+grants before reporting retirement. During an active IRQ this adapter refuses
+retirement. `E0300021` releases a terminated context and its resident CPU after
+checking lifecycle authority. Reclaiming cleared backing remains host-managed.
+Do not independently reset/replace either service or use bindings from another
 Machine lifetime. The mutable service accessor is a trusted harness interface,
 not a guest capability or isolation from arbitrary host Rust.
 
@@ -108,8 +135,7 @@ not a guest capability or isolation from arbitrary host Rust.
 - `E0300050`: FAULT.ACCEPT by the registered, free recovery handler for a pending
   worker in its domain. Null, stale, unauthorized and duplicate attempts return 1.
 - `E0300051`: FAULT.RESOLVE; retirement or retry approval by the accepting handler.
-  Guest mode 1 is not repair evidence. The only adapter-provided retry evidence
-  is the explicitly repaired simulated instruction-bus failure below.
+  Guest mode 1 is not repair evidence. Only the trusted read repairs below qualify.
 - CPU.INFO and all non-SYSTEM execution use the existing CPU evaluator.
   Other SYSTEM requests are intentionally unsupported and fault as illegal;
   this is not a complete production implementation of every checked service.
@@ -127,10 +153,11 @@ until `confirm_fetch_repair(occurrence)` checks the current accepting handler's
 exact occurrence, removes that failure and records trusted repair evidence.
 Only then can native FAULT.RESOLVE approve retry. Native IRQ.RETRY restores the
 original IRQ CPU at its faulting PC while IA and the captured source persist.
-This is a simulated instruction bus, **not a measured hardware bus failure**.
-CPU/page/stack/device failures have no repair implementation here and cannot
-obtain this evidence. Delayed unaccepted injected faults have no repair route in
-this slice. Fatal recovery does not complete controller sources or reset devices.
+`inject_next_record_failure` instead fails the next PC-relative operand read.
+`confirm_record_repair` requires the matching accepted occurrence and intact
+sealed record. An absent record, wrong source or stale event cannot authorize
+retry. Evidence is bound to the original worker and PC even if acceptance is
+deferred. Neither path repairs pages, stacks or uncertain device writes.
 
 ## Verified observations
 
@@ -165,9 +192,11 @@ These are bounded integration observations, not full C1 conformance.
 
 ## Explicit limits
 
-- No production image admission, dynamic context creation, physical stack repair,
-  mapped bulk/wait operations or guest ownership-management services, DMA,
-  posted/uncertain writes, host parking, multicore CPU execution or reset
-  integration. Globals/tables remain private; legacy CPUs retain local memory.
+- [Admission](../admission/README.md) models offline launch, reset epochs and
+  bounded linking, not hardware isolation or general imports. Machine residents
+  retain private globals/tables; shared binding tests exercise `Cpu` directly.
+- No physical stack repair, DMA, host parking or parallel coherence model.
+  Remote issue excludes mapped RAM and IRQ devices. Uncertain writes are
+  deterministic fault injections, not measurements of an external bus.
 - Context IDs are lifetime typed identities. The public host inspection APIs are
   not isolation against arbitrary host Rust and must not be exposed to guest code.

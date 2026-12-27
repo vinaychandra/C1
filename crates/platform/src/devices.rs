@@ -119,11 +119,12 @@ impl Source {
     }
 }
 
-/// Physical access fault reason, after authorization and before a modeled register effect.
+/// Physical access fault reason, after authorization. A timeout may follow a register effect.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum PhysicalReason {
     Unmapped = 0x01,
+    Timeout = 0x04,
     UnsupportedWidth = 0x05,
     UnsupportedAlignment = 0x06,
     UnsupportedOperation = 0x07,

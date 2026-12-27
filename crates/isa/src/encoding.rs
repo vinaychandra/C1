@@ -370,33 +370,69 @@ fn illegal(word: u32) -> String {
     format!(".word {} ; illegal", encode_hex_word(word))
 }
 
+/// Check the producer's final records, including padding that hardware may ignore.
+/// Unlike instruction fetch, this operates only on the producer's private image.
+pub fn validate_encoding(word: u32, pc: u64, features: u64, records: &BTreeMap<u64, u64>) -> bool {
+    if !validate_word(word, features) || !pc.is_multiple_of(4) {
+        return false;
+    }
+    let op = word >> 24;
+    let Some(bytes) = record_bytes(op) else {
+        return !matches!(op, 0x10..=0x12) || branch_target(pc, signed_payload(word)).is_some();
+    };
+    let Some(address) = record_address(word, pc) else {
+        return false;
+    };
+    let Some(&lo) = records.get(&address) else {
+        return false;
+    };
+    let hi = if bytes == 16 {
+        let Some(&hi) = records.get(&(address + 8)) else {
+            return false;
+        };
+        hi
+    } else {
+        0
+    };
+    valid_record(op, pc, lo, hi)
+}
+
+const DEPTH: u64 = (1 << 34) - 1;
+
+fn valid_record(op: u32, pc: u64, lo: u64, hi: u64) -> bool {
+    match op {
+        0x07 => lo != 0,
+        0x13 => branch_target(pc, lo as i64).is_some(),
+        0x2e => lo >> 39 == 0 && hi <= DEPTH,
+        0x2f | 0x3b | 0xc4 => lo >> 32 == 0,
+        0x34..=0x37 => global_aligned(op >= 0x36, lo >> 63 != 0, lo & (u64::MAX >> 1)),
+        0x60..=0x76 => hi >> 32 == 0,
+        0xbf => hi >> 32 <= 62,
+        _ => true,
+    }
+}
+
 fn extended_operands(op: u32, name: &str, pc: u64, lo: u64, hi: u64) -> Option<String> {
-    const DEPTH: u64 = (1 << 34) - 1;
+    if !valid_record(op, pc, lo, hi) {
+        return None;
+    }
     let name = format!("{name}.x");
     Some(match op {
         0x06 => format!("{name} {lo:#018x}"),
-        0x07 if lo == 0 => return None,
         0x13 => format!("{name} {:#x}", branch_target(pc, lo as i64)?),
-        0x2e if lo >> 39 == 0 && hi <= DEPTH => {
+        0x2e => {
             format!("{name} {}, {hi}, {}", lo & DEPTH, (lo >> 34) + 1)
         }
-        0x2e => return None,
-        0x2f | 0x3b | 0xc4 if lo >> 32 != 0 => return None,
         0x34..=0x37 => {
             let wide = lo >> 63 != 0;
             let offset = lo & (u64::MAX >> 1);
-            if !global_aligned(op >= 0x36, wide, offset) {
-                return None;
-            }
             format!("{name} width={}, offset={offset}", global_width(wide))
         }
-        0x60..=0x76 if hi >> 32 == 0 => format!("{name} mem={hi}, offset={lo}"),
-        0x60..=0x76 => return None,
-        0xbf if hi >> 32 <= 62 => {
+        0x60..=0x76 => format!("{name} mem={hi}, offset={lo}"),
+        0xbf => {
             let variant = (hi >> 32) as usize;
             format!("{}.x mem={}, offset={lo}", atomic_name(variant), hi as u32)
         }
-        0xbf => return None,
         0xc5 => format!("{name} dst_mem={}, src_mem={}", lo >> 32, lo as u32),
         0xc6 => format!("{name} mem={}, data={}", lo >> 32, lo as u32),
         _ => format!("{name} {lo}"),

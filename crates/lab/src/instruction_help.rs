@@ -267,6 +267,11 @@ fn wasm_help(name: &str) -> Option<Help> {
             "[…, arguments…] → […, results…] after return",
             "Arguments are ordered by the callee's signature, with its last argument on top.",
         ),
+        "call_indirect" => (
+            "Look up the function at the supplied table index and call it.",
+            "[…, arguments…, index] → […, results…] after return",
+            "The index is on top. An out-of-bounds index, a null entry or a function with the wrong signature traps before the call.",
+        ),
         "return_call" => (
             "Tail-call the indexed function instead of returning here.",
             "[…, arguments…] → callee; its results go to this function's caller",

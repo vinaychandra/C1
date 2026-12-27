@@ -245,8 +245,26 @@ impl Contexts {
             return Status::Unavailable;
         }
         self.contexts.remove(&target);
+        if let Some(fresh) = target.raw().checked_add(1 << 32) {
+            self.recycled.push(ContextId(fresh));
+        }
         Status::Success
     }
+    /// Resolve only a live, currently authorized domain lifetime. The native
+    /// adapter refuses retirement during IRQ episodes rather than destroying a
+    /// protected continuation. No state changes before resource withdrawal.
+    pub(crate) fn retirement_target(&self, core: usize, raw: u64) -> Option<DomainId> {
+        let actor = self.actor(core)?;
+        if self.cores.iter().any(|c| c.ia) {
+            return None;
+        }
+        self.domains.keys().copied().find(|&d| {
+            d.raw() == raw
+                && self.domain_live(d)
+                && self.has(actor, Power::Terminate, Scope::Domain(d))
+        })
+    }
+
     /// Caller must serialize the resource withdrawal with this commitment.
     pub fn retire_domain(
         &mut self,

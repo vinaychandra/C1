@@ -81,6 +81,10 @@ async function main() {
     process.stdout.write(JSON.stringify({ values: results.map((type, i) => fromValue(values[i], type)) }));
   } catch (error) {
     if (error instanceof WebAssembly.RuntimeError) {
+      if (error.message.toLowerCase() === 'null function or function signature mismatch') {
+        fail('This Node runtime cannot distinguish a null table entry from an indirect call signature mismatch.');
+        return;
+      }
       const trap = causes.get(error.message.toLowerCase());
       if (trap !== undefined) {
         process.stdout.write(JSON.stringify({ trap }));

@@ -1,15 +1,28 @@
-//! Serialized, single-core native execution adapter. All public provisioning and
+//! Serialized native execution adapter with one controller. Public provisioning and
 //! inspection fields are trusted host APIs, not guest capabilities.
 use crate::ownership::{self, BindingId, Ownership};
 use crate::{
     contexts::*,
     devices::{AccessError, Devices, WriteOutcome},
 };
-use c1_cpu::{Config, Cpu};
+use c1_cpu::{Config, Cpu, PhysicalFailure, PhysicalSource};
 use c1_isa::Image;
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "machine/creation.rs"]
+mod creation;
+#[path = "machine/grants.rs"]
+mod grants;
+#[path = "machine/lifecycle.rs"]
+mod lifecycle;
+#[path = "machine/management.rs"]
+mod management;
+pub use management::Allocation;
 #[path = "machine/memory.rs"]
 mod memory;
+#[path = "machine/remote.rs"]
+mod remote;
+#[path = "machine/waits.rs"]
+mod waits;
 
 /// Private instance lifetime, not a CPU address, context reference or image ID.
 #[derive(Clone, Copy)]
@@ -43,22 +56,42 @@ pub enum Step {
         transition: Transition,
     },
     Stopped,
+    Waiting {
+        context: ContextId,
+    },
+    WaitResult {
+        context: ContextId,
+        result: u32,
+    },
     Wait {
         context: ContextId,
         ready: bool,
     },
 }
+struct FailedRead {
+    id: ContextId,
+    pc: u64,
+    source: PhysicalSource,
+    repaired: bool,
+}
+
+const RECORD_BUS_ERROR: u64 = 1 | (3 << 3) | (1 << 6) | (0x12 << 8) | (3 << 16);
+
 /// Retains entire Cpu objects (including private frames/bulk progress) by lifetime
 /// identity; switching never reconstructs registers from a readable snapshot.
 pub struct Machine<'a> {
     pub contexts: Contexts,
     pub devices: Devices,
     ownership: Ownership,
+    management: management::Management,
+    creation: creation::Plans<'a>,
+    waits: BTreeMap<ContextId, (ownership::WaitId, u32)>,
     memory_domains: BTreeMap<DomainId, ownership::DomainId>,
+    grant_routes: BTreeMap<(DomainId, u64), (DomainId, ownership::Rights)>,
     residents: BTreeMap<ContextId, Resident<'a>>,
     next_instance: u64,
     fetch_failures: BTreeSet<(ContextId, u64)>,
-    fetch_repairs: BTreeMap<u64, (ContextId, u64, bool)>,
+    repairs: BTreeMap<u64, FailedRead>,
 }
 impl<'a> Machine<'a> {
     pub fn new(contexts: Contexts, devices: Devices) -> Self {
@@ -67,13 +100,17 @@ impl<'a> Machine<'a> {
     pub fn with_memory(contexts: Contexts, devices: Devices, page_budget: usize) -> Self {
         Self {
             ownership: Ownership::new(page_budget),
+            management: management::Management::default(),
+            creation: creation::Plans::default(),
+            waits: BTreeMap::new(),
             memory_domains: BTreeMap::new(),
+            grant_routes: BTreeMap::new(),
             contexts,
             devices,
             residents: BTreeMap::new(),
             next_instance: u64::MAX,
             fetch_failures: BTreeSet::new(),
-            fetch_repairs: BTreeMap::new(),
+            repairs: BTreeMap::new(),
         }
     }
     /// Trusted admission: caller supplies sealed image and approved tokens.
@@ -222,19 +259,80 @@ impl<'a> Machine<'a> {
         self.fetch_failures.insert((id, pc));
         Ok(())
     }
-    /// Repair only this simulator's failed instruction-bus mapping. No CPU stack,
-    /// page, device transaction or language fault can receive repair evidence here.
+    /// Fail the next actual extended operand read, not its instruction fetch.
+    pub fn inject_next_record_failure(&mut self, id: ContextId) -> Result<(), String> {
+        self.residents
+            .get_mut(&id)
+            .ok_or("unknown resident")?
+            .cpu
+            .inject_physical_failure(PhysicalFailure::before(PhysicalSource::OperandRecord, 3))
+            .map_err(str::to_owned)
+    }
+
     pub fn confirm_fetch_repair(&mut self, event: u64) -> Result<(), String> {
+        self.confirm_read(event, PhysicalSource::Fetch)
+    }
+
+    pub fn confirm_record_repair(&mut self, event: u64) -> Result<(), String> {
+        self.confirm_read(event, PhysicalSource::OperandRecord)
+    }
+
+    /// Match both the failed read and its accepted occurrence; repairing a fetch does not repair
+    /// an operand read.
+    fn confirm_read(&mut self, event: u64, source: PhysicalSource) -> Result<(), String> {
         if self.contexts.event_read(0, EventField::Occurrence) != EventRead::success(event) {
             return Err("not current accepted occurrence".into());
         }
-        let (id, pc, repaired) = self
-            .fetch_repairs
+        let read = self
+            .repairs
             .get_mut(&event)
-            .ok_or("not a fetch failure")?;
-        self.fetch_failures.remove(&(*id, *pc));
-        *repaired = true;
+            .filter(|r| r.source == source)
+            .ok_or("no matching read failure")?;
+        let r = &self.residents[&read.id];
+        if r.cpu.pc != read.pc || self.contexts.pending_occurrence(read.id) != Some(event) {
+            return Err("stale read failure".into());
+        }
+        if source == PhysicalSource::Fetch {
+            self.fetch_failures.remove(&(read.id, read.pc));
+        } else {
+            // A transient bus failure can clear; a missing or malformed record cannot.
+            let word = r.image.words[(read.pc / 4) as usize];
+            if !c1_isa::validate_encoding(word, read.pc, r.features, &r.image.records) {
+                return Err("record is not readable".into());
+            }
+        }
+        read.repaired = true;
         Ok(())
+    }
+
+    fn failed_read(&mut self, id: ContextId, source: PhysicalSource, info1: u64) -> Step {
+        let pc = self.residents[&id].cpu.pc;
+        let fault = c1_isa::Fault {
+            pc,
+            cause: 0x60,
+            info0: 0,
+            info1,
+        };
+        let transition = self
+            .contexts
+            .raise_fault(0, Fault::physical(0, info1, true));
+        if let Some(event) = self.contexts.pending_occurrence(id) {
+            self.repairs.insert(
+                event,
+                FailedRead {
+                    id,
+                    pc,
+                    source,
+                    repaired: false,
+                },
+            );
+        }
+        self.sync();
+        Step::Fault {
+            context: id,
+            fault,
+            transition,
+        }
     }
     fn fault(&mut self, id: ContextId, cause: u16, info0: u64, info1: u64) -> Step {
         let fault = c1_isa::Fault {
@@ -255,6 +353,8 @@ impl<'a> Machine<'a> {
             transition,
         }
     }
+    /// Mirror the protected dispatch decision before the controller can deliver another
+    /// interrupt.
     fn sync(&mut self) {
         if let Some(reason) = self.contexts.fatal_reason(0) {
             self.devices.fatal(reason);
@@ -267,14 +367,15 @@ impl<'a> Machine<'a> {
             self.devices.exchange_ie(true, u64::from(ie));
         }
     }
+    /// Write results to the issuing CPU even when dispatch has already selected a different
+    /// resident.
     fn commit(&mut self, id: ContextId, consume: usize, values: &[u64]) {
         let c = &mut self.residents.get_mut(&id).unwrap().cpu;
         c.stack.truncate(c.stack.len() - consume);
         c.stack.extend_from_slice(values);
         c.pc += 4;
     }
-    /// A call is either a boundary IRQ acceptance or one native instruction.
-    /// External events are injected between calls; acceptance always precedes fetch.
+    /// Accept a pending IRQ before delivering a wait outcome or issuing the next native chunk.
     pub fn step(&mut self) -> Result<Step, String> {
         self.sync();
         if self.devices.stop().is_some() {
@@ -300,6 +401,9 @@ impl<'a> Machine<'a> {
             return Ok(Step::Interrupt { from, to, source });
         }
         let id = self.contexts.current(0).ok_or("no running context")?;
+        if let Some(step) = self.wait_boundary(id) {
+            return Ok(step);
+        }
         let Some(r) = self.residents.get(&id) else {
             self.contexts.contain(0, FatalReason::HandlerLoad);
             self.sync();
@@ -308,25 +412,7 @@ impl<'a> Machine<'a> {
         let pc = r.cpu.pc;
         if self.fetch_failures.contains(&(id, pc)) {
             let info1 = 5 | (2 << 3) | (1 << 6) | (1 << 8) | (3 << 16);
-            let fault = c1_isa::Fault {
-                pc,
-                cause: 0x60,
-                info0: 0,
-                info1,
-            };
-            let transition = self
-                .contexts
-                .raise_fault(0, Fault::physical(0, info1, true));
-            let e = self.contexts.event_read(0, EventField::Occurrence);
-            if e.status == Status::Success {
-                self.fetch_repairs.insert(e.value, (id, pc, false));
-            }
-            self.sync();
-            return Ok(Step::Fault {
-                context: id,
-                fault,
-                transition,
-            });
+            return Ok(self.failed_read(id, PhysicalSource::Fetch, info1));
         }
         if !pc.is_multiple_of(4)
             || usize::try_from(pc / 4)
@@ -363,11 +449,16 @@ impl<'a> Machine<'a> {
                     }
                     return Ok(Step::Instruction { context: id, pc });
                 }
+                Err(f) if f.cause == 0x60 && f.info1 == RECORD_BUS_ERROR => {
+                    return Ok(self.failed_read(id, PhysicalSource::OperandRecord, f.info1));
+                }
                 Err(f) => return Ok(self.fault(id, f.cause, f.info0, f.info1)),
             }
         }
         self.system(id, word)
     }
+    /// Check the complete stack effect before issuing a request that may publish state or
+    /// transfer control.
     fn system(&mut self, id: ContextId, word: u32) -> Result<Step, String> {
         let selector = (word >> 16) & 255;
         let low = word as u16;
@@ -384,8 +475,12 @@ impl<'a> Machine<'a> {
             }
             0x31 if low == 1 => (0, 0),
             0x31 if low <= 4 => (0, 1),
-            0x30 if low == 0x50 => (1, 1),
-            0x30 if low == 0x51 => (2, 1),
+            0x30 if matches!(low, 0x04 | 0x21 | 0x44 | 0x50) => (1, 1),
+            0x30 if matches!(low, 0x20 | 0x40 | 0x41) => (5, 2),
+            0x30 if low == 0x42 => (6, 1),
+            0x30 if low == 0x30 => (4, 1),
+            0x30 if matches!(low, 2 | 0x33 | 0x34 | 0x43) => (3, 1),
+            0x30 if matches!(low, 3 | 0x32 | 0x51) => (2, 1),
             _ => return Ok(self.fault(id, 0, word.into(), 0)),
         };
         let r = &self.residents[&id];
@@ -415,6 +510,32 @@ impl<'a> Machine<'a> {
                 self.commit(id, 0, &[]);
                 return Ok(Step::Wait { context: id, ready });
             }
+            0x30 if low == 0x20 => {
+                let values = match self.create_request(&args) {
+                    Ok(target) => [target.raw(), Status::Success as u64],
+                    Err(_) => [0, Status::Unavailable as u64],
+                };
+                self.commit(id, inputs, &values);
+            }
+            0x30 if matches!(low, 2 | 3 | 0x30 | 0x32..=0x34) => {
+                let denied = self.management_request(id, low, &args).is_err();
+                self.commit(id, inputs, &[u64::from(denied)]);
+            }
+            0x30 if matches!(low, 0x04 | 0x21) => {
+                let status = self.lifecycle_request(low, args[0]);
+                if self.contexts.current(0) == Some(id) && self.contexts.fatal_reason(0).is_none() {
+                    self.commit(id, inputs, &[status as u64]);
+                }
+                self.sync();
+            }
+            0x30 if matches!(low, 0x40..=0x44) => {
+                let result = self.grant_request(id, low, &args);
+                let values = match result {
+                    Ok(handle) => [handle, Status::Success as u64],
+                    Err(_) => [0, Status::Unavailable as u64],
+                };
+                self.commit(id, inputs, &values[2 - outputs..]);
+            }
             0x30 if low == 0x50 => {
                 let status = self
                     .resident_id(args[0])
@@ -423,12 +544,8 @@ impl<'a> Machine<'a> {
                     });
                 self.commit(id, inputs, &[status as u64]);
             }
-            0x30 => {
-                let repair = if self
-                    .fetch_repairs
-                    .get(&args[0])
-                    .is_some_and(|(_, _, ok)| *ok)
-                {
+            0x30 if low == 0x51 => {
+                let repair = if self.repairs.get(&args[0]).is_some_and(|read| read.repaired) {
                     Repair::Complete
                 } else {
                     Repair::Pending
@@ -444,7 +561,7 @@ impl<'a> Machine<'a> {
                     _ => Status::Unavailable,
                 };
                 if status == Status::Success {
-                    self.fetch_repairs.remove(&args[0]);
+                    self.repairs.remove(&args[0]);
                 }
                 if self.contexts.fatal_reason(0).is_none() {
                     self.commit(id, inputs, &[status as u64]);

@@ -19,12 +19,18 @@ Each pane has **Step into**, **Step over** and **Step out**. All three drive one
 
 Try **Rust · function call**. Compile, then use Source **Step into** to enter `double`. Use **Step out** to return. Reset and try Source **Step over** to reach the same line without entering the helper.
 
+Try **WAT · indirect call** with `6, 0` or `6, 1`: the same table lookup selects `double` or `square`, then adds one. Indices `2`, `3` and `4` exercise a null entry, a signature mismatch and an out-of-bounds index. If Node reports the same trap message for two cases, **Verify** reports that distinction as unavailable rather than guessing.
+
 Hover or focus a Wasm or C1 row for its meaning, stack effect and corresponding code. Function headings show signatures; calls identify their targets. Hover registers, stack slots, globals and memory bytes for details. The integer and float readings interpret the same bits, not inferred Rust types. Arrow keys move between memory bytes. **Esc** dismisses help.
 
 - Paste a `pub fn run` with scalar arguments. The frontend supplies `no_std`, export naming and a panic handler. No Cargo dependencies or OS imports. See [compiler setup and limits](crates/frontend/README.md). Rust compilation requires macOS `sandbox-exec`; the lab is for local, single-user development only.
 - WAT and hexadecimal Wasm inputs bypass rustc. Provide the function export name and comma-separated arguments. Raw Wasm and WAT have no Rust source locations.
 - The highlight is the **next** instruction, or the faulting instruction. A Wasm step groups native words by bytecode origin. A source step follows executable DWARF lines, not every syntactic statement. Compiler-generated words can have no source location, and optimized builds can combine or eliminate lines.
 - **Verify** compares a fresh native run to an independent Node.js WebAssembly instance. Node is optional for normal execution. This compares returned scalar bits or recognized trap classes, not all side effects, platform behavior or interrupt correctness. Node's floating-point boundary can change NaN payloads.
+
+**Edit a paused run.** Click a stack slot, global or memory byte (or press Enter on it). Enter an integer or `0x` bits for a slot. In Memory, select a bank and jump to a decimal or hex address. Write hex bytes in address order or choose a little-endian integer or float. Check the preview and select **Apply change**, then step in any pane.
+
+An edit changes existing data only, without running an instruction. **Reset** restores the original instance and re-enables **Verify**: the independent Wasm engine cannot reproduce mid-run changes. Instructions, control frames and registers are not editable.
 
 ## Headless use
 
@@ -51,12 +57,13 @@ The CPU consumes native words and metadata, never Wasm bytecode. The debugger is
 
 ## Coverage
 
-The web debugger runs one instance. [Native platform tests](crates/platform/src/machine/README.md) exercise interrupts, scheduling, recovery and mapped scalar/atomic memory using the same CPU. The [translator profile](crates/translate/README.md) and [C1 audit](docs/c1-audit.md) cover the private-memory software bulk fallback and remaining gaps, including guest management services, imports, indirect calls and protected image admission.
+The web debugger runs one instance, including local `call_indirect`. [Native platform tests](crates/platform/src/machine/README.md) exercise interrupts, recovery, grants, mapped bulk operations and context lifetimes using the same CPU. [Admission](crates/platform/src/admission/README.md) models trusted offline publication. The [scenario ledger](docs/conformance.md) maps Draft 2 §10 to tests and limitations; the [translator profile](crates/translate/README.md) lists supported Wasm features.
 
 ## Checks
 
 ```sh
 cargo test --workspace --locked
+python3 -B checks/conformance.py --run --require-complete
 node crates/lab/tests/oracle.mjs
 node --test web/client.test.cjs
 swift web/browser.test.swift  # macOS WebKit, mocked API

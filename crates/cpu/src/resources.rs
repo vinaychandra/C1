@@ -1,6 +1,57 @@
 use super::Cpu;
 use c1_isa::Fault;
+mod shared;
+mod tables;
+pub use shared::SharedBindings;
 impl Cpu<'_> {
+    /// Trusted instantiation: native global/table operations use these objects.
+    pub fn attach_shared_resources(&mut self, bindings: SharedBindings) -> Result<(), String> {
+        bindings.validate(self.image)?;
+        self.shared = Some(bindings);
+        Ok(())
+    }
+    /// Acquire exclusion across every alias. Suspension never releases it.
+    pub fn begin_table_growth(
+        &mut self,
+        index: usize,
+        delta: u64,
+    ) -> Result<tables::GrowthTicket, String> {
+        if !self.config.trusted_table_growth {
+            return Err("untrusted table grower".into());
+        }
+        let shared = self
+            .shared
+            .as_mut()
+            .ok_or("shared resources not attached")?;
+        let ticket = shared.export_table(index)?.begin_growth(delta)?;
+        shared.growers.insert(index, ticket.clone());
+        Ok(ticket)
+    }
+
+    /// Allocate owned, continuous backing under the current grower's authority.
+    /// No independently writable capacity field or caller-supplied raw extent.
+    pub fn install_table_backing(&mut self, index: usize, capacity: usize) -> Result<(), String> {
+        self.shared
+            .as_ref()
+            .and_then(|s| s.growers.get(&index))
+            .ok_or("no grower authority")?
+            .install_backing(capacity)
+    }
+
+    pub fn finish_table_growth(&mut self, index: usize) -> Result<(), String> {
+        let shared = self
+            .shared
+            .as_mut()
+            .ok_or("shared resources not attached")?;
+        shared
+            .growers
+            .get(&index)
+            .ok_or("no grower authority")?
+            .finish()?;
+        shared.growers.remove(&index);
+        Ok(())
+    }
+
     pub(super) fn global(&mut self, w: u32) -> Result<(), Fault> {
         let op = w >> 24;
         let ext = op >= 0x30;
@@ -12,6 +63,30 @@ impl Cpu<'_> {
         let bit = if ext { 63 } else { 23 };
         let wide = raw >> bit != 0;
         let mut offset = raw & ((1u64 << bit) - 1);
+        if let Some(shared) = &self.shared {
+            let store = op & 1 != 0;
+            if store {
+                self.need(1)?;
+            }
+            let value = shared
+                .global_access(
+                    offset,
+                    op & 2 != 0,
+                    wide,
+                    if store {
+                        self.stack.last().copied()
+                    } else {
+                        None
+                    },
+                )
+                .map_err(|_| self.fault(0x60, 0, 0x10659))?;
+            if store {
+                self.stack.pop();
+            } else {
+                self.stack.push(value);
+            }
+            return Ok(());
+        }
         if op & 2 != 0 {
             if !offset.is_multiple_of(8) {
                 return Err(self.fault(0x60, 0, 0x60659));
@@ -56,6 +131,25 @@ impl Cpu<'_> {
         } else {
             (w & 0xffffff) as u64
         };
+        if let Some(shared) = &self.shared {
+            let publish = op == 0x3f || op == 0x5e;
+            self.need(if publish { 1 } else { 2 })?;
+            let n = self.stack.len();
+            let raw = self.stack[n - if publish { 1 } else { 2 }];
+            let index_usize = usize::try_from(index).map_err(|_| self.fault(0x60, 0, 0x10959))?;
+            let ticket = shared
+                .growers
+                .get(&index_usize)
+                .ok_or_else(|| self.fault(0x60, 0, 0x10959))?;
+            if publish {
+                ticket.publish(raw)
+            } else {
+                ticket.initialize(raw, self.stack[n - 1])
+            }
+            .map_err(|_| self.fault(0x40, raw, index))?;
+            self.stack.truncate(n - if publish { 1 } else { 2 });
+            return Ok(());
+        }
         let table = self
             .tables
             .get(index as usize)
@@ -85,7 +179,11 @@ impl Cpu<'_> {
         }
         Ok(())
     }
-    pub(super) fn table_or_size(&mut self, w: u32) -> Result<(), Fault> {
+    pub(super) fn table_or_size(
+        &mut self,
+        w: u32,
+        memory: Option<&mut dyn super::MemoryAccess>,
+    ) -> Result<(), Fault> {
         let op = w >> 24;
         let ext = op >= 0x30;
         let index = if ext {
@@ -98,11 +196,41 @@ impl Cpu<'_> {
             if index > u32::MAX as u64 {
                 return Err(self.fault(0, w as u64, 0));
             }
-            let m = self
-                .memories
-                .get(index as usize)
-                .ok_or_else(|| self.fault(0x60, 0, 0x10c59))?;
-            self.stack.push((m.len() / 65536) as u64);
+            let pages = if self.external_memory {
+                memory.and_then(|port| port.size_pages(index as usize))
+            } else {
+                self.memories
+                    .get(index as usize)
+                    .map(|m| (m.len() / 65536) as u64)
+            };
+            self.stack
+                .push(pages.ok_or_else(|| self.fault(0x60, 0, 0x10c59))?);
+            return Ok(());
+        }
+        if let Some(shared) = &self.shared {
+            let index_usize = usize::try_from(index).map_err(|_| self.fault(0x60, 0, 0x10959))?;
+            let handle = shared
+                .export_table(index_usize)
+                .map_err(|_| self.fault(0x60, 0, 0x10959))?;
+            let mut table = handle.lock().map_err(|_| self.fault(0x60, 0, 0x10959))?;
+            if op == 0x2a {
+                self.stack.push(table.size as u64);
+                return Ok(());
+            }
+            let set = op == 0x29;
+            self.need(if set { 2 } else { 1 })?;
+            let n = self.stack.len();
+            let raw = self.stack[n - if set { 2 } else { 1 }];
+            let element = if table.wide { raw } else { raw as u32 as u64 };
+            if element >= table.size as u64 {
+                return Err(self.fault(0x40, element, index));
+            }
+            if set {
+                table.entries[element as usize] = self.stack[n - 1];
+                self.stack.truncate(n - 2);
+            } else {
+                self.stack[n - 1] = table.entries[element as usize];
+            }
             return Ok(());
         }
         let t = self

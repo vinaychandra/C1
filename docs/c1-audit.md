@@ -10,9 +10,11 @@ The findings below describe the reviewed snapshot. **M7, UI-1 and the missing FA
 
 | Priority | Status | Next boundary |
 | --- | --- | --- |
-| High · M4–M7, G1/G2 | Native scalar and atomic access now uses opt-in [Ownership mappings](../crates/platform/src/machine/README.md). Tests cover shared backing, revocation, split faults, holes and instance identity. | Grant management is host-driven. Couple domain retirement to withdrawal before exposing guest management, then integrate waits and mapped bulk access. |
-| High · B1/B2, C1, I1/I2 | Still trusted host provisioning. | Protected admission and binding replacement must preserve old live frames; neither a signature check alone nor a host-side lookup suffices. |
-| Medium · D3, M2/M3 | Base C1 now executes [software fill and copy](../crates/translate/README.md) for private RAM. `Image::requires_owned_memory` prevents those helpers from being admitted on external mappings. | Aliased copies, passive `memory.init` without BULK and software FP remain open. Imports and indirect calls still fail translation. |
+| High · M4–M7, G1/G2 | [Machine](../crates/platform/src/machine/README.md) executes mapped scalar, atomic and progressive bulk accesses, grants, withdrawal and checked backing plans. | Trusted runtime wait/notify is not a Wasm threads frontend. Reclamation and policy remain host-managed. |
+| High · B1/B2, C1, I1/I2 | [Admission](../crates/platform/src/admission/README.md) owns validated packages and versions; native creation consumes a protected approval. Shared bindings and grower recovery have CPU tests. | No unrestricted linker, on-target translator domain or hardware isolation claim. |
+| Medium · D3, M2/M3 | [Base helpers](../crates/translate/README.md) cover integer division, a subset of FP, private fill/copy and single-instance indirect calls. Native BULK supports aliased mappings. | Full software FP, no-BULK passive initialization and indirect tail calls remain open. |
+
+See the [executable §10 ledger](conformance.md) for current evidence and residual risks.
 
 The findings and coverage matrix below describe the **original review**, not the later fixes.
 

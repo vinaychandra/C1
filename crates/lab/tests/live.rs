@@ -114,11 +114,145 @@ fn loopback_api_accepts_each_step_mode() {
     ] {
         assert_eq!(step("reset")["stop"], "ready");
         assert_eq!(step(into)["depth"], 1);
-        let caller = step(out);
+        let mut caller = step(out);
         assert_eq!(caller["depth"], 0);
         assert_eq!(caller["stop"], "step");
         step("reset");
-        assert_eq!(step(over), caller);
+        let mut over = step(over);
+        assert_ne!(over["revision"], caller["revision"]);
+        over.as_object_mut().unwrap().remove("revision");
+        caller.as_object_mut().unwrap().remove("revision");
+        assert_eq!(over, caller);
         assert_eq!(step("run")["results"][0], "5");
     }
+}
+
+#[test]
+fn stale_clients_cannot_edit_another_server_or_advance_unseen_state() {
+    let (_first, a) = start_server();
+    let (_second, b) = start_server();
+    let compile = json!({"action":"compile", "language":"wat", "source":
+        "(module (func (export \"run\") (param i32) (result i32) local.get 0))", "args":["3"]});
+    let old = post_api(&a, compile.clone(), &a);
+    let current = post_api(&b, compile, &b);
+    let post = |data| post_api(&b, data, &b);
+    let id = &current["id"];
+    let revision = &current["state"]["revision"];
+    assert!(id.is_string());
+    assert!(
+        post(
+            json!({"action":"edit", "id":old["id"], "revision":old["state"]["revision"],
+        "target":"stack", "index":0, "offset":0, "value":"99"})
+        )["error"]
+            .is_string()
+    );
+    let step = json!({"action":"step", "id":id, "revision":revision, "mode":"isa"});
+    let advanced = post(step.clone());
+    assert_eq!(advanced["steps"], 1);
+    assert!(post(step)["error"].is_string());
+    assert!(post(json!({"action":"verify", "id":id, "revision":revision}))["error"].is_string());
+    let result =
+        post(json!({"action":"step", "id":id, "revision":advanced["revision"], "mode":"run"}));
+    assert_eq!(result["results"], json!(["3"]));
+}
+
+#[test]
+fn live_edits_are_revision_checked_and_reset_restores_verification() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let image = post(json!({"action":"compile", "language":"wat", "source":
+        "(module (memory 1) (data (i32.const 300) \"\\02\") (global (mut i32) (i32.const 3))
+         (func (export \"run\") (param i32) (result i32)
+           local.get 0 global.get 0 i32.add i32.const 300 i32.load8_u i32.add))",
+        "args":["1"]}));
+    let id = &image["id"];
+    let initial = &image["state"];
+    assert!(initial["revision"].is_string(), "{image}");
+    assert_eq!(initial["edited"], false);
+    assert_eq!(initial["memorySizes"], json!([65536]));
+    assert_eq!(initial["globalCount"], 1);
+    let step =
+        |mode, pc: &Value| post(json!({"action":"step", "id":id,"mode":mode,"breakpoints":[pc]}));
+    let edit = |s: &Value, target, index: Value, offset: Value, value| {
+        post(
+            json!({"action":"edit","id":id,"revision":s["revision"],"target":target,"index":index,"offset":offset,"value":value}),
+        )
+    };
+    let inspect = |s: &Value, target, index, offset| {
+        post(
+            json!({"action":"inspect","id":id,"revision":s["revision"],"target":target,"index":index,"offset":offset}),
+        )
+    };
+    let verify = || post(json!({"action":"verify","id":id}));
+    let paused = step("run", &initial["pc"]);
+    assert_ne!(paused["revision"], initial["revision"]);
+    assert_eq!(paused["stop"], "breakpoint");
+    assert_eq!(paused["steps"], 0);
+    assert!(edit(initial, "stack", json!(0), json!(0), "50")["error"].is_string());
+    assert!(inspect(initial, "stack", 0, 0)["error"].is_string());
+    for (target, index, offset, value) in [
+        ("stack", json!(-1), json!(0), "3"),
+        ("global", json!(0), json!(1), "3"),
+        ("global", json!(0), json!(0), "18446744073709551616"),
+        ("memory", json!(0), json!(65535), "AA BB"),
+        ("memory", json!(0), json!(18446744073709551615u64), "FF"),
+        ("memory", json!(0), json!(300), "AB X1"),
+        ("register", json!(0), json!(0), "0"),
+    ] {
+        assert!(edit(&paused, target, index, offset, value)["error"].is_string());
+    }
+    assert_eq!(
+        inspect(&paused, "stack", 0, 0)["values"],
+        json!(["0x0000000000000001"])
+    );
+    assert_eq!(
+        inspect(&paused, "global", 0, 0)["values"],
+        json!(["0x0000000000000003"])
+    );
+    assert_eq!(
+        inspect(&paused, "memory", 0, 65535)["values"],
+        json!(["00"])
+    );
+    let page = inspect(&paused, "memory", 0, 300);
+    assert_eq!(page["values"].as_array().unwrap().len(), 256);
+    assert_eq!(page["values"][0], "02");
+    let stack = edit(&paused, "stack", json!(0), json!(0), "-1");
+    assert_eq!(stack["stack"], json!(["0xFFFFFFFFFFFFFFFF"]));
+    let same_stack = edit(&stack, "stack", json!(0), json!(0), "0xffffffffffffffff");
+    assert_eq!(stack["stack"], same_stack["stack"]);
+    assert_ne!(stack["revision"], same_stack["revision"]);
+    let global = edit(&same_stack, "global", json!(0), json!(0), "0xA");
+    assert_eq!(global["globals"], json!(["0x000000000000000A"]));
+    let memory = edit(&global, "memory", json!(0), json!(300), "32 A0ff");
+    assert_eq!(memory["edited"], true);
+    for key in ["pc", "steps", "stop", "sp", "fp", "csp"] {
+        assert_eq!(memory[key], paused[key], "{key}");
+    }
+    assert_ne!(memory["revision"], global["revision"]);
+    assert_eq!(
+        &inspect(&memory, "memory", 0, 300)["values"]
+            .as_array()
+            .unwrap()[..3],
+        json!(["32", "A0", "FF"]).as_array().unwrap()
+    );
+    assert!(verify()["error"].is_string());
+    let done = step("run", &paused["pc"]);
+    assert_eq!(done["results"], json!(["59"]));
+    assert_eq!(done["edited"], true);
+    assert!(edit(&done, "memory", json!(0), json!(300), "00")["error"].is_string());
+    assert_eq!(inspect(&done, "memory", 0, 300)["values"][0], "32");
+    let same = step("run", &paused["pc"]);
+    assert_eq!(same["steps"], done["steps"]);
+    assert_ne!(same["revision"], done["revision"]);
+    let reset = step("reset", &paused["pc"]);
+    let reset_again = step("reset", &paused["pc"]);
+    assert_eq!(reset["edited"], false);
+    assert_ne!(reset["revision"], reset_again["revision"]);
+    assert_eq!(inspect(&reset_again, "memory", 0, 300)["values"][0], "02");
+    assert_eq!(
+        step("run", &json!(18446744073709551615u64))["results"],
+        json!(["6"])
+    );
+    let verified = verify();
+    assert_eq!(verified["status"], "match", "{verified}");
 }

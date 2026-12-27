@@ -256,48 +256,85 @@ fn surrendered_hole_is_not_revocation_and_reacquired_page_is_zero() {
 }
 
 #[test]
-fn unsupported_mapped_paths_do_not_fall_back_to_local_ram() {
-    for opcode in [
-        0x2b000000, 0x3b000000, 0xc1000000, 0xc2000000, 0xc3000000, 0xc4000000, 0xc5000000,
-        0xc6000000, 0xe0300044,
-    ] {
-        let code = image(&[opcode]);
-        let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
-        let d = c.provision_domain([]).unwrap();
-        let mut m = Machine::with_memory(c, Devices::new(1, 0).unwrap(), 1);
-        let actor = m.memory_domain(d).unwrap();
-        let mem = m
-            .ownership_mut()
-            .create_memory(actor, AddressWidth::I32, 1, 1, false)
-            .unwrap();
-        let binding = m
-            .ownership_mut()
-            .bind_memory(actor, mem, Rights::RW)
-            .unwrap();
-        let w = m
-            .provision_mapped(
-                d,
-                ContextSpec::worker(1, 1, 1, 0),
-                &code,
-                "run",
-                &[],
-                Config::default(),
-                &[binding],
-            )
-            .unwrap();
-        m.contexts.bootstrap(0, w).unwrap();
-        let Step::Fault { fault, .. } = m.step().unwrap() else {
-            panic!("unsupported must fail")
-        };
-        assert_eq!((fault.pc, fault.cause, fault.info0), (0, 0, opcode.into()));
-        assert!(m.cpu(w).unwrap().stack.is_empty());
-        assert_eq!(
-            m.ownership_mut()
-                .load(actor, binding, 0, 0, Width::B4, false)
-                .unwrap(),
-            0
-        );
+fn mapped_size_tracks_owned_growth_and_empty_window_capacity() {
+    let mut code = image(&[0x2b000000, 0x2b000000, 0x3b000001]);
+    code.memories.push(Memory {
+        wide: true,
+        min: 1,
+        ..Default::default()
+    });
+    code.records.insert(16, 1);
+    let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
+    let d = c.provision_domain([]).unwrap();
+    let mut m = Machine::with_memory(c, Devices::new(1, 0).unwrap(), 2);
+    let actor = m.memory_domain(d).unwrap();
+    let o = m.ownership_mut();
+    let mem = o
+        .create_memory(actor, AddressWidth::I32, 1, 2, false)
+        .unwrap();
+    let win = o.create_window(actor, AddressWidth::I64, 12).unwrap();
+    let owned = o.bind_memory(actor, mem, Rights::RW).unwrap();
+    let borrowed = o.bind_window(actor, win, Rights::READ).unwrap();
+    let w = m
+        .provision_mapped(
+            d,
+            ContextSpec::worker(1, 1, 1, 0),
+            &code,
+            "run",
+            &[],
+            Config::default(),
+            &[owned, borrowed],
+        )
+        .unwrap();
+    m.contexts.bootstrap(0, w).unwrap();
+    assert_eq!(m.step().unwrap(), Step::Instruction { context: w, pc: 0 });
+    assert_eq!(m.ownership_mut().grow(actor, owned, 1), Ok(1));
+    for pc in [4, 8] {
+        assert_eq!(m.step().unwrap(), Step::Instruction { context: w, pc });
     }
+    assert_eq!(m.cpu(w).unwrap().stack, [1, 2, 12]);
+    assert!(m.cpu(w).unwrap().memories.is_empty());
+}
+
+#[test]
+fn unsupported_mapped_paths_do_not_fall_back_to_local_ram() {
+    let opcode = 0xe0300045;
+    let code = image(&[opcode]);
+    let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
+    let d = c.provision_domain([]).unwrap();
+    let mut m = Machine::with_memory(c, Devices::new(1, 0).unwrap(), 1);
+    let actor = m.memory_domain(d).unwrap();
+    let mem = m
+        .ownership_mut()
+        .create_memory(actor, AddressWidth::I32, 1, 1, false)
+        .unwrap();
+    let binding = m
+        .ownership_mut()
+        .bind_memory(actor, mem, Rights::RW)
+        .unwrap();
+    let w = m
+        .provision_mapped(
+            d,
+            ContextSpec::worker(1, 1, 1, 0),
+            &code,
+            "run",
+            &[],
+            Config::default(),
+            &[binding],
+        )
+        .unwrap();
+    m.contexts.bootstrap(0, w).unwrap();
+    let Step::Fault { fault, .. } = m.step().unwrap() else {
+        panic!("unsupported must fail")
+    };
+    assert_eq!((fault.pc, fault.cause, fault.info0), (0, 0, opcode.into()));
+    assert!(m.cpu(w).unwrap().stack.is_empty());
+    assert_eq!(
+        m.ownership_mut()
+            .load(actor, binding, 0, 0, Width::B4, false)
+            .unwrap(),
+        0
+    );
 }
 
 // A real single-word native context, used for encoding and arithmetic edges.
