@@ -85,6 +85,8 @@ pub struct Image {
     pub data_segments: Vec<Vec<u8>>,
     pub elem_segments: Vec<Vec<u64>>,
     pub required: u64,
+    /// Software bulk helpers require private RAM without hidden physical aliases.
+    pub requires_owned_memory: bool,
     pub wasm: Vec<WasmOp>,
     pub origins: Vec<Option<usize>>,
 }

@@ -11,7 +11,15 @@ rustup target add wasm32-unknown-unknown
 cargo run --locked -p c1-lab -- serve
 ```
 
-Open **http://127.0.0.1:7321/**. Choose **Compile**, then **Source**, **Wasm** or **C1**. Try the default sum with `8`: **Run** should return `36`. Click a gutter to break before a native instruction. **Reset** starts a new instance. The local server holds one active program; compiling in another tab replaces it.
+Open **http://127.0.0.1:7321/** and choose **Compile**. With the default sum and argument `8`, **Run** returns `36`. Click a gutter to break before a native instruction. **Reset** starts a new instance. The local server holds one active program; compiling in another tab replaces it.
+
+### Stepping and inspection
+
+Each pane has **Step into**, **Step over** and **Step out**. All three drive one CPU: choose a pane for the next mapped Rust line, Wasm operation or native C1 step. **Over** runs nested calls without stopping inside them unless a breakpoint, fault or execution limit intervenes. **Out** returns to the caller and is disabled at the root.
+
+Try **Rust · function call**. Compile, then use Source **Step into** to enter `double`. Use **Step out** to return. Reset and try Source **Step over** to reach the same line without entering the helper.
+
+Hover or focus a Wasm or C1 row for its meaning, stack effect and corresponding code. Function headings show signatures; calls identify their targets. Hover registers, stack slots, globals and memory bytes for details. The integer and float readings interpret the same bits, not inferred Rust types. Arrow keys move between memory bytes. **Esc** dismisses help.
 
 - Paste a `pub fn run` with scalar arguments. The frontend supplies `no_std`, export naming and a panic handler. No Cargo dependencies or OS imports. See [compiler setup and limits](crates/frontend/README.md). Rust compilation requires macOS `sandbox-exec`; the lab is for local, single-user development only.
 - WAT and hexadecimal Wasm inputs bypass rustc. Provide the function export name and comma-separated arguments. Raw Wasm and WAT have no Rust source locations.
@@ -43,7 +51,7 @@ The CPU consumes native words and metadata, never Wasm bytecode. The debugger is
 
 ## Coverage
 
-The web debugger runs one instance. [Native platform tests](crates/platform/src/machine/README.md) exercise interrupts, scheduling and recovery using the same CPU. The [translator profile](crates/translate/README.md) and [C1 audit](docs/c1-audit.md) list remaining gaps, including imports, indirect calls, shared ownership integration and protected image admission. A translated image is not proof of production sealing.
+The web debugger runs one instance. [Native platform tests](crates/platform/src/machine/README.md) exercise interrupts, scheduling, recovery and mapped scalar/atomic memory using the same CPU. The [translator profile](crates/translate/README.md) and [C1 audit](docs/c1-audit.md) cover the private-memory software bulk fallback and remaining gaps, including guest management services, imports, indirect calls and protected image admission.
 
 ## Checks
 
@@ -51,6 +59,7 @@ The web debugger runs one instance. [Native platform tests](crates/platform/src/
 cargo test --workspace --locked
 node crates/lab/tests/oracle.mjs
 node --test web/client.test.cjs
+swift web/browser.test.swift  # macOS WebKit, mocked API
 python3 -B checks/verify_isa.py
 python3 -B checks/transition_cases.py
 python3 -B checks/alias_copy.py

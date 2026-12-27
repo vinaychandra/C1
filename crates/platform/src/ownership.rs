@@ -294,6 +294,20 @@ impl Ownership {
         Ok(self.extent(b).1)
     }
 
+    pub(crate) fn binding_shape(
+        &self,
+        actor: DomainId,
+        binding: BindingId,
+    ) -> Result<(AddressWidth, u64, u64), Unavailable> {
+        let b = self.binding(actor, binding)?;
+        let (width, pages) = self.extent(b);
+        let max = match b.target {
+            Target::Memory(id) => self.memories[&id].limit,
+            Target::Window(_) => pages,
+        };
+        Ok((width, pages, max))
+    }
+
     /// Trusted runtime growth helper: ordinary allocation failure or a positive
     /// window growth returns all ones in the binding's declared address width.
     pub fn grow(

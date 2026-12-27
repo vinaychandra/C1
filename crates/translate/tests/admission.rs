@@ -61,7 +61,7 @@ fn target_feature_gate_checks_actual_emitted_words() {
             c1_isa::FP,
         ),
         (
-            "(module (memory 1) (func i32.const 0 i32.const 0 i32.const 1 memory.fill))",
+            "(module (memory 1) (data \"a\") (func i32.const 0 i32.const 0 i32.const 1 memory.init 0))",
             c1_isa::BULK,
         ),
     ] {
@@ -77,12 +77,38 @@ fn target_feature_gate_checks_actual_emitted_words() {
                 .contains(&format!("missing required mask {feature:#x}"))
         );
     }
-    let dead =
-        wat::parse_str("(module (func unreachable f32.const 1 f32.sqrt drop i64.div_u drop))")
-            .unwrap();
+    let dead = wat::parse_str(
+        "(module (memory 1 1 shared) (data \"a\") (func unreachable
+         f32.const 1 f32.sqrt drop i64.div_u drop memory.fill memory.copy memory.init 0))",
+    )
+    .unwrap();
     let image = translate_with_features(&dead, 0).unwrap();
     assert_eq!(image.required, 0);
     assert_eq!(image.functions.len(), 1);
+}
+
+#[test]
+fn software_bulk_rejects_shared_and_exported_operands_but_native_still_accepts_them() {
+    for source in [
+        "(module (memory 1 1 shared) (func i32.const 0 i32.const 0 i32.const 1 memory.fill))",
+        "(module (memory (export \"m\") 1) (func i32.const 0 i32.const 0 i32.const 1 memory.fill))",
+        "(module (memory 1) (memory 1 1 shared) (func i32.const 0 i32.const 0 i32.const 1 memory.copy 0 1))",
+        "(module (memory 1) (memory (export \"m\") 1) (func i32.const 0 i32.const 0 i32.const 1 memory.copy 1 0))",
+    ] {
+        let wasm = wat::parse_str(source).unwrap();
+        assert_eq!(translate(&wasm).unwrap().required, c1_isa::BULK);
+        assert!(
+            translate_with_features(&wasm, 0)
+                .unwrap_err()
+                .to_string()
+                .contains("requires a private"),
+            "{source}"
+        );
+    }
+    let wasm = wat::parse_str(
+        "(module (memory 1) (memory (export \"unrelated\") 1) (func i32.const 0 i32.const 0 i32.const 1 memory.fill))",
+    ).unwrap();
+    assert_eq!(translate_with_features(&wasm, 0).unwrap().required, 0);
 }
 #[test]
 fn unsupported_and_malformed_modules_never_publish_images() {

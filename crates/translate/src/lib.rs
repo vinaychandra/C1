@@ -1,4 +1,5 @@
 //! Validate portable Wasm before publishing an owned C1 image.
+mod bulk;
 mod control;
 mod division;
 mod resources;
@@ -196,8 +197,10 @@ pub fn translate(bytes: &[u8]) -> Result<Image> {
     translate_with_features(bytes, c1_isa::DEFAULT_FEATURES)
 }
 
-/// Select optional native capabilities explicitly. On targets without DIV,
-/// integer division and remainder use local C1 helpers, not fault-time emulation.
+/// Select optional native capabilities explicitly. Without DIV, integer division
+/// and remainder use local C1 helpers. Without BULK, fill and copy use local C1
+/// helpers for private memories only. Instantiate those memories as stable,
+/// owned, non-aliasing RAM (including within each binding); see the crate README.
 pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     ensure!(
         target & !c1_isa::DEFAULT_FEATURES == 0,
@@ -223,6 +226,7 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     Validator::new_with_features(features).validate_all(bytes)?;
     let mut validator = Validator::new_with_features(features);
     let mut e = Emitter::default();
+    let mut bulk_helpers = bulk::Helpers::default();
     let mut division_helpers = division::Helpers::default();
     let mut types = Vec::new();
     let mut globals = Vec::new();
@@ -270,6 +274,10 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                     let x = x?;
                     if x.kind == wasmparser::ExternalKind::Func {
                         e.image.exports.insert(x.name.into(), x.index as usize);
+                    } else if target & c1_isa::BULK == 0
+                        && x.kind == wasmparser::ExternalKind::Memory
+                    {
+                        bulk_helpers.memory_export(x.index);
                     }
                 }
             }
@@ -335,6 +343,9 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
                         continue;
                     }
                     e.dead = !control.live;
+                    if target & c1_isa::BULK == 0 && bulk_helpers.lower(&mut e, &op)? {
+                        continue;
+                    }
                     if resources::lower(&mut e, &op, bytes, offset, &globals)? {
                         continue;
                     }
@@ -436,5 +447,6 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
         e.image.required & !target
     );
     division_helpers.finish(&mut e)?;
+    bulk_helpers.finish(&mut e)?;
     e.finish()
 }

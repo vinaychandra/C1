@@ -6,12 +6,20 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write;
 
+/// Plain `isa`, `wasm`, and `source` step into calls. The suffixed modes
+/// select the same granularity for Over and Out; `over` and `out` are legacy.
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     Isa,
     Wasm,
     Source,
+    IsaOver,
+    WasmOver,
+    SourceOver,
+    IsaOut,
+    WasmOut,
+    SourceOut,
     Over,
     Out,
     Run,
@@ -78,6 +86,7 @@ impl<'p> Debugger<'p> {
         let depth = self.cpu.depth;
         let function = self.cpu.function;
         let use_lines = self.program.lines.iter().any(|&l| l != 0);
+        let mut frame_exited = false;
         self.stop = "budget";
         for _ in 0..budget {
             let prev_pc = self.cpu.pc;
@@ -96,11 +105,25 @@ impl<'p> Debugger<'p> {
                 return;
             }
             let (next_op, next_line) = self.position();
-            let word = self.program.image.words[(prev_pc / 4) as usize];
-            let loop_back = self.cpu.pc <= prev_pc && !matches!(word >> 24, 0xc1..=0xc6);
-            let wasm_boundary = next_op.is_some() && (next_op != op || loop_back);
+            let opcode = self.program.image.words[(prev_pc / 4) as usize] >> 24;
+            // Preserve old Into/Over stops. Explicit Over treats only branches
+            // as back edges: a backward return can land on the current line.
+            let back_edge = self.cpu.pc <= prev_pc
+                && match mode {
+                    Mode::Wasm | Mode::Source | Mode::Over => !matches!(opcode, 0xc1..=0xc6),
+                    _ => matches!(opcode, 0x10..=0x13),
+                };
+            let in_caller = self.cpu.depth < depth;
+            // Depth alone cannot identify the original frame after it returns
+            // or is replaced by TAIL (which can target the same function).
+            frame_exited |= in_caller || (self.cpu.depth == depth && matches!(opcode, 0x5a..=0x5c));
+            let in_same_frame = self.cpu.depth == depth && !frame_exited;
+            let mapped_op = next_op.is_some();
+            // As with Source Into, use Wasm granularity if there is no line map.
+            let mapped_source = if use_lines { next_line != 0 } else { mapped_op };
+            let wasm_boundary = mapped_op && (next_op != op || back_edge);
             let source_boundary = if use_lines {
-                next_line != 0 && (next_line != line || self.cpu.function != function || loop_back)
+                mapped_source && (next_line != line || self.cpu.function != function || back_edge)
             } else {
                 wasm_boundary
             };
@@ -108,10 +131,15 @@ impl<'p> Debugger<'p> {
                 Mode::Isa => true,
                 Mode::Wasm => wasm_boundary,
                 Mode::Source => source_boundary,
-                Mode::Over => {
-                    self.cpu.depth < depth || (self.cpu.depth == depth && source_boundary)
+                Mode::IsaOver => in_caller || in_same_frame,
+                Mode::WasmOver => (in_caller && mapped_op) || (in_same_frame && wasm_boundary),
+                Mode::SourceOver => {
+                    (in_caller && mapped_source) || (in_same_frame && source_boundary)
                 }
-                Mode::Out => self.cpu.depth < depth,
+                Mode::IsaOut | Mode::Out => in_caller,
+                Mode::WasmOut => in_caller && mapped_op,
+                Mode::SourceOut => in_caller && mapped_source,
+                Mode::Over => in_caller || (self.cpu.depth == depth && source_boundary),
                 Mode::Run => false,
                 Mode::Reset => unreachable!("reset is handled before execution"),
             };

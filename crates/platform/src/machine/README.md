@@ -31,6 +31,59 @@ immediately after final IRQ dispatch. An acceptance itself executes no word and
 pushes no arguments. `Step` is a trusted trace, not a guest diagnostic ABI.
 No timer ticks advance implicitly: the test driver determines virtual time.
 
+## Opt-in authoritative linear memory
+
+Use `Machine::with_memory(contexts, devices, page_budget)` to allocate an
+Ownership service. For each context domain, `memory_domain(domain)` creates (or
+returns) its immutable association with a distinct Ownership domain. The two
+services have different identity spaces: never infer one ID from the other.
+Through the trusted `ownership_mut()` API, create ordinary memories or windows,
+initialize bytes, issue grants and map slots. Then call
+`provision_mapped(domain, spec, image, export, args, config, bindings)` with one
+binding per image memory index. Admission checks the binding holder, declared
+address width, minimum extent and maximum possible extent before publishing a
+resident. Bindings cannot be replaced after admission. Foreign bindings refuse
+even if their shape and rights match.
+
+Mapped CPUs allocate **no local linear-memory byte vectors** (`Cpu::memories` is
+empty). All scalar and atomic instructions, inline and extended, are decoded by
+the existing CPU evaluator and sent through a borrowed data port to Ownership's
+existing checked load/store/RMW methods. There is no second decoder, permission
+cache, copied backing or synchronization step. Native i32 addresses are narrowed
+before checked address-plus-offset arithmetic; results retain native extension
+rules. Checks preserve bounds → atomic alignment → binding rights → ascending
+page priority, and all pages are checked before a split store writes anything.
+
+Host map/revoke/surrender/reacquire/remap/growth operations are serialized
+between `step()` calls. Subsequent native accesses consult the current service
+state. Two residents may share an ordinary object within their domain, or access
+the same backing across domains through grants and borrowed windows. Atomic RMW
+is one serialized Ownership call, including both read and write authorization;
+this is single-core simulator ordering, not multicore coherence evidence.
+Linear failures use the existing fault handoff, preserve the CPU PC/operands,
+retain fault-time instance identity (M7), and are non-retryable. Reacquiring a
+hole does not authorize retry of an already faulted instruction.
+
+This bounded path rejects active image data segments and `Config::memory_policy`
+instead of silently applying local initialization/policy to an external object.
+The host must initialize approved shared backing explicitly. Mapped MEMORY.SIZE
+is not supported in this slice. Images marked `requires_owned_memory` by the
+trusted producer (including the private-RAM software bulk fallback) are rejected
+before execution; those helpers cannot be rebound to hidden aliases. Mapped SIZE
+and all `C1..C6` bulk/data-drop forms currently fault as illegal before effects;
+they never fall back to local CPU memory. Guest grant/map/revoke, growth,
+wait/notify and other unrelated E030 services are **not** implemented by this
+integration. Legacy `Machine::new`/`provision` and standalone CPU APIs retain
+their existing independent-memory behavior; selecting them does not exercise
+Ownership enforcement. An externally backed CPU requires
+`step_word_with_memory`; calling its ordinary stepping API fails closed.
+
+Context-domain retirement and Ownership-domain lifecycle are not yet coupled.
+The host remains responsible for ordering both services, withdrawal and cleanup;
+do not independently reset/replace either service or use bindings from another
+Machine lifetime. The mutable service accessor is a trusted harness interface,
+not a guest capability or isolation from arbitrary host Rust.
+
 ## Implemented native SYSTEM slice
 
 - `E0010000` IE.EXCHANGE delegates current authority to Contexts then mirrors IE.
@@ -81,6 +134,15 @@ this slice. Fatal recovery does not complete controller sources or reset devices
 
 ## Verified observations
 
+`tests/machine_memory.rs` drives real native words through mapped CPUs: shared
+backing across native YIELD, cross-domain grant aliases and atomic publication,
+revocation before the next native load, all scalar shapes in both encodings,
+all extended atomic variants with neighbor-byte preservation, admission refusals,
+wide overflow and record faults, split fault priority/no partial writes, holes
+and zeroed reacquisition, and fail-closed unsupported paths. The M7 delayed
+acceptance test in `tests/machine.rs` runs with both legacy and mapped instances.
+These are bounded integration observations, not full C1 conformance.
+
 `tests/machine.rs` uses raw C1 images, not translated Wasm or a mock CPU:
 
 - Timer IRQ at all six boundaries surrounding the five-word `7 + 5`, then `* 3`
@@ -104,8 +166,8 @@ this slice. Fatal recovery does not complete controller sources or reset devices
 ## Explicit limits
 
 - No production image admission, dynamic context creation, physical stack repair,
-  ownership/grant wiring into CPU linear memory, shared memory among CPU objects,
-  DMA, posted/uncertain writes, host parking, multicore CPU execution or reset
-  integration. CPU instances retain their own memory/global/table storage.
+  mapped bulk/wait operations or guest ownership-management services, DMA,
+  posted/uncertain writes, host parking, multicore CPU execution or reset
+  integration. Globals/tables remain private; legacy CPUs retain local memory.
 - Context IDs are lifetime typed identities. The public host inspection APIs are
   not isolation against arbitrary host Rust and must not be exposed to guest code.

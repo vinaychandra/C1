@@ -93,7 +93,11 @@ impl Cpu<'_> {
         }
         Ok(())
     }
-    pub(super) fn atomic(&mut self, w: u32) -> Result<(), Fault> {
+    pub(super) fn atomic(
+        &mut self,
+        w: u32,
+        memory: Option<&mut dyn super::MemoryAccess>,
+    ) -> Result<(), Fault> {
         let ext = w >> 24 == 0xbf;
         let (m, offset, record_variant) = self.memory_operand(w, ext)?;
         let variant = if ext {
@@ -115,6 +119,56 @@ impl Cpu<'_> {
         };
         self.need(count)?;
         let len = self.stack.len();
+        if self.external_memory {
+            use super::MemoryRmw::*;
+            let desc = self
+                .image
+                .memories
+                .get(m)
+                .ok_or_else(|| self.fault(0x60, 0, 0x10c59))?;
+            let address = self.stack[len - count];
+            let value = if count > 1 {
+                self.stack[len - count + 1]
+            } else {
+                0
+            };
+            let rmw = match operation {
+                0 | 1 => None,
+                2 => Some(Add(value)),
+                3 => Some(Sub(value)),
+                4 => Some(And(value)),
+                5 => Some(Or(value)),
+                6 => Some(Xor(value)),
+                7 => Some(Exchange(value)),
+                8 => Some(CompareExchange {
+                    expected: value,
+                    replacement: self.stack[len - 1],
+                }),
+                _ => unreachable!(),
+            };
+            let old =
+                memory
+                    .ok_or_else(|| self.fault(0, w.into(), 0))?
+                    .access(super::MemoryRequest {
+                        pc: self.pc,
+                        index: m,
+                        address: if desc.wide {
+                            address
+                        } else {
+                            address as u32 as u64
+                        },
+                        offset,
+                        width,
+                        store: (operation == 1).then_some(value),
+                        atomic: true,
+                        rmw,
+                    })?;
+            self.stack.truncate(len - count);
+            if operation != 1 {
+                self.stack.push(old);
+            }
+            return Ok(());
+        }
         let start = self.memory_range(
             m,
             self.stack[len - count],
@@ -164,7 +218,11 @@ impl Cpu<'_> {
         }
         Ok(())
     }
-    pub(super) fn scalar(&mut self, w: u32) -> Result<(), Fault> {
+    pub(super) fn scalar(
+        &mut self,
+        w: u32,
+        memory: Option<&mut dyn super::MemoryAccess>,
+    ) -> Result<(), Fault> {
         let op = w >> 24;
         let ext = op >= 0x60;
         let variant = op - if ext { 0x60 } else { 0x40 };
@@ -180,16 +238,51 @@ impl Cpu<'_> {
         self.need(if store { 2 } else { 1 })?;
         let len = self.stack.len();
         let address = self.stack[len - if store { 2 } else { 1 }];
-        let start =
-            self.memory_range(m, address, offset, width, if store { 2 } else { 1 }, false)?;
+        let external = if self.external_memory {
+            let desc = self
+                .image
+                .memories
+                .get(m)
+                .ok_or_else(|| self.fault(0x60, 0, 0x10c59))?;
+            let request = super::MemoryRequest {
+                pc: self.pc,
+                index: m,
+                address: if desc.wide {
+                    address
+                } else {
+                    address as u32 as u64
+                },
+                offset,
+                width,
+                store: store.then(|| self.stack[len - 1]),
+                atomic: false,
+                rmw: None,
+            };
+            Some(
+                memory
+                    .ok_or_else(|| self.fault(0, w.into(), 0))?
+                    .access(request)?,
+            )
+        } else {
+            None
+        };
+        let start = if external.is_some() {
+            0
+        } else {
+            self.memory_range(m, address, offset, width, if store { 2 } else { 1 }, false)?
+        };
         if store {
             let value = self.stack[len - 1].to_le_bytes();
-            self.memories[m][start..start + width].copy_from_slice(&value[..width]);
+            if external.is_none() {
+                self.memories[m][start..start + width].copy_from_slice(&value[..width]);
+            }
             self.stack.truncate(len - 2);
         } else {
             let mut bytes = [0u8; 8];
-            bytes[..width].copy_from_slice(&self.memories[m][start..start + width]);
-            let mut value = u64::from_le_bytes(bytes);
+            if external.is_none() {
+                bytes[..width].copy_from_slice(&self.memories[m][start..start + width]);
+            }
+            let mut value = external.unwrap_or_else(|| u64::from_le_bytes(bytes));
             if matches!(variant, 4 | 6 | 8 | 10 | 12) {
                 let shift = 64 - width * 8;
                 value = ((value << shift) as i64 >> shift) as u64;

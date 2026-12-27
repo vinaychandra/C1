@@ -11,7 +11,7 @@ function loadCore() {
   const ctx = vm.createContext({ AbortSignal, setTimeout, clearTimeout });
   // Do not mount the DOM in the test runner. Parse the entire inline script.
   vm.runInContext(script, ctx);
-  return vm.runInContext('({ createDebugger, breakpointMap, compileInput })', ctx);
+  return vm.runInContext('({ createDebugger, breakpointMap, compileInput, bitViews, localValue, describeFunction, memoryByte, liveInputs })', ctx);
 }
 const plain = value => JSON.parse(JSON.stringify(value));
 const nextTurn = () => new Promise(resolve => setImmediate(resolve));
@@ -45,6 +45,15 @@ test('compile sends contract fields and accepts only the current draft', async (
   requests[1].resolve(session('new'));
   await second;
   assert.equal(model.view.program.id, 'new');
+});
+
+test('stale servers cannot silently omit the instruction reference', async () => {
+  const { model, requests } = harness(loadCore().createDebugger);
+  const compile = model.compile(input);
+  requests[0].resolve({ ...session(), wasm: [{ text: 'local.get 0' }], docs: [] });
+  await compile;
+  assert.match(model.view.error, /restart/i);
+  assert.equal(model.view.program, null);
 });
 
 test('run continues on budget and pauses at a chunk boundary without dropping state', async () => {
@@ -117,6 +126,49 @@ test('breakpoints project only onto executable mapped boundaries, including PC z
   const map = breakpointMap({ wasm, isa });
   assert.deepEqual(plain([...map.source]), [[5, 0]]);
   assert.deepEqual(plain([...map.wasm]), [[0, 0], [1, 8], [2, 12]]);
+  assert.deepEqual(plain(map.words.get(0)), [0, 4]);
+  assert.deepEqual(plain(map.ops.get(5)), [0, 1]);
+  assert.deepEqual(plain(map.ops.get(7)), [3], 'preserve erased operations');
+  assert.equal(map.ops.has(0), false);
+});
+
+test('raw slot inspection preserves all bits and shows negative zero', () => {
+  const { bitViews } = loadCore();
+  const bits = bitViews('0xffffffffffffffff').join(' ');
+  assert.match(bits, /18446744073709551615/);
+  assert.match(bits, /4294967295/);
+  assert.match(bits, /-1\b/);
+  assert.match(bitViews('0x8000000000000000').join(' '), /f64\s+-0/);
+  assert.match(bitViews('0x000000003f800000').join(' '), /f32\s+1\b/);
+});
+
+test('only inspect a local if it is present in the active frame preview', () => {
+  const { localValue, describeFunction } = loadCore();
+  const s = { fp: 8, function: 0, stackBase: 2, stack: ['0x0', '0x1'], stop: 'step' };
+  assert.equal(localValue(s, 0, 1), '0x0');
+  assert.equal(localValue(s, 0, 0), undefined);
+  assert.equal(localValue(s, 1, 1), undefined);
+  assert.equal(localValue({ ...s, stop: 'done' }, 0, 1), undefined);
+  const program = { functions: [{ name: 'double', sig: { params: ['i64'], results: ['i64'] } }] };
+  assert.equal(describeFunction(program, 0), 'double(i64) → i64');
+});
+
+test('memory byte details use little endian and never read beyond the preview', () => {
+  const { memoryByte } = loadCore();
+  assert.match(memoryByte([65, 1, 0, 0], 0).join(' '), /321\b/);
+  assert.match(memoryByte([65, 1, 0, 0], 0).join(' '), /A/);
+  assert.doesNotMatch(memoryByte([0, 255], 1).join(' '), /u32/);
+  assert.match(memoryByte([0, 255], 1).join(' '), /-1\b/);
+});
+
+test('show live operands only for the paused instruction, below-to-top', () => {
+  const { liveInputs } = loadCore();
+  const row = { pc: 8, op: 3, inputs: 2, text: 'i32.sub' };
+  const state = { pc: 8, op: 3, stop: 'step', stack: ['0x99', '0x07', '0x03'] };
+  assert.match(liveInputs(row, state), /a = 0x07.*b = 0x03/);
+  assert.equal(liveInputs({ ...row, pc: 4 }, state), '');
+  assert.equal(liveInputs(row, { ...state, stop: 'done' }), '');
+  assert.equal(liveInputs({ ...row, inputs: null }, state), '');
 });
 
 test('argument strings survive with full precision and empty elements are rejected', () => {

@@ -61,7 +61,11 @@ input[type='checkbox'] { accent-color: var(--signal); min-height: auto; }
 .workbench { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow: hidden; }
 .pane { min-width: 0; }
 .pane + .pane { border-left: 1px solid var(--line); }
-.pane-head { min-height: 43px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-bottom: 1px solid var(--line); }
+.pane-head { min-height: 40px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; }
+.steps { display: grid; grid-template-columns: repeat(3, 1fr); gap: 5px; padding: 0 10px 10px; border-bottom: 1px solid var(--line); }
+.steps button { font-size: 12px; padding: 3px 1px; min-height: 30px; white-space: nowrap; }
+.steps button:not(:disabled):hover { color: var(--signal); background: var(--signal-bg); }
+.step-note { grid-column: 1 / -1; text-align: center; line-height: 30px; color: var(--muted); font-size: 12px; }
 .pane-head h2 { font-size: 14px; font-weight: 650; display: flex; gap: 8px; align-items: center; }
 .ordinal { color: var(--signal); font: 11px var(--mono); }
 .pane-note { text-align: right; }
@@ -82,6 +86,9 @@ input[type='checkbox'] { accent-color: var(--signal); min-height: auto; }
 #source::selection { background: #7ea69566; }
 .source-row { min-height: var(--row); padding: 0 10px; white-space: pre; }
 .list-body { min-width: 100%; width: max-content; }
+.fn-label { font: 12px/26px var(--mono); color: var(--blue); background: #1b282d; padding: 0 12px; cursor: help; }
+.fn-label:not(:first-child) { margin-top: 6px; border-top: 1px solid var(--line); }
+.fn-label span { display: block; max-width: 45ch; text-overflow: ellipsis; overflow: hidden; white-space: nowrap; }
 .code-row { display: flex; align-items: start; min-width: 100%; min-height: var(--row); white-space: pre; }
 .code-row.current, .source-row.current, .gutter-btn.current { background: var(--signal-bg); }
 .current .address, .gutter-btn.current { color: var(--signal); }
@@ -117,6 +124,18 @@ button:hover .bp-dot, button:focus-visible .bp-dot { border-color: var(--red); }
 .slots dt { color: var(--muted); } .slots dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
 footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
 .active-dot { color: var(--signal); }
+.code-row, .slots > div, .regs > div, .byte { cursor: help; }
+.related { box-shadow: inset 3px 0 var(--blue); }
+.related:not(.current), .slots > div:hover, .regs > div:hover, .byte:hover, .byte:focus { background: #23363d; }
+.byte:hover, .byte:focus { color: var(--signal); }
+#hint { position: fixed; z-index: 10; pointer-events: none; width: max-content; max-width: min(390px, 100vw - 20px);
+  max-height: calc(100vh - 20px); overflow: hidden; overflow-wrap: anywhere; padding: 12px 14px; border-radius: 8px;
+  background: #202d31; border: 1px solid #536b72; box-shadow: 0 8px 28px #0007; font-size: 13px; }
+#hint > * + * { margin-top: 6px; }
+#hint strong { display: block; font: 600 13px/1.4 var(--mono); color: var(--signal); }
+#hint .bits, #hint .effect { color: var(--blue); font: 12px/1.5 var(--mono); white-space: pre-wrap; }
+#hint .effect { background: var(--well); padding: 5px 8px; border-radius: 4px; }
+#hint .context { border-top: 1px solid #405259; padding-top: 7px; color: #c3d4d5; font: 12px/1.5 var(--mono); white-space: pre-wrap; }
 @media (max-width: 930px) { .pane-note { display: none; } #activity { width: 100%; } }
 @media (max-width: 740px) {
   .workbench { grid-template-columns: minmax(0, 1fr); }
@@ -126,7 +145,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
   .regs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
   .regs > div:nth-child(n+5) { border-top: 1px solid var(--line); }
   .regs > div:nth-child(5) { border-left: 0; }
-  .bar button, .bar select, .bar input:not([type='checkbox']), .rail button { min-height: 44px; }
+  .bar button, .bar select, .bar input:not([type='checkbox']), .rail button, .steps button { min-height: 44px; }
   .group + .group { border: 0; padding: 0; }
 }
 @media (forced-colors: active) {
@@ -146,26 +165,19 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
   <section class="controls" aria-label="Build and execution controls">
     <form class="bar" id="build">
       <label class="field">Input <select id="language"><option value="rust">Rust</option><option value="wat">WAT</option><option value="wasm">Wasm hex</option></select></label>
-      <label class="field">Example <select id="examples"><option value="">Choose…</option><option value="rustLoop">Rust · wrapping sum</option><option value="watCall">WAT · function call</option><option value="watMemory">WAT · memory round-trip</option></select></label>
+      <label class="field">Example <select id="examples"><option value="">Choose…</option><option value="rustLoop">Rust · wrapping sum</option><option value="rustCall">Rust · function call</option><option value="watCall">WAT · function call</option><option value="watMemory">WAT · memory round-trip</option></select></label>
       <label class="field">Entry <input id="entry" value="run" spellcheck="false" autocomplete="off" required></label>
-      <label class="field">Args <input id="args" value="8" placeholder="e.g. 8, -2" title="Comma-separated arguments" spellcheck="false" autocomplete="off"></label>
-      <label class="field" title="Optimize Rust at compile time; source mappings may be coarser"><input id="optimized" type="checkbox"> Optimize</label>
+      <label class="field">Args <input id="args" value="8" placeholder="e.g. 8, -2" spellcheck="false" autocomplete="off"></label>
+      <label class="field"><input id="optimized" type="checkbox"> Optimize</label>
       <button type="submit" class="primary" id="compile">Compile</button>
     </form>
     <div class="bar">
       <div class="group" aria-label="Execution">
         <button type="button" id="run">Run</button>
-        <button type="button" data-step="reset" title="Re-instantiate the current program">Reset</button>
-        <button type="button" id="verify" title="Compare this execution with the reference engine">Verify</button>
+        <button type="button" id="reset" data-step="reset">Reset</button>
+        <button type="button" id="verify">Verify</button>
       </div>
-      <div class="group" aria-label="Step modes">
-        <span class="tag">STEP</span>
-        <button type="button" data-step="isa" title="Step one C1 instruction">C1</button>
-        <button type="button" data-step="wasm" title="Step to the next Wasm boundary">Wasm</button>
-        <button type="button" data-step="source" title="Step to the next mapped Rust source line (Wasm boundary if unmapped)">Source</button>
-        <button type="button" data-step="over" title="Step over calls">Over</button>
-        <button type="button" data-step="out" title="Step out of the current function">Out</button>
-      </div>
+      <span class="tag">Hover an instruction or value to inspect it</span>
       <span class="spacer"></span><span id="activity">Compile to begin</span>
     </div>
   </section>
@@ -173,6 +185,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
   <section class="workbench" aria-label="Synchronized code views">
     <section class="pane" aria-labelledby="source-heading">
       <header class="pane-head"><h2 id="source-heading"><span class="ordinal">01</span> <span id="source-title">Rust source</span></h2><span class="pane-note" id="source-note">editable</span></header>
+      <div class="steps" data-level="source" role="group" aria-label="Source stepping"><span id="no-lines" class="step-note" hidden>No Rust line map · step in Wasm or C1</span></div>
       <div class="code editor">
         <div class="gutter"><div id="gutter-lines"></div></div>
         <div class="editor-body"><div id="mirror" aria-hidden="true"></div><textarea id="source" aria-label="Source code" wrap="off" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea></div>
@@ -180,10 +193,12 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
     </section>
     <section class="pane" aria-labelledby="wasm-heading">
       <header class="pane-head"><h2 id="wasm-heading"><span class="ordinal">02</span> WebAssembly</h2><span class="pane-note" id="wasm-note">byte offsets</span></header>
+      <div class="steps" data-level="wasm" role="group" aria-label="Wasm stepping"></div>
       <div id="wasm-scroll" class="code code-list" tabindex="0" aria-label="Wasm disassembly"><div class="list-body" id="wasm-code"></div></div>
     </section>
     <section class="pane" aria-labelledby="isa-heading">
       <header class="pane-head"><h2 id="isa-heading"><span class="ordinal">03</span> C1 native</h2><span class="pane-note" id="isa-note">byte PCs</span></header>
+      <div class="steps" data-level="isa" role="group" aria-label="C1 stepping"></div>
       <div id="isa-scroll" class="code code-list" tabindex="0" aria-label="C1 disassembly"><div class="list-body" id="isa-code"></div></div>
     </section>
   </section>
@@ -205,6 +220,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
   </section>
   <footer class="legend"><span><span class="active-dot">▸</span> Highlight marks the next instruction or fault</span><span><span class="bp-dot"></span> Click a mapped gutter to toggle a breakpoint</span></footer>
 </main>
+<aside id="hint" role="tooltip" hidden></aside>
 <script>
 'use strict';
 
@@ -218,6 +234,16 @@ pub fn run(n: i32) -> i32 {
         i = i.wrapping_sub(1);
     }
     sum
+}
+` },
+  rustCall: { language: 'rust', args: '6', source: `#[inline(never)]
+fn double(n: i32) -> i32 {
+    n.wrapping_mul(2)
+}
+
+pub fn run(n: i32) -> i32 {
+    let twice = double(n);
+    twice.wrapping_add(1)
 }
 ` },
   watCall: { language: 'wat', args: '6', source: `;; Use Step Over or Step Out at the call boundary.
@@ -256,14 +282,60 @@ function compileInput(language, source, optimized, entry, rawArgs) {
 // Source and Wasm breakpoints resolve to the first native instruction at each location.
 // Native breakpoints always retain byte-PC precision, including the second word of a lowering.
 function breakpointMap(program) {
-  const source = new Map(), wasm = new Map();
+  const source = new Map(), wasm = new Map(), words = new Map(), ops = new Map();
+  program.wasm?.forEach(({ line }, index) => {
+    if (!line) return;
+    if (!ops.has(line)) ops.set(line, []);
+    ops.get(line).push(index);
+  });
   for (const { pc, op } of program.isa) {
     if (op == null || !program.wasm[op]) continue;
+    if (!words.has(op)) words.set(op, []);
+    words.get(op).push(pc);
     if (!wasm.has(op)) wasm.set(op, pc);
     const line = program.wasm[op].line;
     if (line > 0 && !source.has(line)) source.set(line, pc);
   }
-  return { source, wasm };
+  return { source, wasm, words, ops };
+}
+
+// C1 slots are untagged. Show interpretations, never infer a source variable's type.
+function bitViews(raw) {
+  const bits = BigInt(raw.startsWith('0x') ? raw : '0x' + raw);
+  const data = new DataView(new ArrayBuffer(8));
+  data.setBigUint64(0, bits, true);
+  const float = n => Object.is(n, -0) ? '-0' : String(n);
+  return [`i32  ${BigInt.asIntN(32, bits)}  ·  u32  ${BigInt.asUintN(32, bits)}`,
+    `i64  ${BigInt.asIntN(64, bits)}`, `u64  ${bits}`,
+    `f32  ${float(data.getFloat32(0, true))}`, `f64  ${float(data.getFloat64(0, true))}`];
+}
+
+function memoryByte(bytes, offset) {
+  const b = bytes[offset];
+  const lines = [`u8  ${b}  ·  i8  ${b < 128 ? b : b - 256}  ·  ASCII  ${b >= 32 && b < 127 ? `'${String.fromCharCode(b)}'` : '—'}`];
+  if (offset + 4 <= bytes.length) {
+    const view = new DataView(Uint8Array.from(bytes.slice(offset, offset + 4)).buffer);
+    lines.push(`u32  ${view.getUint32(0, true)}  ·  i32  ${view.getInt32(0, true)}\n4 bytes, little-endian`);
+  }
+  return lines;
+}
+
+function localValue(state, fn, index) {
+  if (state.function !== fn || state.stop === 'done') return;
+  return state.stack[state.fp / 8 + index - (state.stackBase ?? 0)];
+}
+
+function liveInputs(word, state) {
+  if (!word?.inputs || word.pc !== state.pc || state.stop === 'done' || state.stack.length < word.inputs) return '';
+  const values = state.stack.slice(-word.inputs);
+  return `Now: ${values.map((v, i) => `${i ? 'b' : 'a'} = ${v}`).join(' · ')}`;
+}
+
+function describeFunction(program, index) {
+  const f = program?.functions[index];
+  if (!f) return '';
+  const name = f.name || `#${index}`;
+  return f.sig ? `${name}(${f.sig.params.join(', ')}) → ${f.sig.results.join(', ') || '()'}` : name;
 }
 
 function canAdvance(view) {
@@ -313,6 +385,10 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     clearSession();
     view.dirty = false;
     return request({ action: 'compile', ...input }, data => {
+      // The HTML reloads from disk, but an older server can still be running.
+      if (data.wasm?.length && !data.docs?.length) {
+        throw new Error('Missing instruction reference. Rebuild and restart c1-lab to use the updated debugger.');
+      }
       Object.assign(view, { program: data, state: data.state, stopMode: '' });
     });
   }
@@ -375,6 +451,17 @@ async function post(payload) {
 
 function mount() {
   const $ = id => document.getElementById(id);
+  const levels = { source: ['Source', 'mapped Rust line'], wasm: ['Wasm', 'Wasm operation'], isa: ['C1', 'native instruction'] };
+  for (const group of document.querySelectorAll('.steps')) {
+    const level = group.dataset.level;
+    for (const action of ['into', 'over', 'out']) {
+      const button = node('button', '', `Step ${action}`);
+      button.type = 'button';
+      button.dataset.step = level + (action === 'into' ? '' : '_' + action);
+      button.setAttribute('aria-label', `${levels[level][0]} step ${action}`);
+      group.append(button);
+    }
+  }
   const stepButtons = [...document.querySelectorAll('[data-step]')];
   const inspectButtons = [...document.querySelectorAll('[data-inspect]')];
   const regions = { stack: 'Stack', memory: 'Memory', globals: 'Globals', result: 'Results and fault', verify: 'Verification' };
@@ -470,9 +557,19 @@ function mount() {
     }
     const fragment = document.createDocumentFragment();
     list.forEach((item, index) => {
-      const { key, pc, label, address, word, title } = describe(item, index);
+      if (model.view.program.functions.length > 1 && item.function != null && list[index - 1]?.function !== item.function) {
+        const label = node('div', 'fn-label');
+        label.dataset.fn = item.function;
+        label.tabIndex = 0;
+        label.append(node('span', '', `#${item.function}  ${signature(item.function)}`));
+        fragment.append(label);
+      }
+      const { key, pc, label, address, word } = describe(item, index);
       const row = node('div', 'code-row');
-      row.title = title;
+      row.dataset.kind = kind;
+      row.dataset.index = index;
+      // Executable rows already have a keyboard stop in the gutter.
+      row.tabIndex = pc == null ? 0 : -1;
       row.append(addGutter(pc, label), node('span', 'address', address));
       if (word != null) row.append(node('span', 'word', word));
       row.append(node('span', 'insn', item.text));
@@ -521,7 +618,6 @@ function mount() {
         button.classList.toggle('is-break', set);
         const label = `${set ? 'Remove' : 'Set'} breakpoint: ${button.dataset.label} → ${hex(pc, 4)}`;
         button.setAttribute('aria-label', label);
-        button.title = label;
       }
     }
     lastLock = locked;
@@ -531,10 +627,37 @@ function mount() {
     const list = node('dl', 'slots');
     values.forEach((value, index) => {
       const row = node('div');
+      row.tabIndex = 0;
+      row.dataset.slot = index;
       row.append(node('dt', '', offset(index)), node('dd', '', value));
       list.append(row);
     });
     return list;
+  }
+  // Keep the server's formatted preview, but give each byte its own inspection target.
+  const banks = new Map();
+  function memoryPreview(text) {
+    banks.clear();
+    const pre = node('pre', 'memory-text');
+    let bank;
+    for (const part of text.split(/(?<=\n)/)) {
+      const heading = part.match(/^Memory (\d+) ·/);
+      if (heading) { bank = heading[1]; banks.set(bank, []); }
+      const row = part.match(/^([0-9A-F]{8})  ((?:[0-9A-F]{2} )+)\n?$/);
+      if (bank == null || !row) { pre.append(part); continue; }
+      pre.append(row[1] + '  ');
+      let offset = parseInt(row[1], 16);
+      for (const value of row[2].trim().split(' ')) {
+        banks.get(bank)[offset] = parseInt(value, 16);
+        const cell = node('span', 'byte', value);
+        cell.dataset.bank = bank;
+        cell.dataset.offset = offset;
+        cell.tabIndex = offset++ === 0 ? 0 : -1;
+        pre.append(cell, ' ');
+      }
+      if (part.endsWith('\n')) pre.append('\n');
+    }
+    return pre;
   }
   function drawInspector(view) {
     const details = $('details');
@@ -561,7 +684,7 @@ function mount() {
         else message('No globals.');
         break;
       case 'memory':
-        if (state.memory) details.replaceChildren(node('pre', 'memory-text', state.memory));
+        if (state.memory) details.replaceChildren(memoryPreview(state.memory));
         else message('No memory preview.');
         break;
       case 'result':
@@ -577,6 +700,7 @@ function mount() {
     }
   }
   function render(view) {
+    hideHint();
     const { program, state } = view;
     const rebuilt = program !== lastProgram || source.value !== renderedSource || $('language').value !== renderedLanguage;
     if (rebuilt) {
@@ -584,10 +708,9 @@ function mount() {
       bpButtons.clear();
       drawSource();
       drawList('wasm', program?.wasm || [], (op, index) => ({ key: index, pc: links.wasm.get(index),
-        label: `Wasm offset ${hex(op.offset, 4)}`, address: hex(op.offset, 4),
-        title: `Function ${op.function}${op.line > 0 ? ` · Rust line ${op.line}` : ''}` }));
+        label: `Wasm offset ${hex(op.offset, 4)}`, address: hex(op.offset, 4) }));
       drawList('isa', program?.isa || [], op => ({ key: op.pc, pc: op.pc, label: 'C1 byte PC',
-        address: hex(op.pc, 4), word: op.word, title: op.op != null ? `Wasm operation #${op.op}` : 'No Wasm origin' }));
+        address: hex(op.pc, 4), word: op.word }));
       $('wasm-note').textContent = program ? `${program.wasm.length} ops · offsets` : 'byte offsets';
       $('isa-note').textContent = program ? `${program.isa.length} words · PCs` : 'byte PCs';
     }
@@ -616,13 +739,254 @@ function mount() {
     $('run').textContent = view.running ? 'Pause' : 'Run';
     $('run').disabled = !view.running && (!!view.pending || !canAdvance(view));
     $('verify').disabled = !program || !!view.pending || view.running;
+    const noLines = renderedLanguage !== 'rust' || (!!program && !links.source.size);
+    $('no-lines').hidden = !noLines;
     for (const button of stepButtons) {
       const mode = button.dataset.step;
-      button.disabled = !program || !!view.pending || view.running || (mode !== 'reset' && !canAdvance(view));
+      button.hidden = mode.startsWith('source') && noLines;
+      button.disabled = button.hidden || !program || !!view.pending || view.running ||
+        (mode !== 'reset' && !canAdvance(view)) || (mode.endsWith('_out') && !state?.depth);
     }
     lastProgram = program; lastState = state; lastBreakpoints = view.breakpoints;
     lastVerification = view.verification; lastInspector = inspector;
   }
+
+  const hint = $('hint');
+  let anchor, anchorLine, timer, anchorRect;
+  const related = new Set();
+  function hideHint() {
+    clearTimeout(timer);
+    hint.hidden = true;
+    anchor?.removeAttribute('aria-describedby');
+    anchor = null;
+    for (const row of related) row.classList.remove('related');
+    related.clear();
+  }
+  function relate(row) {
+    if (!row) return;
+    related.add(row);
+    row.classList.add('related');
+  }
+  function linkOp(index) {
+    relate(rows.wasm.get(index));
+    for (const pc of links.words.get(index) || []) relate(rows.isa.get(pc));
+  }
+  function detail(text, cls = '') {
+    if (text) hint.append(node(cls === 'title' ? 'strong' : 'p', cls, text));
+  }
+  function signature(index) { return describeFunction(model.view.program, index); }
+  function functionInfo(index) {
+    const f = model.view.program?.functions[index];
+    if (!f) return;
+    detail(signature(index), 'title');
+    detail(`Function #${index} · entry PC ${hex(f.entry, 4)}`);
+    if (f.sig) detail(`Parameters: ${f.sig.params.length} · Extra locals: ${f.locals}\nPeak operand slots: ${f.peak}`, 'bits');
+  }
+  function sourceInfo(line) {
+    const { program } = model.view;
+    const indices = links.ops.get(line);
+    if (!indices) return;
+    relate(rows.source.get(line));
+    const fns = new Set();
+    let words = 0;
+    for (const i of indices) {
+      linkOp(i);
+      fns.add(program.wasm[i].function);
+      words += links.words.get(i)?.length || 0;
+    }
+    detail(`Rust · line ${line}`, 'title');
+    detail([...fns].map(signature).join('\n'), 'bits');
+    detail(`${indices.length} Wasm operation${indices.length === 1 ? '' : 's'} · ${words} C1 word${words === 1 ? '' : 's'}`);
+    const pc = links.source.get(line);
+    detail(pc == null ? 'No standalone instruction for this line.' : `First mapped PC ${hex(pc, 4)}`, 'context');
+  }
+  function instructionInfo(row) {
+    const { program, state } = model.view;
+    const { kind, index } = row.dataset;
+    const item = program[kind][index];
+    const native = kind === 'isa';
+    const op = native ? item.op : Number(index);
+    const origin = program.wasm[op];
+    const fn = item.function ?? origin?.function;
+    const help = program.docs?.[item.doc];
+    relate(row);
+    if (origin) { linkOp(op); relate(rows.source.get(origin.line)); }
+    detail(item.text, 'title');
+    detail(help?.summary);
+    detail(help?.stack, 'effect');
+    const current = program.isa[state.pc / 4];
+    if (native || (op === current?.op && current.text === item.text)) {
+      detail(liveInputs(native ? item : current, state), 'bits');
+    }
+    detail(help?.note);
+
+    const local = item.text.match(/^local\.(?:get|set|tee)(?:\.x)? (\d+)$/);
+    const global = item.text.match(/^global\.(?:get|set) (\d+)$/);
+    const direct = item.text.match(/^global\.(?:get|set)\.direct(?:\.x)? width=\d+, offset=(\d+)$/);
+    const call = item.text.match(/^(?:call|return_call|ref\.func|(?:call|tail_check|tail_call\.placed) local(?:\.x)?) (\d+)$/);
+    const jump = item.text.match(/^(?:jmp|jnz|jz)(?:\.x)? (0x[0-9a-f]+)$/);
+    if (local) {
+      const value = localValue(state, fn, Number(local[1]));
+      if (value != null) detail(`Active frame · local ${local[1]} = ${value}\n${bitViews(value)[0]}`, 'bits');
+    } else if (global || direct) {
+      const slot = global ? Number(global[1]) : Number(direct[1]) / 8;
+      if (state.globals[slot]) detail(`Global ${slot} = ${state.globals[slot]}`, 'bits');
+    } else if (call) {
+      const target = program.functions[call[1]];
+      if (target) detail(`Target: ${signature(call[1])}\nEntry PC ${hex(target.entry, 4)}`, 'bits');
+    } else if (jump) {
+      const target = rows.isa.get(Number(jump[1]));
+      if (target) detail(`Target: ${jump[1]} · ${target.querySelector('.insn').textContent}`, 'bits');
+    }
+    const pcs = links.words.get(op);
+    const location = native ? `PC ${hex(item.pc, 4)} · word ${item.word}` : `Wasm offset ${hex(item.offset, 4)}`;
+    const mapping = native ? (origin ? `Wasm: ${origin.text}` : 'No Wasm origin') :
+      pcs ? `${pcs.length} C1 word${pcs.length > 1 ? 's' : ''} from ${hex(pcs[0], 4)}` : 'No separate C1 word';
+    detail([signature(fn), location + (origin?.line ? ` · Rust L${origin.line}` : ''), mapping].filter(Boolean).join('\n'), 'context');
+  }
+
+  const registers = {
+    pc: 'Program counter · byte address of the next C1 word, or the one that faulted.',
+    sp: 'Stack pointer · first free byte above the live 8-byte slots.',
+    fp: 'Frame pointer · start of the current function’s parameters and locals.',
+    csp: 'Control stack pointer · each saved call frame uses 24 bytes.',
+    depth: 'Number of saved callers. A tail call replaces the current function without adding a frame.',
+    function: 'Function running in the current frame.',
+    steps: 'Completed native steps since launch or reset. A bulk operation can take several steps.'
+  };
+  for (const reg in registers) {
+    const cell = $('reg-' + reg).parentElement;
+    cell.tabIndex = 0;
+    cell.dataset.reg = reg;
+  }
+  const tips = {
+    language: 'Rust is compiled locally. WAT and hexadecimal Wasm skip the Rust compiler.',
+    examples: 'Load a sample into the editor, replacing its contents. Choose Compile to run it.',
+    entry: 'Name of the exported function to invoke.', args: 'Comma-separated arguments in parameter order. Integers can be decimal or 0x hex.',
+    optimized: 'Optimize Rust. Inlining or merging lines can make source steps less precise.',
+    compile: 'Build a new C1 image, reset the CPU and clear breakpoints.',
+    run: 'Execute until a breakpoint, fault or return. Pause takes effect after the current batch.',
+    reset: 'Start again with the original arguments and memory. Keep breakpoints.',
+    verify: 'Compare a fresh C1 run with Node WebAssembly without moving this CPU. Checks results or traps, not memory or interrupts.',
+    stack: 'Last 256 live slots, including parameters, locals and operands. Addresses are in bytes.',
+    memory: 'First 256 bytes of up to four memories. Inspect a byte for signed, unsigned, ASCII and little-endian values.',
+    globals: 'First 256 instance globals. The index is not a memory address.',
+    result: 'Values from the exported function, or details about the instruction that faulted.'
+  };
+  function slotInfo(cell) {
+    const { state, program } = model.view;
+    const i = Number(cell.dataset.slot);
+    if (inspector === 'result') {
+      const type = program.functions[state.function]?.sig?.results[i];
+      detail(`Result #${i} · ${type || 'value'}`, 'title');
+      detail(state.results[i], 'bits');
+      detail(signature(state.function), 'context');
+      return;
+    }
+    const stack = inspector === 'stack';
+    const slot = stack ? state.stackBase + i : i;
+    const value = state[inspector][i];
+    detail(stack ? `Stack slot ${slot} · ${hex(slot * 8, 4)}` : `Global #${i}`, 'title');
+    if (stack && state.stop !== 'done') {
+      const f = program.functions[state.function];
+      const local = slot - state.fp / 8;
+      const params = f?.sig?.params || [];
+      if (local < 0) detail('Below the active frame');
+      else if (local < params.length) detail(`Parameter ${local} · ${params[local]} · ${signature(state.function)}`);
+      else if (local < params.length + f?.locals) detail(`Local ${local} · ${signature(state.function)}`);
+    }
+    detail(value, 'effect');
+    detail(bitViews(value).join('\n'), 'bits');
+    detail('Same bits, different readings. 32-bit views use the low half.');
+  }
+  function explain(el, line) {
+    const { state, program } = model.view;
+    const { step, inspect, reg, bank, offset } = el.dataset;
+    const row = el.closest('.code-row');
+    if (row) instructionInfo(row);
+    else if (el.dataset.fn != null) functionInfo(el.dataset.fn);
+    else if (el === source) sourceInfo(line);
+    else if (el.dataset.slot != null) slotInfo(el);
+    else if (bank != null) {
+      detail(`Memory ${bank} · ${hex(Number(offset), 8)} · 0x${el.textContent}`, 'title');
+      detail(memoryByte(banks.get(bank), Number(offset)).join('\n'), 'bits');
+    } else if (reg) {
+      if (reg === 'function' && state) functionInfo(state.function);
+      else detail(`${reg.toUpperCase()} · ${el.querySelector('dd').textContent}`, 'title');
+      detail(registers[reg]);
+      if (state && reg === 'pc' && state.stop !== 'done') detail(program.isa[state.pc / 4]?.text, 'bits');
+    } else if (step && step !== 'reset') {
+      const [level, action = 'into'] = step.split('_');
+      const unit = levels[level][1];
+      detail(el.getAttribute('aria-label'), 'title');
+      detail(action === 'out' ? (state && !state.depth ? 'Already in the outermost frame.' : `Return to the caller’s next ${unit}.`) :
+        `Advance to the next ${unit}, ${action === 'into' ? 'entering calls' : 'running nested calls to completion'}.`);
+    } else if (tips[inspect || el.id]) {
+      detail(tips[inspect || el.id]);
+      if (program && (el.id === 'entry' || el.id === 'args')) detail(signature(program.exports[$('entry').value.trim()]), 'bits');
+    }
+    if (el.dataset.pc != null) detail(el.getAttribute('aria-label'), 'context');
+  }
+
+  // One tooltip serves every row. Compute live values only after the pointer settles.
+  function inspectAt(event, immediate = false) {
+    const el = event.target.closest('button, .code-row, .fn-label, [data-reg], [data-slot], .byte, input, select, #source');
+    if (!el || event.buttons || (el === source && (immediate || !links.ops.size))) return hideHint();
+    let rect = el.getBoundingClientRect(), line;
+    if (el === source) {
+      const height = parseFloat(getComputedStyle(source).lineHeight);
+      const y = rect.top + mirror.offsetTop - source.scrollTop;
+      line = Math.floor((event.clientY - y) / height) + 1;
+      rect = { top: y + (line - 1) * height, bottom: y + line * height, left: rect.left };
+    }
+    if (anchor === el && anchorLine === line) return;
+    hideHint();
+    anchor = el;
+    anchorRect = rect;
+    anchorLine = line;
+    function show() {
+      hint.replaceChildren();
+      explain(el, line);
+      if (!hint.childElementCount) return;
+      el.setAttribute('aria-describedby', 'hint');
+      hint.hidden = false;
+      const x = event.clientX || rect.left;
+      const above = rect.top - hint.offsetHeight - 8;
+      const below = rect.bottom + 8;
+      const top = below + hint.offsetHeight <= innerHeight - 10 || above < 10 ? below : above;
+      hint.style.left = `${Math.max(10, Math.min(x, innerWidth - hint.offsetWidth - 10))}px`;
+      hint.style.top = `${Math.max(10, Math.min(top, innerHeight - hint.offsetHeight - 10))}px`;
+    }
+    if (immediate) show(); else timer = setTimeout(show, 180);
+  }
+  document.addEventListener('pointermove', event => { if (event.pointerType !== 'touch') inspectAt(event); });
+  document.addEventListener('pointerdown', hideHint);
+  document.addEventListener('pointerup', event => {
+    if (event.pointerType === 'touch' && event.target.closest('.code-row, .fn-label, [data-reg], [data-slot], .byte')) inspectAt(event, true);
+  });
+  document.addEventListener('focusin', event => {
+    if (event.target.matches('.code-row, .fn-label, [data-slot], [data-reg], .byte, button:focus-visible')) inspectAt(event, true);
+  });
+  document.addEventListener('focusout', hideHint);
+  document.addEventListener('keydown', event => {
+    if (event.key === 'Escape') hideHint();
+    if (!event.target.matches?.('.byte')) return;
+    const stride = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: 16, ArrowUp: -16 }[event.key];
+    if (!stride) return;
+    event.preventDefault();
+    const { bank, offset } = event.target.dataset;
+    const next = $('details').querySelector(`[data-bank="${bank}"][data-offset="${Number(offset) + stride}"]`);
+    if (next) { event.target.tabIndex = -1; next.tabIndex = 0; next.focus(); }
+  });
+  // A delayed scroll event from a different pane must not dismiss keyboard help.
+  document.addEventListener('scroll', event => {
+    if (!anchor || !event.target.contains(anchor)) return;
+    const rect = anchor.getBoundingClientRect();
+    if (anchor === source || rect.top !== anchorRect.top || rect.left !== anchorRect.left) hideHint();
+  }, true);
+  document.documentElement.addEventListener('pointerleave', hideHint);
+  window.addEventListener('resize', hideHint);
+  window.addEventListener('blur', hideHint);
 
   function changed() { localError = ''; model.invalidate(); }
   function loadExample(example) {

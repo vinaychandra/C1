@@ -1,6 +1,8 @@
+use crate::instruction_help::{Help, explain};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use c1_isa::{Image, Signature, Ty};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::fmt::Write;
 
 /// Original bytes are retained for comparison, not for CPU execution.
@@ -98,7 +100,7 @@ impl Program {
             bytes.len() <= 16 << 20,
             "Wasm module exceeds the 16 MiB lab limit"
         );
-        let image = c1_translate::translate(&bytes)?;
+        let mut image = c1_translate::translate(&bytes)?;
         ensure!(
             image.words.len() <= 250_000,
             "Image exceeds the interactive instruction budget"
@@ -127,6 +129,12 @@ impl Program {
             })
             .collect::<Result<_>>()?;
         let map = if rust {
+            // Only the Rust frontend emits compiler names. Preserve literal WAT labels.
+            for function in &mut image.functions {
+                if let Ok(name) = rustc_demangle::try_demangle(&function.name) {
+                    function.name = format!("{name:#}");
+                }
+            }
             c1_frontend::lines(&bytes)?
         } else {
             Default::default()
@@ -152,9 +160,25 @@ impl Program {
     /// Include erased Wasm operations; only native words receive a PC.
     pub fn listing(&self, id: &str, state: Value) -> Value {
         let image = &self.image;
-        let wasm = image.wasm.iter().zip(&self.lines).map(|(op,line)| {
-            json!({"function":op.function,"text":op.text,"offset":op.offset,"line":line})
-        }).collect::<Vec<_>>();
+        // A loop or large function can repeat the same explanation thousands of times.
+        let mut docs = Vec::new();
+        let mut ids = HashMap::<Help, usize>::new();
+        let mut doc = |native, text: &str| {
+            let help = explain(native, text)?;
+            Some(*ids.entry(help).or_insert_with_key(|help| {
+                docs.push(help.clone());
+                docs.len() - 1
+            }))
+        };
+        let wasm = image
+            .wasm
+            .iter()
+            .zip(&self.lines)
+            .map(|(op, line)| {
+                json!({"function":op.function,"text":op.text,"offset":op.offset,"line":line,
+                "doc":doc(false, &op.text)})
+            })
+            .collect::<Vec<_>>();
         let isa = image
             .words
             .iter()
@@ -162,9 +186,16 @@ impl Program {
             .map(|(i, &word)| {
                 let pc = i as u64 * 4;
                 let text = c1_isa::disassemble(word, pc, &image.records);
-                json!({"pc":pc,"word":format!("{word:08X}"),"text":text,"op":image.origins[i]})
+                // Even a prologue without a Wasm origin belongs to a native function.
+                let function = image
+                    .functions
+                    .partition_point(|f| f.entry <= pc)
+                    .checked_sub(1);
+                json!({"pc":pc,"word":format!("{word:08X}"),"text":text,"op":image.origins[i],
+                    "function":function,"inputs":c1_isa::numeric::arity(word),"doc":doc(true, &text)})
             })
             .collect::<Vec<_>>();
-        json!({"id":id,"wasm":wasm,"isa":isa,"functions":image.functions,"exports":image.exports,"state":state})
+        json!({"id":id,"wasm":wasm,"isa":isa,"docs":docs,"functions":image.functions,
+            "exports":image.exports,"state":state})
     }
 }

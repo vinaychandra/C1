@@ -1,5 +1,6 @@
 //! Serialized, single-core native execution adapter. All public provisioning and
 //! inspection fields are trusted host APIs, not guest capabilities.
+use crate::ownership::{self, BindingId, Ownership};
 use crate::{
     contexts::*,
     devices::{AccessError, Devices, WriteOutcome},
@@ -7,12 +8,15 @@ use crate::{
 use c1_cpu::{Config, Cpu};
 use c1_isa::Image;
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "machine/memory.rs"]
+mod memory;
 
 /// Private instance lifetime, not a CPU address, context reference or image ID.
 #[derive(Clone, Copy)]
 struct InstanceId(u64);
 
 struct Resident<'a> {
+    memory: Option<(ownership::DomainId, Vec<BindingId>)>,
     cpu: Cpu<'a>,
     instance: InstanceId,
     image: &'a Image,
@@ -49,6 +53,8 @@ pub enum Step {
 pub struct Machine<'a> {
     pub contexts: Contexts,
     pub devices: Devices,
+    ownership: Ownership,
+    memory_domains: BTreeMap<DomainId, ownership::DomainId>,
     residents: BTreeMap<ContextId, Resident<'a>>,
     next_instance: u64,
     fetch_failures: BTreeSet<(ContextId, u64)>,
@@ -56,7 +62,12 @@ pub struct Machine<'a> {
 }
 impl<'a> Machine<'a> {
     pub fn new(contexts: Contexts, devices: Devices) -> Self {
+        Self::with_memory(contexts, devices, 0)
+    }
+    pub fn with_memory(contexts: Contexts, devices: Devices, page_budget: usize) -> Self {
         Self {
+            ownership: Ownership::new(page_budget),
+            memory_domains: BTreeMap::new(),
             contexts,
             devices,
             residents: BTreeMap::new(),
@@ -75,13 +86,95 @@ impl<'a> Machine<'a> {
         args: &[u64],
         config: Config,
     ) -> Result<ContextId, String> {
+        self.provision_inner(domain, spec, image, export, args, config, None)
+    }
+    /// Host-only admission of all local memory bindings. Domain association is
+    /// immutable and checked here; no guest operand supplies the acting domain.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "extends the existing provisioning API with bindings"
+    )]
+    pub fn provision_mapped(
+        &mut self,
+        domain: DomainId,
+        spec: ContextSpec,
+        image: &'a Image,
+        export: &str,
+        args: &[u64],
+        config: Config,
+        bindings: &[BindingId],
+    ) -> Result<ContextId, String> {
+        let actor = *self.memory_domains.get(&domain).ok_or("no memory domain")?;
+        if bindings.len() != image.memories.len() {
+            return Err("memory binding count mismatch".into());
+        }
+        for (binding, desc) in bindings.iter().zip(&image.memories) {
+            let (width, pages, limit) = self
+                .ownership
+                .binding_shape(actor, *binding)
+                .map_err(|_| "foreign or unavailable binding")?;
+            if (width == ownership::AddressWidth::I64) != desc.wide
+                || pages < desc.min
+                || desc.max.is_some_and(|max| limit > max)
+            {
+                return Err("memory binding shape mismatch".into());
+            }
+        }
+        self.provision_inner(
+            domain,
+            spec,
+            image,
+            export,
+            args,
+            config,
+            Some((actor, bindings.to_vec())),
+        )
+    }
+    /// Host-only bridge between distinct Contexts and Ownership identity spaces.
+    pub fn memory_domain(&mut self, domain: DomainId) -> Result<ownership::DomainId, String> {
+        if !self.contexts.domain_live(domain) {
+            return Err("unavailable context domain".into());
+        }
+        if let Some(id) = self.memory_domains.get(&domain) {
+            return Ok(*id);
+        }
+        let id = self
+            .ownership
+            .provision_domain()
+            .map_err(|_| "memory domain allocation failed")?;
+        self.memory_domains.insert(domain, id);
+        Ok(id)
+    }
+    /// Trusted host management only; never expose this reference to guest code.
+    pub fn ownership_mut(&mut self) -> &mut Ownership {
+        &mut self.ownership
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared provisioning implementation"
+    )]
+    fn provision_inner(
+        &mut self,
+        domain: DomainId,
+        spec: ContextSpec,
+        image: &'a Image,
+        export: &str,
+        args: &[u64],
+        config: Config,
+        memory: Option<(ownership::DomainId, Vec<BindingId>)>,
+    ) -> Result<ContextId, String> {
         if image.required & !spec.features != 0 {
             return Err("context feature manifest mismatch".into());
         }
         let capacity = config.operand_bytes / 8;
         let features = config.features;
         let role = spec.role;
-        let cpu = Cpu::with_config(image, export, args, config)?;
+        let cpu = if memory.is_some() {
+            Cpu::with_external_memory(image, export, args, config)?
+        } else {
+            Cpu::with_config(image, export, args, config)?
+        };
         // Each Cpu owns a fresh instantiation, even for repeated uses of one image.
         let instance = InstanceId(self.next_instance);
         let next = self
@@ -96,6 +189,7 @@ impl<'a> Machine<'a> {
         self.residents.insert(
             id,
             Resident {
+                memory,
                 cpu,
                 instance,
                 image,
@@ -247,7 +341,20 @@ impl<'a> Machine<'a> {
             return Ok(self.fault(id, 0, word.into(), 0));
         }
         if word >> 24 != 0xe0 || word == 0xe0140000 {
-            match self.residents.get_mut(&id).unwrap().cpu.step_word(word) {
+            let resident = self.residents.get_mut(&id).unwrap();
+            let result = if let Some((actor, bindings)) = &resident.memory {
+                resident.cpu.step_word_with_memory(
+                    word,
+                    &mut memory::Port {
+                        ownership: &mut self.ownership,
+                        actor: *actor,
+                        bindings,
+                    },
+                )
+            } else {
+                resident.cpu.step_word(word)
+            };
+            match result {
                 Ok(()) => {
                     if self.residents[&id].cpu.result.is_some() {
                         let t = self.contexts.exit(0);

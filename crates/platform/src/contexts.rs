@@ -146,6 +146,9 @@ impl Contexts {
         self.next = self.next.checked_add(1).ok_or(Status::Unavailable)?;
         Ok(id)
     }
+    pub(crate) fn domain_live(&self, domain: DomainId) -> bool {
+        self.domains.get(&domain).is_some_and(|d| !d.dead)
+    }
     pub fn provision_domain(
         &mut self,
         permissions: impl IntoIterator<Item = Permission>,

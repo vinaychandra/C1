@@ -25,6 +25,12 @@ const rects = [...document.querySelectorAll('.pane')].map(e => e.getBoundingClie
 const aligned = rects[0].top === rects[1].top && rects[1].top === rects[2].top;
 assert(aligned === !compact, 'pane layout');
 assert(document.documentElement.scrollWidth === innerWidth, 'page must not overflow horizontally');
+for (const kind of ['source', 'wasm', 'isa']) {
+    const pane = $(kind + '-heading').closest('.pane');
+    const steps = [...pane.querySelectorAll('[data-step]')];
+    assert(steps.map(b => b.dataset.step).join() === [kind, kind + '_over', kind + '_out'].join(), kind + ' step modes');
+    assert(steps.every(b => b.scrollWidth <= b.clientWidth && b.textContent.includes('Step')), kind + ' labels fit');
+}
 if (compact) return '390px: single-column layout, no horizontal page overflow';
 
 const injection = '<img id="not-an-image" src="x">';
@@ -36,7 +42,10 @@ const state = { pc: 200, op: 50, line: 51, sp: 8, fp: 0, csp: 0, depth: 0, funct
 $('source').value = Array.from({ length: 80 }, () => '// source').join('\\n');
 $('source').dispatchEvent(new Event('input'));
 $('source').focus();
-replies.push({ id: 'fixture', wasm, isa, functions: [{ name: 'run' }], exports: { run: 0 }, state });
+wasm[50].doc = 0;
+isa[50].doc = 0;
+replies.push({ id: 'fixture', wasm, isa, functions: [{ name: 'run' }], exports: { run: 0 }, state,
+    docs: [{ summary: 'Example instruction', stack: 'a b → c', note: injection }] });
 $('build').requestSubmit();
 await turn();
 assert(calls[0].url === '/api' && calls[0].header === '1' && calls[0].payload.args[0] === '8', 'compile request');
@@ -48,6 +57,19 @@ const sourceRow = document.querySelector('.source-row.current').getBoundingClien
 const gutterRow = document.querySelector('.gutter-btn.current').getBoundingClientRect();
 assert(Math.abs(sourceRow.top - gutterRow.top) < 1, 'source/gutter vertical synchronization');
 assert($('wasm-code').textContent.includes(injection) && !$('not-an-image'), 'disassembly inserted as text');
+assert(document.querySelector('[data-step="source_out"]').disabled, 'no caller at root');
+for (const kind of ['wasm', 'isa']) {
+    const row = document.querySelector('#' + kind + '-code .current');
+    row.focus({ preventScroll: true });
+    await turn();
+    const tip = $('hint');
+    assert(!tip.hidden && tip.textContent.includes('Example instruction') && tip.textContent.includes('a b → c'),
+        kind + ' keyboard docs: ' + [tip.hidden, tip.textContent, errors]);
+    assert(!$("not-an-image") && tip.textContent.includes(injection), 'help uses text');
+    assert(document.querySelectorAll('.related').length >= 3, 'hover links source, Wasm and C1');
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    assert(tip.hidden && !document.querySelector('.related') && row.classList.contains('current'), 'escape clears hover only');
+}
 document.querySelector('.gutter-btn.current').click();
 assert(document.querySelectorAll('button[data-pc="200"][aria-pressed="true"]').length === 3, 'breakpoints synchronize');
 assert($('reg-pc').textContent === '0xc8' && $('details').textContent.includes('aa'), 'register/stack values');

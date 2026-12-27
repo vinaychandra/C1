@@ -6,6 +6,16 @@ Read-only review against **DRAFT2-ISA §§1–10, candidate C1, not frozen**. Th
 
 The findings below describe the reviewed snapshot. **M7, UI-1 and the missing FAULT.ACCEPT form have since been corrected.** Native tests in `crates/platform/tests/machine.rs` cover two instances sharing faulting code, delayed acceptance in a third instance, scheduler denial, null and duplicate requests. `crates/lab/tests/live.rs` exercises initial, reset, newly set and loop-back breakpoints over HTTP. The executable witness below now asserts the corrected behavior. Other scope gaps remain open.
 
+## Follow-up triage after the checkpoint
+
+| Priority | Status | Next boundary |
+| --- | --- | --- |
+| High · M4–M7, G1/G2 | Native scalar and atomic access now uses opt-in [Ownership mappings](../crates/platform/src/machine/README.md). Tests cover shared backing, revocation, split faults, holes and instance identity. | Grant management is host-driven. Couple domain retirement to withdrawal before exposing guest management, then integrate waits and mapped bulk access. |
+| High · B1/B2, C1, I1/I2 | Still trusted host provisioning. | Protected admission and binding replacement must preserve old live frames; neither a signature check alone nor a host-side lookup suffices. |
+| Medium · D3, M2/M3 | Base C1 now executes [software fill and copy](../crates/translate/README.md) for private RAM. `Image::requires_owned_memory` prevents those helpers from being admitted on external mappings. | Aliased copies, passive `memory.init` without BULK and software FP remain open. Imports and indirect calls still fail translation. |
+
+The findings and coverage matrix below describe the **original review**, not the later fixes.
+
 ## Findings, grouped by scenarios and severity
 
 Severity: **high** = breaks a required integrated execution/protection path; **medium** = bounded observable behavior or missing profile coverage. A **gap** is not presented as an exploit in the deliberately trusted host harness.

@@ -5,6 +5,33 @@ mod bulk;
 mod memory;
 mod resources;
 
+/// Trusted platform data port. Implementations check the complete access before
+/// committing effects and return architectural diagnostics at the supplied PC.
+pub trait MemoryAccess {
+    fn access(&mut self, request: MemoryRequest) -> Result<u64, Fault>;
+}
+#[derive(Clone, Copy, Debug)]
+pub struct MemoryRequest {
+    pub pc: u64,
+    pub index: usize,
+    pub address: u64,
+    pub offset: u64,
+    pub width: usize,
+    pub store: Option<u64>,
+    pub atomic: bool,
+    pub rmw: Option<MemoryRmw>,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum MemoryRmw {
+    Add(u64),
+    Sub(u64),
+    And(u64),
+    Or(u64),
+    Xor(u64),
+    Exchange(u64),
+    CompareExchange { expected: u64, replacement: u64 },
+}
+
 /// Trusted harness provisioning, never a guest-accessible bound setter.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -52,6 +79,7 @@ impl Default for MemoryPolicy {
     }
 }
 pub struct Cpu<'a> {
+    external_memory: bool,
     config: Config,
     image: &'a Image,
     frames: Vec<(u64, usize, usize)>,
@@ -81,6 +109,31 @@ impl<'a> Cpu<'a> {
         args: &[u64],
         config: Config,
     ) -> Result<Self, String> {
+        Self::construct(image, export, args, config, false)
+    }
+    /// External bindings own all bytes and initialization. No local memory copy
+    /// is allocated; unsupported memory paths must not fall back to local RAM.
+    pub fn with_external_memory(
+        image: &'a Image,
+        export: &str,
+        args: &[u64],
+        config: Config,
+    ) -> Result<Self, String> {
+        if image.requires_owned_memory {
+            return Err("image requires private, non-aliasing CPU memory".into());
+        }
+        if !config.memory_policy.is_empty() || image.memories.iter().any(|m| !m.data.is_empty()) {
+            return Err("external memory requires host initialization and no local policy".into());
+        }
+        Self::construct(image, export, args, config, true)
+    }
+    fn construct(
+        image: &'a Image,
+        export: &str,
+        args: &[u64],
+        config: Config,
+        external_memory: bool,
+    ) -> Result<Self, String> {
         if config.features & !c1_isa::DEFAULT_FEATURES != 0
             || image.required & !config.features != 0
         {
@@ -100,6 +153,9 @@ impl<'a> Cpu<'a> {
         let mut memories = Vec::new();
         let mut total = 0usize;
         for m in &image.memories {
+            if external_memory {
+                continue;
+            }
             let size = m
                 .min
                 .checked_mul(65536)
@@ -155,6 +211,7 @@ impl<'a> Cpu<'a> {
             return Err("invalid start signature".into());
         }
         let cpu = Self {
+            external_memory,
             image,
             frames: vec![],
             tables,
@@ -277,6 +334,22 @@ impl<'a> Cpu<'a> {
     /// Execute an already-fetched native word. Trusted platform adapters must
     /// establish fetch permission and immutable image association first.
     pub fn step_word(&mut self, w: u32) -> Result<(), Fault> {
+        self.step_word_inner(w, None)
+    }
+    /// Execute with a trusted data port when constructed with external memory.
+    /// Standalone CPUs retain their local-memory semantics and ignore the port.
+    pub fn step_word_with_memory(
+        &mut self,
+        w: u32,
+        memory: &mut dyn MemoryAccess,
+    ) -> Result<(), Fault> {
+        self.step_word_inner(w, Some(memory))
+    }
+    fn step_word_inner(
+        &mut self,
+        w: u32,
+        memory: Option<&mut dyn MemoryAccess>,
+    ) -> Result<(), Fault> {
         if self.result.is_some() {
             return Ok(());
         }
@@ -287,6 +360,9 @@ impl<'a> Cpu<'a> {
             return Err(self.fault(0, w as u64, 0));
         }
         let op = w >> 24;
+        if self.external_memory && (memory.is_none() || matches!(op, 0x2b | 0x3b | 0xc1..=0xc6)) {
+            return Err(self.fault(0, w as u64, 0));
+        }
         let imm = (w & 0xffffff) as u64;
         if self.pc.checked_add(4).is_none()
             && !matches!(
@@ -532,14 +608,14 @@ impl<'a> Cpu<'a> {
             0x24..=0x27 | 0x34..=0x37 => self.global(w)?,
             0x3e | 0x3f | 0x5d | 0x5e => self.table_publish(w)?,
             0x28..=0x2b | 0x38..=0x3b => self.table_or_size(w)?,
-            0x80..=0xbf => self.atomic(w)?,
+            0x80..=0xbf => self.atomic(w, memory)?,
             0xc0 => std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst),
             0xc1..=0xc6 => {
                 if !self.bulk(w)? {
                     return Ok(());
                 }
             }
-            0x40..=0x56 | 0x60..=0x76 => self.scalar(w)?,
+            0x40..=0x56 | 0x60..=0x76 => self.scalar(w, memory)?,
             _ => return Err(self.fault(0, w as u64, 0)),
         }
         self.pc += 4;

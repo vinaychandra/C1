@@ -88,6 +88,12 @@ fn fault_accept_refuses_null_without_fault_or_operand_leak() {
 
 #[test]
 fn m7_two_instances_sharing_code_survive_delayed_acceptance() {
+    for mapped in [false, true] {
+        m7_case(mapped);
+    }
+}
+
+fn m7_case(mapped: bool) {
     let mut code = image(&[0x04010000, 0x40000000]);
     code.memories.push(c1_isa::Memory {
         min: 1,
@@ -110,14 +116,29 @@ fn m7_two_instances_sharing_code_survive_delayed_acceptance() {
             scope: Scope::AllDomains,
         }])
         .unwrap();
-    let mut m = Machine::new(c, Devices::new(1, 0).unwrap());
+    let mut m = Machine::with_memory(c, Devices::new(1, 0).unwrap(), 2);
     let spec = |n| ContextSpec::worker(n, n, n, 0);
-    let a = m
-        .provision(d, spec(1), &code, "run", &[], Config::default())
-        .unwrap();
-    let b = m
-        .provision(d, spec(2), &code, "run", &[], Config::default())
-        .unwrap();
+    let mut worker = |n| {
+        if mapped {
+            use c1_platform::ownership::{AddressWidth, Rights};
+            let actor = m.memory_domain(d).unwrap();
+            let mem = m
+                .ownership_mut()
+                .create_memory(actor, AddressWidth::I32, 1, 1, false)
+                .unwrap();
+            let binding = m
+                .ownership_mut()
+                .bind_memory(actor, mem, Rights::RW)
+                .unwrap();
+            m.provision_mapped(d, spec(n), &code, "run", &[], Config::default(), &[binding])
+                .unwrap()
+        } else {
+            m.provision(d, spec(n), &code, "run", &[], Config::default())
+                .unwrap()
+        }
+    };
+    let a = worker(1);
+    let b = worker(2);
     let h = m
         .provision(
             d,
