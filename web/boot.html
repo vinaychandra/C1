@@ -1,0 +1,649 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C1 Lab · First Boot</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #111719; --surface: #182023; --well: #141b1e; --raised: #212c30;
+  --line: #354247; --text: #edf3ed; --muted: #a9bab9;
+  --signal: #d4ee91; --signal-bg: #303c27; --blue: #9ed7e7; --red: #ff9f9d;
+  --mono: ui-monospace, 'SF Mono', Consolas, monospace;
+  font: 14px/1.45 'Avenir Next', 'Segoe UI', sans-serif;
+  background: var(--bg); color: var(--text);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(100%, 1800px); margin: auto; padding: 20px clamp(12px, 2.5vw, 36px) 28px; }
+h1, h2, h3, p, pre, dl, dd { margin: 0; }
+h1 { font-size: 25px; letter-spacing: -.035em; line-height: 1.1; }
+h2 { font-size: 15px; }
+h3 { font-size: 13px; }
+a { color: var(--blue); text-underline-offset: 3px; }
+button, input, select { font: inherit; }
+button, input, select {
+  border: 1px solid var(--line); border-radius: 5px; background: var(--raised);
+  color: var(--text); min-height: 34px; padding: 4px 10px;
+}
+button { cursor: pointer; font-weight: 600; }
+button:disabled { cursor: default; opacity: .5; }
+button:hover:not(:disabled) { border-color: var(--muted); }
+:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+[hidden] { display: none !important; }
+.mono, .eyebrow, pre { font: 12px/1.5 var(--mono); }
+.eyebrow { color: var(--muted); text-transform: uppercase; letter-spacing: .09em; }
+.muted { color: var(--muted); }
+.mast, .heading, .bar, .group, .brand { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px; }
+.mast, .heading { justify-content: space-between; }
+.mast { margin-bottom: 9px; gap: 10px 20px; }
+.mark { font: 700 16px var(--mono); color: var(--signal); border: 1px solid #637657; border-radius: 5px; padding: 8px; }
+.intro { color: var(--muted); margin-bottom: 14px; }
+.panel { min-width: 0; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.heading, .bar { padding: 8px 11px; }
+.heading, .bar + .bar { border-bottom: 1px solid var(--line); }
+.bar + .bar { border-top: 1px solid var(--line); border-bottom: 0; }
+#controls, #error { margin-bottom: 11px; }
+#controls .group + .group { border-left: 1px solid var(--line); padding-left: 10px; }
+.primary { background: var(--signal); border-color: var(--signal); color: #202916; }
+.primary:hover:not(:disabled) { background: #e3f9b8; }
+.command { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.command input { width: 16ch; font: 12px var(--mono); }
+#error { border: 1px solid #865654; padding: 9px 11px; border-radius: 6px; color: var(--red); overflow-wrap: anywhere; }
+#stop { padding: 10px 12px; margin-bottom: 11px; border-left: 3px solid var(--signal); }
+#stop-title { color: var(--signal); }
+#stop-detail { margin: 3px 0 7px; }
+.metrics { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.metrics div { display: flex; gap: 6px; }
+.metrics dt, .positions dt { color: var(--muted); }
+.positions { display: grid; gap: 4px 18px; grid-template-columns: repeat(2, minmax(0, 1fr)); margin-top: 7px; }
+.positions dd { overflow-wrap: anywhere; }
+#timer-note { margin-top: 4px; }
+#roster { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(175px, 100%), 1fr)); gap: 6px; margin: 10px 0 1px; }
+#roster button { text-align: left; font-size: 13px; min-width: 0; padding: 5px 8px; }
+#roster button[aria-current] { background: var(--signal-bg); color: var(--signal); }
+#roster button[aria-current]::before { content: '▶ '; }
+#roster button[aria-pressed=true] { border-color: var(--blue); }
+#roster small { display: block; font: 11px/1.5 var(--mono); color: var(--muted); }
+#roster button[aria-current] small { color: var(--text); }
+@media (min-width: 1160px) {
+  #controls { display: flex; flex-wrap: wrap; justify-content: space-between; }
+  #controls .bar + .bar { border-top: 0; }
+}
+.workspace { display: grid; gap: 11px; grid-template-columns: minmax(0, 1fr) minmax(250px, 28%); }
+.code { grid-column: 1; grid-row: 1 / span 2; align-self: start; }
+.timeline, .snapshot { grid-column: 2; align-self: start; }
+#inspect { max-width: 100%; }
+.context-line { padding: 6px 11px; overflow-wrap: anywhere; }
+.listings { display: grid; grid-template-columns: 42% 29% 29%; border-top: 1px solid var(--line); }
+#source-list .listing-row { grid-template-columns: 3ch minmax(max-content, 1fr); }
+.listings.native { grid-template-columns: minmax(0, 1fr); }
+.pane { min-width: 0; }
+.pane + .pane { border-left: 1px solid var(--line); }
+.listings.native .pane { border-left: 0; }
+.list { position: relative; height: clamp(15rem, 46vh, 34rem); overflow: auto; background: var(--well); padding: 4px 0; }
+.listing-row {
+  display: grid; grid-template-columns: 8ch minmax(max-content, 1fr); gap: 6px;
+  min-height: 25px; width: max-content; min-width: 100%; padding: 3px 7px;
+  border: 0; border-radius: 0; color: var(--text); background: transparent;
+  font: 12px/19px var(--mono); text-align: left; white-space: pre;
+}
+.listing-row:focus-visible { outline-offset: -2px; }
+.listing-row .location { color: var(--muted); }
+.listing-row:hover, .listing-row:focus-visible { background: var(--raised); }
+.listing-row.last { box-shadow: inset 3px 0 var(--blue); }
+.listing-row.next { background: var(--signal-bg); box-shadow: inset 3px 0 var(--signal); }
+.listing-row.next.last { box-shadow: inset 3px 0 var(--signal), inset 6px 0 var(--blue); }
+.listing-row[aria-pressed='true'] .location { color: var(--red); font-weight: bold; }
+.help { padding: 8px 10px; min-height: 4.5em; color: var(--muted); overflow-wrap: anywhere; }
+.help strong { color: var(--text); }
+.legend { display: flex; flex-wrap: wrap; gap: 5px 13px; padding: 7px 11px; border-top: 1px solid var(--line); }
+.next-key { color: var(--signal); }
+.last-key { color: var(--blue); }
+.break-key { color: var(--red); }
+.empty { padding: 8px 11px; color: var(--muted); }
+#events { list-style: none; margin: 0; padding: 0; max-height: 24rem; overflow: auto; }
+#events li + li { border-top: 1px solid var(--line); }
+.event { display: block; width: 100%; padding: 7px 11px; text-align: left; }
+button.event { border: 0; border-radius: 0; background: transparent; font-weight: inherit; }
+button.event:hover:not(:disabled), button.event:focus-visible { background: var(--raised); outline-offset: -2px; }
+.event[aria-current] { background: var(--signal-bg); color: var(--signal); }
+.event-meta { display: block; color: var(--muted); }
+.snapshot dl { display: grid; grid-template-columns: minmax(5.5em, auto) minmax(0, 1fr); gap: 5px 9px; padding: 8px 11px; }
+.snapshot dt { color: var(--muted); }
+.snapshot dd { min-width: 0; overflow-wrap: anywhere; white-space: pre-wrap; }
+#memory { overflow: auto; padding: 0 11px 10px; }
+@media (max-width: 1100px) {
+  .workspace { grid-template-columns: minmax(0, 1fr) minmax(220px, 30%); }
+  .listings { grid-template-columns: minmax(0, 1fr); }
+  .pane + .pane { border-left: 0; border-top: 1px solid var(--line); }
+  .list { height: 13rem; }
+}
+@media (max-width: 720px) {
+  #roster { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .workspace { display: flex; flex-direction: column; }
+  .workspace > * { align-self: stretch; }
+  .timeline { order: -1; }
+  #events { max-height: 12rem; }
+  .positions { grid-template-columns: minmax(0, 1fr); }
+  #controls .group + .group { border-left: 0; padding-left: 0; }
+  .heading .mono { font-size: 11px; }
+}
+</style>
+</head>
+<body>
+<main>
+  <header class="mast">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">C1</span>
+      <div><p class="eyebrow">C1 Lab / System debugger</p><h1>First Boot</h1></div>
+    </div>
+    <a href="/">← Execution workbench</a>
+  </header>
+  <p class="intro">Watch a timer interrupt make two apps take turns. Start with <strong>Next event</strong>,
+    or use <strong>Run to IRQ</strong> to stop when the processor enters the timer handler.</p>
+  <section class="panel" id="controls" aria-label="Board execution controls">
+    <div class="bar">
+      <div class="group" role="group" aria-label="Run controls">
+        <button type="button" class="primary" data-mode="event" disabled>Next event</button>
+        <button type="button" data-mode="irq" disabled>Run to IRQ</button>
+        <button type="button" data-mode="run" disabled>Run to idle</button>
+      </div>
+      <div class="group" role="group" aria-label="Single steps">
+        <button type="button" data-mode="isa" disabled>Step C1</button>
+        <button type="button" data-mode="wasm" disabled>Step Wasm</button>
+        <button type="button" data-mode="source" disabled>Step source</button>
+      </div>
+      <div class="group" role="group" aria-label="Replay controls">
+        <button type="button" data-mode="back" disabled>Back</button>
+        <button type="button" data-mode="reset" disabled>Reset</button>
+      </div>
+    </div>
+    <div class="bar">
+      <form class="command" id="command">
+        <label for="command-input">Command</label>
+        <input id="command-input" list="commands" placeholder="e.g. event" autocomplete="off" spellcheck="false">
+        <datalist id="commands"></datalist>
+        <button type="submit" id="command-submit" disabled>Go</button>
+      </form>
+      <span id="command-note" class="mono muted" role="status"></span>
+      <span id="activity" class="mono muted" role="status"></span>
+      <button type="button" id="reload" hidden>Load fresh board</button>
+    </div>
+  </section>
+  <p id="error" role="alert" hidden></p>
+  <section class="panel" id="stop" aria-label="Current CPU stop">
+    <div role="status" aria-live="polite">
+      <h2 id="stop-title">Loading First Boot…</h2>
+      <p id="stop-detail" class="muted"></p>
+    </div>
+    <div id="cpu-state" hidden>
+      <dl class="metrics mono">
+        <div><dt>Boundary</dt><dd id="boundary"></dd></div>
+        <div><dt>Timer tick</dt><dd id="tick"></dd></div>
+        <div><dt>IRQs accepted</dt><dd id="interrupts"></dd></div>
+        <div><dt>IRQ enable (IE)</dt><dd id="ie"></dd></div>
+        <div><dt>IRQ active (IA)</dt><dd id="ia"></dd></div>
+      </dl>
+      <p id="timer-note" class="mono muted"></p>
+      <dl class="positions mono">
+        <div><dt>Next on CPU</dt><dd id="next"></dd></div>
+        <div><dt id="last-label">Last executed</dt><dd id="last"></dd></div>
+      </dl>
+      <div id="roster" role="group" aria-label="Inspect a context without switching the processor"></div>
+    </div>
+  </section>
+  <div class="workspace" id="workspace" hidden>
+    <section class="panel code" aria-labelledby="code-heading">
+      <div class="heading">
+        <h2 id="code-heading">Code</h2>
+        <label>Inspect context <select id="inspect"></select></label>
+      </div>
+      <p id="context-line" class="context-line mono muted"></p>
+      <div class="listings" id="listings">
+        <section class="pane" id="source-pane" aria-labelledby="source-heading">
+          <header class="heading"><h3 id="source-heading">01 · Rust source</h3><span class="mono muted">lines</span></header>
+          <div class="list" id="source-list"></div>
+        </section>
+        <section class="pane" id="wasm-pane" aria-labelledby="wasm-heading">
+          <header class="heading"><h3 id="wasm-heading">02 · WebAssembly</h3><span class="mono muted">byte offsets</span></header>
+          <div class="list" id="wasm-list"></div>
+          <div class="help" id="wasm-help"></div>
+        </section>
+        <section class="pane" aria-labelledby="isa-heading">
+          <header class="heading"><h3 id="isa-heading">03 · C1 native</h3><span class="mono muted">byte PCs</span></header>
+          <div class="list" id="isa-list"></div>
+          <div class="help" id="isa-help"></div>
+        </section>
+      </div>
+      <div class="legend mono muted">
+        <span class="next-key">▌ Next / saved PC</span><span class="last-key">▌ Last executed</span>
+        <span class="break-key">● Breakpoint</span><span>Hover or focus for help. Tab into a listing; use ↑/↓ to browse.</span>
+      </div>
+    </section>
+    <section class="panel timeline" aria-labelledby="events-heading">
+      <div class="heading">
+        <h2 id="events-heading">Board events</h2><button type="button" id="download" disabled>Download trace</button>
+      </div>
+      <p class="context-line muted">Select an earlier event to rewind to it.</p>
+      <p class="empty" id="events-empty">No events recorded at this boundary.</p>
+      <ol id="events"></ol>
+    </section>
+    <section class="panel snapshot" aria-labelledby="snapshot-heading">
+      <div class="heading"><h2 id="snapshot-heading">Context state</h2><span class="mono muted">Host debugger · read-only</span></div>
+      <dl class="mono">
+        <dt>Context</dt><dd id="identity"></dd>
+        <dt>Saved FP</dt><dd id="fp"></dd>
+        <dt>Result</dt><dd id="result"></dd>
+        <dt>Stack</dt><dd id="stack"></dd>
+        <dt>Frames</dt><dd id="frames"></dd>
+        <dt>Globals</dt><dd id="globals"></dd>
+      </dl>
+      <h3 class="context-line">Memory <span class="mono muted">· bank 0, first 64 bytes</span></h3>
+      <pre id="memory" class="muted"></pre>
+    </section>
+  </div>
+</main>
+<script>
+const commands = new Map([
+  ['event', 'Next event'], ['irq', 'Run to IRQ'], ['run', 'Run to idle'],
+  ['isa', 'Step C1'], ['wasm', 'Step Wasm'], ['source', 'Step source'],
+  ['back', 'Back'], ['reset', 'Reset']
+]);
+
+function parseCommand(input) {
+  const text = input.trim().toLowerCase().replace(/\s+/g, ' ');
+  for (const [mode, name] of commands) {
+    if (text === mode || text === name.toLowerCase()) return mode;
+  }
+  return null;
+}
+
+async function post(payload) {
+  const response = await fetch('/api', {
+    method: 'POST', mode: 'same-origin', cache: 'no-store', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'X-C1': '1' }, body: JSON.stringify(payload)
+  });
+  const data = await response.json().catch(() => {
+    throw new Error(`Expected JSON from /api (HTTP ${response.status}). Open First Boot through the C1 Lab server.`);
+  });
+  if (!response.ok) throw Object.assign(new Error(data?.error || `Request failed (HTTP ${response.status}).`), {
+    stale: response.status === 409
+  });
+  return data;
+}
+
+function createBoot(request, changed = () => {}) {
+  let id = null, images = null, state = null, selection = '', busy = false, error = '';
+  const points = new Map();
+  const context = key => state?.contexts.find(item => item.key === key);
+  const isBreakpoint = (key, pc) => points.get(key)?.has(pc) ?? false;
+
+  async function transact(operation) {
+    busy = true;
+    error = '';
+    changed();
+    try {
+      await operation();
+    } catch (failure) {
+      // Even a lost or rejected reply can leave the server further along than this page.
+      id = images = state = null;
+      error = `${failure.stale ? 'Board session is out of date. ' : ''}${failure.message} Load a fresh board to continue.`;
+    } finally {
+      busy = false;
+      changed();
+    }
+  }
+
+  function canStep(mode, target) {
+    if (!state || busy) return false;
+    if (mode === 'reset') return true;
+    if (mode === 'back') return state.boundary > 0;
+    if (mode === 'seek') return Number.isSafeInteger(target) && target >= 0 && target < state.boundary
+      && state.events.some(event => event.boundary === target);
+    return commands.has(mode) && !state.done;
+  }
+
+  return {
+    get state() { return state; }, get images() { return images; },
+    get busy() { return busy; }, get error() { return error; },
+    get selection() { return selection; },
+    get context() { return context(selection || state?.active); },
+    canStep, isBreakpoint,
+    inspect(key) {
+      if (key && !context(key)) return;
+      selection = key;
+      changed();
+    },
+    toggleBreakpoint(key, pc) {
+      if (!context(key) || !Number.isSafeInteger(pc) || pc < 0 || busy) return;
+      if (!points.has(key)) points.set(key, new Set());
+      if (isBreakpoint(key, pc)) points.get(key).delete(pc);
+      else points.get(key).add(pc);
+      changed();
+    },
+    open() {
+      if (busy) return;
+      return transact(async () => {
+        ({ id, images, state } = await request({ action: 'boot' }));
+        selection = '';
+        points.clear();
+      });
+    },
+    step(mode, target) {
+      if (!canStep(mode, target)) return;
+      const breakpoints = [...points].flatMap(([context, pcs]) => [...pcs].map(pc => ({ context, pc })));
+      const payload = { action: 'bootstep', id, revision: state.revision, mode, breakpoints };
+      if (mode === 'seek') payload.target = target;
+      return transact(async () => { state = await request(payload); });
+    }
+  };
+}
+
+const hex = value => value == null ? '—' : `0x${value.toString(16)}`;
+const upperFirst = text => text.charAt(0).toUpperCase() + text.slice(1);
+const readable = text => text.replaceAll('_', ' ').replaceAll('-', ' ');
+const findWord = (image, pc) => pc == null ? null : image?.isa.find(row => row.pc === pc);
+
+function mappedLocation(image, pc) {
+  const word = findWord(image, pc);
+  if (!word) return null;
+  const op = Number.isInteger(word.op) && image.wasm[word.op] ? word.op : null;
+  const line = op == null ? null : image.wasm[op].line;
+  return { pc, op, line: line > 0 ? line : null };
+}
+
+const stopDescriptions = new Map([
+  ['ready', 'Choose Next event to follow the boot sequence.'],
+  ['isa', 'Paused at a C1 instruction boundary.'],
+  ['wasm', 'Paused after a WebAssembly step.'],
+  ['source', 'Paused after a source step.'],
+  ['step', 'Paused at the next execution boundary.'],
+  ['breakpoint', 'Paused before the marked C1 instruction in the active context.'],
+  ['rewound', 'Replayed to an earlier execution boundary.'],
+  ['seek', 'Replayed to the selected event boundary.'],
+  ['reset', 'Returned to the initial board state.']
+]);
+
+function stopExplanation(state) {
+  const event = state.events.at(-1);
+  if (event?.boundary === state.boundary) return event.text;
+  return stopDescriptions.get(state.stop) || (state.done
+    ? 'Execution ended. Rewind or reset to explore again.' : 'Paused at a board boundary.');
+}
+
+function taskCaption(task) {
+  const value = task.result != null ? `result ${task.result}` : hex(task.pc);
+  return `${task.status} · ${value}`;
+}
+
+function eventWord(event, contexts, images) {
+  if (event.kind === 'irq') return 'before fetch';
+  if (event.kind === 'fault') return 'fault';
+  const task = contexts.find(t => t.key === event.context);
+  return findWord(images[task?.image], event.pc)?.text || readable(event.kind);
+}
+
+function mount() {
+  const $ = id => document.getElementById(id);
+  const set = (id, value) => { $(id).textContent = value; };
+  const el = (tag, text, className) => {
+    const node = document.createElement(tag);
+    if (text != null) node.textContent = text;
+    if (className) node.className = className;
+    return node;
+  };
+  const controls = [...document.querySelectorAll('[data-mode]')];
+  const model = createBoot(post, render);
+  let renderedState, renderedKey, busyEvents, listing = {};
+
+  function showHelp(level, row, image) {
+    const help = $(`${level}-help`);
+    const hint = level === 'isa' ? 'Click or press Enter on a C1 word to toggle a breakpoint for this context.'
+      : 'Focus or hover a Wasm operation to see what it does.';
+    const doc = row?.doc == null ? null : image.docs?.[row.doc];
+    if (!doc) {
+      help.textContent = hint;
+      return;
+    }
+    help.replaceChildren(el('strong', doc.summary));
+    if (doc.stack) help.append(el('div', doc.stack, 'mono'));
+    if (doc.note) help.append(el('div', doc.note));
+  }
+
+  function renderListing(level, rows, image, here, last, key) {
+    const list = $(`${level}-list`);
+    const cursor = { source: 'line', wasm: 'op', isa: 'pc' }[level];
+    const nodes = [];
+    let selected = null, lastRow = null;
+    if (level !== 'source') showHelp(level, null, image);
+    if (rows.length === 0) list.replaceChildren(el('p', 'No listing available.', 'empty'));
+    else list.replaceChildren(...rows.map(({ value, location, text, row }) => {
+      const node = el(level === 'isa' ? 'button' : 'div', null, 'listing-row');
+      if (level === 'isa') node.type = 'button';
+      else if (level === 'wasm') node.setAttribute('role', 'group');
+      const address = el('span', location, 'location');
+      node.append(address, el('span', text));
+      if (value === here?.[cursor]) {
+        node.classList.add('next');
+        node.setAttribute('aria-current', 'true');
+        selected = node;
+      }
+      if (value === last?.[cursor]) {
+        node.classList.add('last');
+        lastRow = node;
+      }
+      if (level !== 'source') {
+        node.tabIndex = -1;
+        node.setAttribute('aria-label', `${location}: ${text}`);
+        const show = () => showHelp(level, row, image);
+        node.setAttribute('aria-describedby', `${level}-help`);
+        node.addEventListener('mouseenter', show);
+        node.addEventListener('focus', () => {
+          const prior = list.querySelector('[tabindex="0"]');
+          if (prior && prior !== node) prior.tabIndex = -1;
+          node.tabIndex = 0;
+          show();
+        });
+        node.addEventListener('keydown', event => {
+          const next = event.key === 'ArrowDown' ? node.nextElementSibling
+            : event.key === 'ArrowUp' ? node.previousElementSibling : null;
+          if (next) { event.preventDefault(); next.focus(); }
+        });
+      }
+      if (level === 'isa') {
+        node.title = 'Toggle breakpoint for this context';
+        node.addEventListener('click', () => model.toggleBreakpoint(key, value));
+        nodes.push({ node, address, value, location });
+      }
+      return node;
+    }));
+    if (level === 'isa') listing = { key, nodes };
+    const focus = selected || lastRow || list.querySelector('.listing-row');
+    if (focus && level !== 'source') focus.tabIndex = 0;
+    // Keep the selected word visible without scrolling the whole side pane.
+    const anchor = selected || lastRow;
+    list.scrollTop = anchor ? Math.max(0, anchor.offsetTop - list.clientHeight / 3) : 0;
+  }
+
+  function renderCode(state, context) {
+    const image = model.images[context.image];
+    set('context-line', `${context.label} · ${context.status} · ${context.key === state.active
+      ? 'active CPU' : 'inspection only; CPU unchanged'} · ${context.pc == null ? 'no saved PC' : `PC ${hex(context.pc)}`}`);
+    const here = mappedLocation(image, context.pc);
+    const last = state.last?.context === context.key ? mappedLocation(image, state.last.pc) : null;
+    const native = context.image === 'idle';
+    $('source-pane').hidden = $('wasm-pane').hidden = native;
+    $('listings').classList.toggle('native', native);
+    if (!native) {
+      const lines = image.source ? image.source.replace(/\n$/, '').split('\n') : [];
+      renderListing('source', lines.map((text, i) => ({ value: i + 1, location: `${i + 1}`, text })), image, here, last);
+      const wasm = image.wasm.map((row, i) => ({ value: i, location: hex(row.offset), text: row.text, row }));
+      renderListing('wasm', wasm, image, here, last);
+    }
+    const isa = image.isa.map(row => ({ value: row.pc, location: hex(row.pc), text: row.text, row }));
+    renderListing('isa', isa, image, here, last, context.key);
+    renderContext(context);
+  }
+
+  function renderContext(context) {
+    set('identity', `${context.id} · domain ${context.domain}`);
+    set('fp', hex(context.fp));
+    set('result', context.result ?? '—');
+    set('stack', context.stack.length ? `${context.stack.join(', ')}  (top at right)` : '—');
+    set('frames', context.frames.map(frame =>
+      `fn ${frame.function} · PC ${hex(frame.pc)} · FP ${hex(frame.fp)}`).join('\n') || '—');
+    set('globals', context.globals.map((value, i) => `${i}: ${value}`).join('\n') || '—');
+    const bytes = context.memory.match(/[\da-f]{2}/gi) || [];
+    const lines = [];
+    for (let i = 0; i < bytes.length; i += 8) {
+      lines.push(`${i.toString(16).padStart(4, '0')}  ${bytes.slice(i, i + 8).join(' ')}`);
+    }
+    set('memory', lines.join('\n') || 'No memory preview.');
+  }
+
+  function renderEvents(state) {
+    const list = $('events');
+    const tail = list.scrollHeight - list.clientHeight - list.scrollTop < 12;
+    const scroll = list.scrollTop;
+    list.replaceChildren(...state.events.map(event => {
+      const entry = el('li');
+      const prior = event.boundary < state.boundary;
+      const row = el(prior ? 'button' : 'div', null, 'event');
+      if (prior) {
+        row.type = 'button';
+        row.disabled = !model.canStep('seek', event.boundary);
+        row.addEventListener('click', () => model.step('seek', event.boundary));
+      } else if (event.boundary === state.boundary) row.setAttribute('aria-current', 'true');
+      const word = eventWord(event, state.contexts, model.images);
+      row.append(el('span', `#${event.boundary} · tick ${event.tick} · ${word}`, 'event-meta mono'));
+      row.append(el('span', event.text));
+      entry.append(row);
+      return entry;
+    }));
+    list.scrollTop = tail ? list.scrollHeight : scroll;
+    $('events-empty').hidden = state.events.length > 0;
+  }
+
+  function renderRoster(state, selection) {
+    const roster = $('roster');
+    if (state !== renderedState) {
+      roster.replaceChildren(...state.contexts.map(task => {
+        const button = el('button', task.label);
+        button.type = 'button';
+        button.dataset.key = task.key;
+        button.append(el('small', taskCaption(task)));
+        if (task.key === state.active) button.setAttribute('aria-current', 'true');
+        button.addEventListener('click', () => model.inspect(model.selection === task.key ? '' : task.key));
+        return button;
+      }));
+    }
+    for (const button of roster.children) {
+      const pinned = selection === button.dataset.key;
+      button.setAttribute('aria-pressed', String(pinned));
+      button.title = pinned ? 'Follow the active CPU again' : 'Pin this context for inspection. Execution stays on the active CPU.';
+    }
+  }
+
+  function describeStop(state) {
+    const active = state.contexts.find(item => item.key === state.active);
+    const last = state.last;
+    const word = findWord(model.images[active.image], active.pc);
+    const at = (holder, pc) => `${holder?.label ?? 'CPU'}${pc == null ? '' : ` · ${hex(pc)}`}`;
+    set('next', state.done || active.pc == null ? '—' : `${at(active, active.pc)}${word ? ` · ${word.text}` : ''}`);
+    const previous = state.contexts.find(item => item.key === last?.context);
+    set('last-label', last && last.pc == null ? 'Last action (no instruction retired)' : 'Last executed');
+    set('last', last ? `${at(previous, last.pc)} · ${last.text}` : '—');
+    set('boundary', state.boundary);
+    set('tick', state.tick);
+    set('interrupts', state.interrupts);
+    set('ie', state.ie ? 'enabled' : 'masked');
+    set('ia', state.ia ? 'yes' : 'no');
+    const timer = state.events.findLast(event => event.kind === 'timer');
+    set('timer-note', timer ? `Last timer change · ${timer.text}` : 'No timer change recorded yet.');
+    const stop = state.stop === 'irq' ? 'IRQ accepted' : upperFirst(readable(state.stop));
+    set('stop-title', state.stop === 'idle' ? 'Idle · both applications released' : `${stop} · ${active.label} on CPU`);
+    set('stop-detail', stopExplanation(state));
+  }
+
+  function render() {
+    const { state, context, selection, busy, error } = model;
+    for (const button of controls) button.disabled = !model.canStep(button.dataset.mode);
+    $('command-submit').disabled = !state || busy;
+    $('reload').hidden = !error;
+    $('reload').disabled = busy;
+    $('error').hidden = !error;
+    set('error', error);
+    set('activity', state && busy ? 'Advancing board…' : '');
+    $('cpu-state').hidden = $('workspace').hidden = !state;
+    $('download').disabled = !state?.events.length || busy;
+    if (!state) {
+      renderedState = renderedKey = null;
+      set('stop-title', busy ? 'Loading First Boot…' : 'No board loaded');
+      set('stop-detail', '');
+      return;
+    }
+    if (state !== renderedState) {
+      describeStop(state);
+      $('inspect').replaceChildren(...[['', 'Follow active CPU'], ...state.contexts.map(item =>
+        [item.key, `${item.label}${item.key === state.active ? ' · active' : ''}`])].map(([key, label]) => {
+        const option = el('option', label);
+        option.value = key;
+        return option;
+      }));
+    }
+    if (state !== renderedState || busyEvents !== busy) renderEvents(state);
+    renderRoster(state, selection);
+    $('inspect').value = selection;
+    if (state !== renderedState || context.key !== renderedKey) renderCode(state, context);
+    for (const { node, address, value, location } of listing.nodes) {
+      const marked = model.isBreakpoint(listing.key, value);
+      node.setAttribute('aria-pressed', String(marked));
+      node.setAttribute('aria-disabled', String(busy));
+      address.textContent = `${marked ? '●' : ' '} ${location}`;
+    }
+    renderedState = state;
+    renderedKey = context.key;
+    busyEvents = busy;
+  }
+
+  for (const button of controls) button.addEventListener('click', () => {
+    set('command-note', '');
+    model.step(button.dataset.mode);
+  });
+  $('inspect').addEventListener('change', event => model.inspect(event.target.value));
+  $('reload').addEventListener('click', () => model.open());
+  for (const [mode, label] of commands) {
+    const option = el('option', label);
+    option.value = mode;
+    $('commands').append(option);
+  }
+  $('command').addEventListener('submit', event => {
+    event.preventDefault();
+    const input = $('command-input');
+    const mode = parseCommand(input.value);
+    if (!mode) set('command-note', `Commands: ${[...commands.keys()].join(', ')}.`);
+    else if (!model.canStep(mode)) set('command-note', 'That command is unavailable at this stop.');
+    else {
+      set('command-note', '');
+      input.value = '';
+      model.step(mode);
+    }
+  });
+  $('download').addEventListener('click', () => {
+    const { boundary, tick, stop, events } = model.state;
+    const blob = new Blob([JSON.stringify({ boundary, tick, stop, events }, null, 2), '\n'], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const link = el('a');
+    link.href = url;
+    link.download = 'c1-first-boot-trace.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+  model.open();
+}
+if (typeof document !== 'undefined') mount();
+</script>
+</body>
+</html>

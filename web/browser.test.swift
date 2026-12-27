@@ -39,7 +39,7 @@ for (const kind of ['source', 'wasm', 'isa']) {
 assert($('inject') && $('timer') && $('back'), 'visible interrupt and history controls');
 assert(!$('inject').closest('details'), 'IRQ controls are not hidden in a disclosure');
 assert($('system')?.tagName === 'SELECT' && !$('system').closest('details'), 'system preset is a visible selector');
-assert([...$('system').options].map(option => option.value).join(',') === ',domain,denied,authority,lifecycle,probe' && $('system').value === '', 'closed set of presets, off by default');
+assert([...$('system').options].map(option => option.value).join(',') === ',dispatch,domain,denied,authority,lifecycle,probe' && $('system').value === '', 'closed set of presets, off by default');
 
 const injection = '<img id="not-an-image" src="x">';
 const wasm = Array.from({ length: 80 }, (_, i) => ({ function: 0, offset: i + 30, text: injection, line: i + 1 }));
@@ -225,7 +225,10 @@ const choose = (id, value) => {
     $(id).value = value;
     $(id).dispatchEvent(new Event('change'));
 };
+choose('examples', 'watInterrupt');
+assert($('timer').value === '4' && $('system').value === 'dispatch' && $('run-irq').disabled, 'interrupt lesson primes the timer but waits for Compile');
 choose('examples', 'watAuthority');
+assert($('timer').value === '0', 'leaving the interrupt lesson restores the previous timer');
 assert($('system').value === 'authority' && $('source').value.includes('auth_grant'), 'grant lesson supplies a peer');
 choose('examples', 'watLifecycle');
 assert($('system').value === 'lifecycle' && $('args').value === '$target, $context', 'lifecycle lesson uses scoped handles');
@@ -269,7 +272,15 @@ await turn();
 assert($('system-status').textContent.includes('not created') && !$('system-status').textContent.includes(domain) && $('verify').disabled, 'Reset refreshes child state and keeps Verify disabled');
 choose('language', 'rust');
 assert($('system').value === 'domain' && $('args').value === '$launch', 'switching language restores the same draft and preset');
+choose('examples', 'watPrivateMemory');
+const parent = await compileSystem('dispatch');
+replies.push({ ...parent, stop: 'done', results: ['7'], system: { ...parent.system, domain,
+    childState: 'terminated', active: 'parent', childResult: '42' } });
+$('run').click();
+await turn();
+assert(!$('child-result').hidden && $('child-result').textContent.includes('42') && $('details').textContent.includes('Parent result'), 'child observation stays separate from the parent return');
 choose('examples', 'rustLoop');
+assert($('child-result').hidden, 'changing lessons clears the child result');
 assert($('system').value === '' && $('args').value === '8', 'ordinary example resets authority and args');
 choose('examples', 'watMemory');
 // Leave the mocked machine visible for optional local layout snapshots.

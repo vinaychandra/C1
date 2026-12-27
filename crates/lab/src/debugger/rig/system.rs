@@ -10,6 +10,12 @@ static CHILD: LazyLock<Image> = LazyLock::new(|| image(&[0x16000000]));
 pub(super) enum SystemState {
     /// No approved resources or management powers; useful for observing refusals.
     Probe,
+    /// Only the lab scheduler can look up the approved child's root context.
+    Dispatch {
+        launch: LaunchId,
+        parent: ContextId,
+        child: Option<(u64, ContextId)>,
+    },
     /// A single approved launch, optionally with an unstarted delegation recipient.
     Launch {
         profile: SystemProfile,
@@ -26,19 +32,82 @@ pub(super) enum SystemState {
     },
 }
 
+impl Rig<'_> {
+    /// A scheduled child's IRQ suspension is not another launch opportunity.
+    pub(in crate::debugger) fn pending_child(&self) -> Option<ContextId> {
+        let SystemState::Dispatch {
+            parent,
+            child: Some((_, root)),
+            ..
+        } = self.system.as_ref()?
+        else {
+            return None;
+        };
+        (self.worker == *parent && self.machine.contexts.state(*root) == Some(State::Suspended))
+            .then_some(*root)
+    }
+
+    /// Give pending IRQs priority. Otherwise use the checked scheduling service at
+    /// a distinct host boundary, without consuming a guest instruction or timer tick.
+    pub(in crate::debugger) fn dispatch_child(&mut self) -> Result<bool> {
+        let Some(root) = self.pending_child() else {
+            return Ok(false);
+        };
+        if self.active_irq() || (self.machine.devices.ie() && self.machine.devices.wait_ready()) {
+            return Ok(false);
+        }
+        ensure!(
+            matches!(self.machine.contexts.switch(0, root), Transition::Transferred { from, to } if from == self.worker && to == root),
+            "Child dispatch refused"
+        );
+        self.worker = root;
+        self.event("child scheduled", None);
+        Ok(true)
+    }
+}
+
 impl SystemState {
     /// Bind only handles admitted by the preset and keep bootstrap IRQ setup separate.
-    pub(super) fn prepare(
+    pub(super) fn prepare<'a>(
         profile: SystemProfile,
-        machine: &mut Machine<'_>,
+        machine: &mut Machine<'a>,
         worker: DomainId,
         bootstrap: Permission,
-        handles: &[(usize, Handle)],
-        args: &mut [u64],
+        parent: ContextId,
+        image: &'a Image,
+        config: Config,
     ) -> Result<Self> {
         let mut grants = vec![bootstrap];
         let fixture = match profile {
             SystemProfile::Probe => Self::Probe,
+            SystemProfile::Dispatch => {
+                let launch = machine
+                    .approve_domain_launch(
+                        [],
+                        ContextSpec::worker(4, 4, 4, config.features),
+                        Some(parent),
+                        image,
+                        "child",
+                        &[],
+                        config,
+                    )
+                    .map_err(anyhow::Error::msg)?;
+                grants.push(Permission {
+                    power: Power::CreateDomain,
+                    scope: Scope::Launch(launch),
+                });
+                // The future domain has no ID at boot. Only the trusted lab hook below
+                // can exercise scheduling; the guest ABI exposes creation alone.
+                grants.push(Permission {
+                    power: Power::Schedule,
+                    scope: Scope::AllDomains,
+                });
+                Self::Dispatch {
+                    launch,
+                    parent,
+                    child: None,
+                }
+            }
             SystemProfile::Lifecycle => {
                 let target = machine
                     .contexts
@@ -112,22 +181,44 @@ impl SystemState {
             .contexts
             .provision_authority(worker, grants.iter().copied(), grants.iter().copied())
             .map_err(|e| anyhow!("worker authority: {e:?}"))?;
+        Ok(fixture)
+    }
+
+    /// Resolve protected IDs after launch approval, never from the program's data.
+    pub(super) fn bind_handles(&self, handles: &[(usize, Handle)], args: &mut [u64]) -> Result<()> {
         for &(slot, handle) in handles {
             *args
                 .get_mut(slot)
-                .ok_or_else(|| anyhow!("missing handle argument"))? = match (&fixture, handle) {
-                (Self::Launch { launch, .. }, Handle::Launch) => launch.raw(),
+                .ok_or_else(|| anyhow!("missing handle argument"))? = match (self, handle) {
+                (Self::Launch { launch, .. } | Self::Dispatch { launch, .. }, Handle::Launch) => {
+                    launch.raw()
+                }
                 (Self::Launch { peer: Some(id), .. }, Handle::Peer) => id.raw(),
                 (Self::Lifecycle { target, .. }, Handle::Target) => target.raw(),
                 (Self::Lifecycle { context, .. }, Handle::Context) => context.raw(),
                 _ => anyhow::bail!("handle not provisioned for this exercise"),
             };
         }
-        Ok(fixture)
+        Ok(())
+    }
+
+    /// A root return must transfer to the parent named in the launch, not an unrelated worker.
+    pub(super) fn is_child_exit(&self, from: ContextId, to: ContextId) -> bool {
+        matches!(self, Self::Dispatch { parent, child: Some((_, root)), .. } if (*root, *parent) == (from, to))
     }
 
     /// Observe the committed result before a DROP or debugger edit can change it.
     pub(super) fn observe(&mut self, machine: &Machine<'_>, worker: ContextId, word: u32) {
+        if let Self::Dispatch { child, parent, .. } = self {
+            if worker == *parent
+                && word == 0xe0300001
+                && let Some([.., id, 0]) = machine.cpu(worker).map(|c| c.stack.as_slice())
+                && let Some(root) = machine.created_domain_root(*id)
+            {
+                *child = Some((*id, root));
+            }
+            return;
+        }
         let Self::Launch {
             child,
             granted,
@@ -151,8 +242,29 @@ impl SystemState {
     }
 
     /// Distinguish a terminated resident from a released context using the live context service.
-    pub(super) fn snapshot(&self, machine: &Machine<'_>) -> Value {
+    pub(super) fn snapshot(&self, machine: &Machine<'_>, worker: ContextId) -> Value {
         match self {
+            Self::Dispatch {
+                launch,
+                parent,
+                child,
+            } => {
+                let state = child
+                    .and_then(|(_, id)| machine.contexts.state(id))
+                    .map(|s| match s {
+                        State::Suspended => "suspended",
+                        State::Running => "running",
+                        State::Terminated => "terminated",
+                    });
+                let result = child
+                    .and_then(|(_, id)| machine.cpu(id))
+                    .and_then(|cpu| cpu.result.as_ref()?.first())
+                    .map(|bits| crate::program::display(Ty::I32, *bits));
+                json!({"profile":SystemProfile::Dispatch, "launch":launch.raw().to_string(),
+                    "domain":child.map(|(id, _)| id.to_string()), "childState":state, "childResult":result,
+                    "active":if worker == *parent { "parent" } else { "child" },
+                    "parentPc":machine.cpu(*parent).map(|cpu| cpu.pc)})
+            }
             Self::Probe => json!({"profile": SystemProfile::Probe}),
             Self::Launch {
                 profile,

@@ -7,6 +7,7 @@
 
 use super::{Debugger, Mode};
 use anyhow::{Context, Result, bail, ensure};
+use c1_platform::contexts::ContextId;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -135,8 +136,8 @@ pub(super) struct Trace {
     pub(super) boundaries: u64,
     /// Completed worker instructions or transitions counted by their starting byte PC.
     pub(super) counts: BTreeMap<u64, u64>,
-    /// Non-default debug page states indexed by memory and page coordinate.
-    pages: BTreeMap<(usize, u64), u8>,
+    /// Each worker has its own memory banks, even when both run the same image.
+    pages: BTreeMap<(ContextId, usize, u64), u8>,
     /// Ordered inputs paired with the boundary count at which they were applied.
     changes: Vec<(u64, Change)>,
 }
@@ -184,9 +185,9 @@ impl Debugger<'_> {
                     .debug_page(rig.worker, index, offset, value)
                     .map_err(anyhow::Error::msg)?;
                 if value == 3 {
-                    self.trace.pages.remove(&(index, offset));
+                    self.trace.pages.remove(&(rig.worker, index, offset));
                 } else {
-                    self.trace.pages.insert((index, offset), value);
+                    self.trace.pages.insert((rig.worker, index, offset), value);
                 }
                 self.edited = true;
             }
@@ -287,7 +288,8 @@ impl Debugger<'_> {
             self.trace
                 .pages
                 .iter()
-                .map(|(&(index, page), rights)| json!({"index":index,"page":page,"rights":rights}))
+                .filter(|((worker, ..), _)| *worker == self.cpu.0.worker)
+                .map(|(&(_, index, page), rights)| json!({"index":index,"page":page,"rights":rights}))
                 .collect(),
         );
         state

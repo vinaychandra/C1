@@ -32,11 +32,16 @@ Normal translation rejects imports. The host can choose one of three alternative
 Run these commands from the repository root. Replace `run` immediately after
 `--` with `disasm` to see the instructions. `verify` is for the normal path only.
 
-**System imports.** A platform can call `translate_with_system_imports` with
-an explicit list of permitted names in module `c1`. Every declaration must
-match, even if unused. A direct call becomes a checked C1 request. The
-translator rejects re-exporting the import, taking its reference or tail-calling
-it. These modules cannot use a start function or indirect calls.
+**System imports.** The allowlist admits exact names and signatures in module `c1`. Checked
+requests lower to checked C1 operations; four privileged runtime imports are
+separate: `context_switch(i64) -> i32`, `irq_schedule() -> i32`,
+`device_write32(i64, i64, i32) -> i32` and `device_write64(i64, i64, i64) -> i32`.
+Each emits one fixed direct word and retains its status result. The guest cannot
+supply an opcode. The [First Boot demo](../../os/first-boot/README.md) uses
+these imports; the browser's checked-request presets do not admit them.
+All declarations must match, even if unused. The translator rejects re-exporting
+the import, taking its reference or tail-calling it. These modules cannot use a
+start function or indirect calls.
 
 ```sh
 cargo run --locked -p c1-lab -- run --system domain examples/domain.wat run '$launch'

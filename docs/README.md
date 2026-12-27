@@ -1,5 +1,7 @@
 # How C1 Lab runs a program
 
+For the plan from First Boot to hardware, see the [C1 roadmap](roadmap.md).
+
 Start with [Why C1?](https://vinaychandra.dev/C1/why-c1.html) for the idea behind the processor. Then open
 [Inside C1](https://vinaychandra.dev/C1/book.html) for a tour of the machine. This guide uses the second
 book’s branch example to help you find your way through the Rust code.

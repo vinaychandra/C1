@@ -1,10 +1,11 @@
-//! Loopback-only HTTP transport for one live debugger session.
+//! Loopback-only transport for the program editor and an independent system board.
 //!
 //! `serve` decodes guarded JSON requests, compiles a replacement session or
 //! dispatches an action against the current one, then replies with fresh state.
 //! Compilation IDs distinguish sessions; monotonic revisions distinguish pauses
 //! even when execution returns to the same PC. Stale requests receive HTTP 409.
 
+use crate::first_boot::{Images, Monitor};
 use anyhow::{Result, anyhow, bail, ensure};
 use c1_lab::{Control, Debugger, Mode, Program, Settings, SystemProfile, verify_configured};
 use serde::Deserialize;
@@ -16,6 +17,15 @@ use tiny_http::{Header, Method, Request, Response, Server};
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 enum Action {
+    /// Start the fixed, bundled OS without replacing the editor's live CPU.
+    Boot,
+    /// Only the exact pause in the system debugger can be advanced.
+    BootStep {
+        id: String,
+        revision: String,
+        #[serde(flatten)]
+        command: crate::first_boot::Command,
+    },
     /// Read the checked signatures without replacing or stepping the session.
     Imports,
     /// Loading errors keep the old session. If the new program loads but machine setup fails,
@@ -149,10 +159,10 @@ fn header<'r>(req: &'r Request, name: &'static str) -> Option<&'r str> {
 }
 
 /// Require the bound loopback Host and guarded JSON POSTs, rejecting a mismatched Origin.
-/// A root GET returns the page; API bodies are capped at two million bytes.
+/// Only the two embedded pages accept GET; API bodies are capped at two million bytes.
 fn decode(req: &mut Request, addr: &str) -> Result<Option<Action>> {
     ensure!(header(req, "Host") == Some(addr), "Invalid host");
-    if req.method() == &Method::Get && req.url() == "/" {
+    if req.method() == &Method::Get && matches!(req.url(), "/" | "/boot") {
         return Ok(None);
     }
     ensure!(
@@ -182,7 +192,11 @@ fn reply(req: Request, result: Result<Option<Value>>) {
         Ok(None) => (
             200,
             "text/html; charset=utf-8",
-            include_str!("../../../web/index.html").to_owned(),
+            match req.url() {
+                "/boot" => include_str!("../../../web/boot.html"),
+                _ => include_str!("../../../web/index.html"),
+            }
+            .to_owned(),
         ),
         Ok(Some(value)) => (200, "application/json", value.to_string()),
         Err(e) => (
@@ -228,7 +242,7 @@ fn import_catalog() -> Value {
     )
 }
 
-/// A new successful compile replaces the only live session, including its CPU.
+/// Compiles and board launches each replace only their own kind of session.
 pub fn serve(port: u16) -> Result<()> {
     let server = Server::http((std::net::Ipv4Addr::LOCALHOST, port)).map_err(|e| anyhow!("{e}"))?;
     let addr = server.server_addr().to_string();
@@ -242,6 +256,9 @@ pub fn serve(port: u16) -> Result<()> {
     let server_id = u128::from_le_bytes(nonce);
     let mut current_id = String::new();
     let mut revision = Revision::default();
+    let images = std::cell::OnceCell::new();
+    let mut boot_revision = Revision::default();
+    let mut boot = None;
     for mut req in server.incoming_requests() {
         let action = match decode(&mut req, &addr) {
             Ok(Some(a)) => a,
@@ -251,7 +268,27 @@ pub fn serve(port: u16) -> Result<()> {
             }
         };
         let result = match action {
+            Action::Boot => (|| {
+                if images.get().is_none() {
+                    images.set(Images::build()?).ok();
+                }
+                let monitor = Monitor::new(images.get().unwrap())?;
+                let state = boot_revision.change(|| Ok(monitor.state()))?;
+                let id = format!("{server_id:032x}-boot-{}", boot_revision.0);
+                let reply = monitor.listing(&id, state);
+                boot = Some((id, monitor));
+                Ok(reply)
+            })(),
             Action::Imports => Ok(import_catalog()),
+            Action::BootStep {
+                id,
+                revision: expected,
+                command,
+            } => (|| {
+                let (current, monitor) = boot.as_mut().ok_or(StaleSession)?;
+                boot_revision.check(&id, current, Some(&expected))?;
+                boot_revision.change(|| monitor.advance(command))
+            })(),
             Action::Compile {
                 language,
                 source,
@@ -346,6 +383,8 @@ fn dispatch(
             let values = d.inspect(&access.target, access.index, access.offset)?;
             Ok(json!({"values": values}))
         }
-        Action::Imports | Action::Compile { .. } => unreachable!("handled before dispatch"),
+        Action::BootStep { .. } | Action::Boot | Action::Imports | Action::Compile { .. } => {
+            unreachable!("handled before dispatch")
+        }
     }
 }

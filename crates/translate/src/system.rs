@@ -107,6 +107,38 @@ const fn request(
     }
 }
 
+/// The four privileged runtime calls have fixed direct-word encodings.
+/// They are deliberately separate from the checked-request catalog below.
+const RUNTIME_IMPORTS: &[SystemImport] = {
+    use Ty::{I32, I64};
+    &[
+        SystemImport {
+            name: "context_switch",
+            word: 0xe0030000,
+            params: &[I64],
+            results: &[I32],
+        },
+        SystemImport {
+            name: "irq_schedule",
+            word: 0xe0310003,
+            params: &[],
+            results: &[I32],
+        },
+        SystemImport {
+            name: "device_write32",
+            word: 0xe0330006,
+            params: &[I64, I64, I32],
+            results: &[I32],
+        },
+        SystemImport {
+            name: "device_write64",
+            word: 0xe0330007,
+            params: &[I64, I64, I64],
+            results: &[I32],
+        },
+    ]
+};
+
 /// The same fixed signatures drive admission, translation and the debugger reference.
 pub const SYSTEM_IMPORTS: &[SystemImport] = {
     use Ty::{I32, I64};
@@ -200,6 +232,7 @@ pub(super) fn admit(
     };
     let abi = SYSTEM_IMPORTS
         .iter()
+        .chain(RUNTIME_IMPORTS.iter())
         .copied()
         .find(|abi| abi.name == import.name)
         .ok_or_else(|| anyhow::anyhow!("unknown system import {}", import.name))?;

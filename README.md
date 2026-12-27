@@ -7,6 +7,9 @@ the instructions the simulator actually runs.
 C1 is the current [Draft 2 instruction set](DRAFT2-ISA.md). The lab models instruction
 behavior, not hardware timing.
 
+The [C1 roadmap](docs/roadmap.md) describes the path from a small operating
+system to independent verification and hardware.
+
 **[New to C1?](https://vinaychandra.dev/C1/)** Start with
 [Why C1?](https://vinaychandra.dev/C1/why-c1.html). Mira wants to keep her
 survey private from the kernel and inspect a map app on her own laptop. Who
@@ -34,9 +37,26 @@ bytes as hex. Only Rust has source line information.
 To try your own Rust code, paste a top-level `pub fn run` and enter its arguments
 in order, separated by commas. The lab supplies `no_std` and a panic handler.
 
-Keep the server local. It holds one program at a time, so compiling in another
-tab replaces your session. The executable includes the web page. After changing
+Keep the server local. It holds one editor session and one First Boot board.
+Compiling in another editor tab replaces the program, not the board. After changing
 the UI or simulator, stop the server, rerun the Cargo command and reload the tab.
+
+## Boot two applications
+
+On macOS with the Rust target above, open the [First Boot debugger](http://127.0.0.1:7321/boot)
+from the lab. Choose **Run to IRQ**, then select **App A** to inspect its saved
+stack. The interrupt handler still has the CPU. Select **App A** again to follow
+the CPU, then use **Next event** to watch the handoff to B.
+
+For the same event trace in a terminal, run:
+
+```sh
+cargo run --locked -p c1-lab -- first-boot
+```
+
+Watch the timer interrupt A, the scheduler select B, and A resume at its saved
+address. The [scheduler](os/first-boot/scheduler.rs) and [IRQ handler](os/first-boot/interrupt.rs)
+run as C1 programs. See [First Boot](os/first-boot/README.md) for the trust boundary.
 
 ## Follow a call
 
@@ -71,6 +91,17 @@ Instructions, registers and saved return records stay read-only.
 
 ## Interrupt a running program
 
+Choose **WAT · interrupt a child**, click **Compile**, then **Run to IRQ**.
+The timer fires after four steps: two in the parent and two in the child.
+The child has pushed `6` and `7` but hasn’t multiplied them yet.
+
+Use C1 **Step into** to follow the handler on its own stack. C1 **Step out**
+restores the child at `i32.mul`, with both operands intact. **Run** finishes
+the multiplication (`42`) and resumes the parent. The parent gets the domain
+ID and creation status, not `42`.
+
+To choose the moment yourself, try **Rust · function call**:
+
 1. Pause inside `double`. Select **2 · External** and click **Inject IRQ**.
    The interrupt is pending. The worker hasn't moved.
 2. Choose C1 **Step into**. The C1 pane switches to the interrupt handler.
@@ -99,6 +130,27 @@ rejects the import before the worker can start.
 On macOS, **Rust · create a domain** makes the same request and returns just
 the domain ID, or zero on refusal. `$launch` names the lab's one-use plan.
 The simulated child has no management powers and never runs in this exercise.
+
+## Run a child domain
+
+Choose **WAT · private memory** and click **Compile**. The editor contains
+both programs. `run` is the parent, and `child` starts in a fresh instance.
+
+1. Open **Memory** and use C1 **Step into**. The parent writes `7` at address
+   zero. `domain.create` creates the child but leaves it suspended.
+2. Step again. The lab schedules the child. Address zero now holds `0`.
+   The child writes `42` (`2A` in hex) and reads it back.
+3. Run to the end. The debugger shows the child's `42` separately. The parent
+   still reads `7` from its own memory. Change `42` to `99` and try again.
+
+**Rust · create and run** shows the same handoff with a function call in the
+child. **WAT · one launch, two attempts** runs a loop in the child, then tries
+the same launch again. The parent gets `0` (success), then `1` (refused).
+
+The **Create & run** preset supplies the scheduler. Creating a domain doesn't
+grant access to its memory or turn its return value into a message to the parent.
+
+## More system examples
 
 The **Example** menu also sets up the resources each lesson needs:
 

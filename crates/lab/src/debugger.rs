@@ -51,15 +51,17 @@ pub enum Mode {
     Out,
     /// Continue until a breakpoint, terminal state, or boundary budget is reached.
     Run,
+    /// Like Run, but pause on the next accepted IRQ before the handler executes.
+    RunToIrq,
     /// Restore the original settings, including the compile-time timer. Discard edits and history.
     Reset,
 }
 
-/// Read-only view of the original worker, even while the handler owns the core.
+/// Read-only view of the selected parent or child, retained across interrupts.
 pub struct Worker<'p>(/** Machine retaining the worker during IRQ execution. */ rig::Rig<'p>);
 
 impl<'p> std::ops::Deref for Worker<'p> {
-    /// CPU view of the retained worker rather than the currently scheduled context.
+    /// Inspect the worker, not the IRQ handler that may have interrupted it.
     type Target = Cpu<'p>;
     /// Borrow the original worker without granting mutable machine access.
     fn deref(&self) -> &Self::Target {
@@ -106,8 +108,15 @@ impl<'p> Debugger<'p> {
             .memories
             .iter()
             .try_fold(0u64, |total, m| total.checked_add(m.min));
+        let instances = if program.system == Some(crate::SystemProfile::Dispatch) {
+            2
+        } else {
+            1
+        };
         ensure!(
-            pages.is_some_and(|n| n <= settings.memory_pages),
+            pages
+                .and_then(|n| n.checked_mul(instances))
+                .is_some_and(|n| n <= settings.memory_pages),
             "Module exceeds the configured memory budget"
         );
         let cpu = Worker(rig::Rig::new(program, settings.cpu(), settings.timer)?);
@@ -163,11 +172,13 @@ impl<'p> Debugger<'p> {
         if self.finished() {
             return;
         }
-        // Only Run honors a fresh stop here. Resume must execute the stopped word
+        // Both run modes honor a fresh stop here. Resume must execute the stopped word
         // once; the post-step check below still catches a branch back to itself.
         let started_in_irq = self.cpu.0.active_irq();
-        if mode == Mode::Run
+        let running = matches!(mode, Mode::Run | Mode::RunToIrq);
+        if running
             && !started_in_irq
+            && self.cpu.0.pending_child().is_none()
             && self.stop != "breakpoint"
             && breakpoints.contains(&self.cpu.pc)
         {
@@ -184,6 +195,26 @@ impl<'p> Debugger<'p> {
             let prev_pc = self.cpu.pc;
             let in_irq = self.cpu.0.active_irq();
             self.trace.boundaries += 1;
+            let worker = self.cpu.0.worker;
+            match self.cpu.0.dispatch_child() {
+                Ok(true) => {
+                    if breakpoints.contains(&self.cpu.pc) {
+                        self.stop = "breakpoint";
+                        return;
+                    }
+                    if !running {
+                        self.stop = "step";
+                        return;
+                    }
+                    continue;
+                }
+                Err(e) => {
+                    self.error = Some(e.to_string());
+                    self.stop = "fault";
+                    return;
+                }
+                Ok(false) => {}
+            }
             let event = self.cpu.0.tick();
             match event {
                 Ok(Step::Fault { fault, .. }) => {
@@ -192,7 +223,7 @@ impl<'p> Debugger<'p> {
                     return;
                 }
                 Ok(Step::Interrupt { .. }) => {
-                    if mode == Mode::Isa {
+                    if matches!(mode, Mode::Isa | Mode::RunToIrq) {
                         self.stop = "interrupt";
                         return;
                     }
@@ -203,7 +234,8 @@ impl<'p> Debugger<'p> {
                     // A Run started in the handler has not tested the worker PC yet.
                     if returned
                         && started_in_irq
-                        && mode == Mode::Run
+                        && running
+                        && self.cpu.0.pending_child().is_none()
                         && breakpoints.contains(&self.cpu.pc)
                     {
                         self.stop = "breakpoint";
@@ -235,8 +267,13 @@ impl<'p> Debugger<'p> {
                 self.stop = "done";
                 return;
             }
-            if breakpoints.contains(&self.cpu.pc) {
+            if self.cpu.0.pending_child().is_none() && breakpoints.contains(&self.cpu.pc) {
                 self.stop = "breakpoint";
+                return;
+            }
+            // Frame depths and source positions belong to one worker only.
+            if !running && (self.cpu.0.worker != worker || self.cpu.0.pending_child().is_some()) {
+                self.stop = "step";
                 return;
             }
             let (next_op, next_line) = self.position();
@@ -294,7 +331,7 @@ impl<'p> Debugger<'p> {
                 Mode::WasmOut => in_caller && mapped_op,
                 Mode::SourceOut => in_caller && mapped_source,
                 Mode::Over => in_caller || (self.cpu.depth == depth && source_boundary),
-                Mode::Run => false,
+                Mode::Run | Mode::RunToIrq => false,
                 Mode::Reset => unreachable!("reset is handled before execution"),
             };
             if stop {

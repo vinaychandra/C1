@@ -294,11 +294,12 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     translate_impl(bytes, target, &[])
 }
 
-/// Translate direct `c1` function imports explicitly approved by exact field name.
+/// Translate direct `c1` imports explicitly approved by exact field name.
 ///
-/// Names and Wasm signatures must match the fixed checked ABI; approval never
-/// chooses an opcode or grants runtime authority. The platform still checks each
-/// request. `domain_create(i64) -> i64` discards status (refusal returns null).
+/// Checked-request imports use the fixed §6.3 ABI. The four privileged runtime
+/// imports (`context_switch`, `irq_schedule`, `device_write32`, `device_write64`)
+/// use separate fixed direct-word encodings from §§6.2 and 6.4 and preserve their
+/// `i32` status result. Approval never chooses an opcode or grants runtime authority.
 /// Default translation continues to reject all imports.
 ///
 /// All checked forms in DRAFT2-ISA §6.3 use the effect's lower_snake_case name

@@ -10,7 +10,7 @@ function loadCore(html = fs.readFileSync(join(__dirname, 'index.html'), 'utf8'))
   const ctx = vm.createContext({ AbortSignal, setTimeout, clearTimeout });
   // Do not mount the DOM in the test runner. Parse the entire inline script.
   vm.runInContext(script, ctx);
-  return vm.runInContext('({ probeExample, examples, createDebugger, breakpointMap, compileInput, compileConfig, bitViews, localValue, describeFunction, memoryByte, liveInputs, editValue })', ctx);
+  return vm.runInContext('({ probeExample, examples, createDebugger, breakpointMap, compileInput, compileConfig, bitViews, localValue, describeFunction, memoryByte, liveInputs, editValue, describeSystem, describeChildResult, describeContextEvent })', ctx);
 }
 const plain = value => JSON.parse(JSON.stringify(value));
 
@@ -166,6 +166,28 @@ test('a run spanning multiple budgets refreshes the selected page at pause', asy
   assert.deepEqual(plain(model.view.page), { ...selection, values: ['BB'] });
 });
 
+test('dispatch does not carry paused data windows between parent and child', async () => {
+  const { model, requests } = harness(loadCore().createDebugger);
+  const compile = model.compile({ ...input, system: 'dispatch', args: ['$launch'] });
+  const snapshot = (active, revision) => ({ ...state('step'), revision, machine: { back: true }, system: { profile: 'dispatch', active } });
+  requests[0].resolve({ id: 'lab', state: snapshot('parent', '1') });
+  await compile;
+  const selection = { target: 'memory', index: 0, offset: 512 };
+  for (const [mode, active, revision] of [['isa', 'child', '2'], ['back', 'parent', '1']]) {
+    const inspect = model.inspect(selection);
+    requests.at(-1).resolve({ values: ['AA'] });
+    await inspect;
+    const count = requests.length;
+    const move = mode === 'back' ? model.control(mode) : model.step(mode);
+    requests.at(-1).resolve(snapshot(active, revision));
+    await nextTurn();
+    assert.equal(requests.length, count + 1, 'do not reopen a different instance’s memory at the old selection');
+    await move;
+    assert.equal(model.view.page, null);
+    assert.equal(model.view.state.system.active, active);
+  }
+});
+
 test('rejected writes leave paused state intact; lost edit replies invalidate it', async () => {
   const { model, requests } = harness(loadCore().createDebugger);
   const compiled = model.compile(input);
@@ -247,6 +269,23 @@ test('a compile response cannot silently replace or ignore the requested system 
     assert.equal(model.view.program, null);
     assert.match(model.view.error, /system preset/i);
   }
+});
+
+test('Run to IRQ keeps its stop condition across budgets and stops on entry', async () => {
+  const { model, requests, scheduled } = harness(loadCore().createDebugger);
+  const compile = model.compile(input);
+  requests[0].resolve(session());
+  await compile;
+  model.run('run_to_irq');
+  assert.equal(requests[1].payload.mode, 'run_to_irq');
+  requests[1].resolve(state('budget'));
+  await nextTurn();
+  scheduled.shift()();
+  assert.equal(requests[2].payload.mode, 'run_to_irq');
+  requests[2].resolve(state('interrupt'));
+  await nextTurn();
+  assert.equal(model.view.running, false);
+  assert.equal(scheduled.length, 0);
 });
 
 test('run continues on budget and pauses at a chunk boundary without dropping state', async () => {
@@ -395,8 +434,45 @@ test('compile sends only named system presets and preserves the launch token', (
   assert.throws(() => compileInput('wat', 'code', false, 'run', '$launch', 'all'), /system preset/i);
 });
 
+test('Create & run lessons load the exact source and dispatch preset', () => {
+  const { examples, compileInput } = loadCore();
+  const html = fs.readFileSync(join(__dirname, 'index.html'), 'utf8');
+  assert.ok(html.includes('<option value="dispatch">Create &amp; run</option>'), 'missing system preset');
+  for (const [key, file, label] of [
+    ['rustDispatch', 'dispatch.rs', 'Rust · create and run'],
+    ['watPrivateMemory', 'private-memory.wat', 'WAT · private memory'],
+    ['watDispatchOnce', 'dispatch-once.wat', 'WAT · one launch, two attempts'],
+  ]) {
+    assert.ok(html.includes(`<option value="${key}">${label}</option>`), label);
+    const { language, source, args, system } = examples[key];
+    assert.equal(source, fs.readFileSync(join(__dirname, '../examples', file), 'utf8'));
+    assert.equal(language, file.endsWith('.rs') ? 'rust' : 'wat');
+    assert.equal(system, 'dispatch');
+    assert.deepEqual(plain(compileInput(language, source, false, 'run', args, system).args), ['$launch']);
+  }
+});
+
+test('dispatch status identifies the active context and separates the debugger-only child result', () => {
+  const { describeSystem, describeChildResult } = loadCore();
+  const suspended = { profile: 'dispatch', launch: '17', domain: '1', childState: 'suspended', childResult: null, active: 'parent', parentPc: 24 };
+  assert.match(describeSystem(suspended), /Parent active.*Child 1 suspended/);
+  assert.match(describeSystem({ ...suspended, active: 'child', childState: 'running' }), /Child active.*Child 1 running/);
+  assert.equal(describeChildResult(suspended), '');
+  const resumed = { ...suspended, childState: 'terminated', childResult: '-42' };
+  assert.match(describeSystem(resumed), /Parent active.*Child 1 terminated/);
+  assert.match(describeChildResult(resumed), /Child result: -42.*not returned to the parent/);
+});
+
+test('dispatch events do not carry IRQ labels', () => {
+  const { describeContextEvent } = loadCore();
+  for (const kind of ['child created', 'child scheduled', 'parent resumed']) {
+    assert.equal(describeContextEvent({ tick: 1, pc: 32, kind }), `t1 · ${kind} · PC 0x20`);
+  }
+  assert.match(describeContextEvent({ tick: 2, pc: 32, kind: 'timer', source: 0 }), /IRQ 0/);
+});
+
 // Optional live check: C1_LAB_BIN=target/debug/c1-lab node --test web/client.test.cjs
-test('the bundled system examples run under both lab policies', {
+test('the bundled system examples run under their Lab policies', {
   skip: !process.env.C1_LAB_BIN,
 }, async t => {
   const { once } = require('node:events');
@@ -420,6 +496,33 @@ test('the bundled system examples run under both lab policies', {
   const served = await (await fetch(origin)).text();
   assert.equal(served === fs.readFileSync(join(__dirname, 'index.html'), 'utf8'), true, 'rebuild the binary after editing the UI');
   const { examples, compileInput, probeExample } = loadCore(served);
+  const timer = examples.watInterrupt;
+  assert.equal(timer?.timer, 4);
+  assert.equal(timer.source, fs.readFileSync(join(__dirname, '../examples/interrupt.wat'), 'utf8'));
+  const { id: irqId, isa: irqWords } = await post({ action: 'compile', config: { timer: timer.timer },
+    ...compileInput(timer.language, timer.source, false, 'run', timer.args, timer.system) });
+  const advance = (mode, breakpoints = []) => post({ action: 'step', id: irqId, mode, breakpoints });
+  const irq = await advance('run_to_irq');
+  assert.equal(irq.stop, 'interrupt');
+  assert.equal(irq.machine.source, 0);
+  assert.equal(irq.machine.irqSteps, 0);
+  assert.equal(irq.machine.ticks, 4);
+  assert.equal(irq.system.active, 'child');
+  assert.equal(irq.system.childState, 'suspended');
+  assert.equal(irqWords[irq.pc / 4].text, 'i32.mul');
+  assert.deepEqual(irq.stack.map(Number), [6, 7]);
+  const resume = await advance('isa_out');
+  assert.equal(resume.stop, 'return');
+  assert.equal(resume.pc, irq.pc);
+  assert.deepEqual(resume.stack, irq.stack);
+  const end = await advance('run_to_irq');
+  assert.equal(end.stop, 'done');
+  assert.equal(end.system.childResult, '42');
+  assert.deepEqual(end.results, [end.system.domain, '0']);
+  assert.equal(end.machine.returned, 1);
+  const reset = await advance('reset');
+  assert.equal((await advance('run_to_irq', [reset.pc])).stop, 'breakpoint');
+  assert.equal((await advance('run')).system.childResult, '42');
   const run = async sample => {
     const input = compileInput(sample.language, sample.source, false, 'run', sample.args, sample.system);
     const { id } = await post({ action: 'compile', ...input });
@@ -438,6 +541,52 @@ test('the bundled system examples run under both lab policies', {
   }
   const replay = await run(examples.watReplay);
   assert.deepEqual(replay.results, [replay.system.domain,'0','0','1']);
+  for (const [key, childResult, results] of [
+    ['rustDispatch', '42', done => [done.system.domain]],
+    ['watPrivateMemory', '42', () => ['7']],
+    ['watDispatchOnce', '21', () => ['0', '1']],
+  ]) {
+    const done = await run(examples[key]);
+    assert.equal(done.stop, 'done', key);
+    assert.equal(done.system.profile, 'dispatch', key);
+    assert.match(done.system.domain, /^[1-9]\d*$/, key);
+    assert.equal(done.system.active, 'parent', key);
+    assert.equal(done.system.childState, 'terminated', key);
+    assert.equal(done.system.childResult, childResult, key);
+    assert.deepEqual(done.results, results(done), key);
+    for (const kind of ['child created', 'child scheduled', 'parent resumed']) {
+      const events = done.machine.events.filter(event => event.kind === kind);
+      assert.equal(events.length, 1, `${key}: ${kind} occurs once`);
+      assert.equal(events[0].source ?? null, null, `${key}: ${kind} is not an IRQ`);
+    }
+  }
+  const privateMemory = examples.watPrivateMemory;
+  const { id: privateId, state: privateReady } = await post({ action: 'compile',
+    ...compileInput(privateMemory.language, privateMemory.source, false, 'run', privateMemory.args, privateMemory.system) });
+  const privateStep = previous => post({ action: 'step', id: privateId, mode: 'isa', revision: previous.revision });
+  let boundary = privateReady;
+  for (let i = 0; i < 64 && boundary.system.childState === null; i++) boundary = await privateStep(boundary);
+  assert.equal(boundary.system.active, 'parent');
+  assert.equal(boundary.system.childState, 'suspended');
+  assert.equal(boundary.system.childResult, null);
+  assert.match(boundary.memory, /00000000  07 /);
+  const child = await privateStep(boundary);
+  assert.equal(child.system.active, 'child');
+  assert.equal(child.system.childState, 'running');
+  assert.equal(child.system.parentPc, boundary.pc);
+  assert.equal(child.steps, boundary.steps, 'scheduling is its own boundary');
+  assert.match(child.memory, /00000000  00 /);
+  let returned = child, childWrote = false;
+  for (let i = 0; i < 64 && returned.system.active === 'child'; i++) {
+    childWrote ||= /00000000  2A /.test(returned.memory);
+    returned = await privateStep(returned);
+  }
+  assert.equal(childWrote, true);
+  assert.equal(returned.system.active, 'parent');
+  assert.equal(returned.system.childResult, '42');
+  assert.equal(returned.pc, boundary.pc);
+  assert.deepEqual(returned.stack, boundary.stack, 'child result never enters the parent stack');
+  assert.match(returned.memory, /00000000  07 /);
   for (const example of [examples.rustDomain, examples.watDomainDenied]) {
     const { language, source, args } = example;
     // A numeric argument checks import rejection, not rejection of $launch when off.

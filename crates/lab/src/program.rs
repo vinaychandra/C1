@@ -19,6 +19,8 @@ use std::fmt::Write;
 pub enum SystemProfile {
     /// Allow one approved launch of the lab's fixed child worker.
     Domain,
+    /// Schedule the new domain's exported `child` in an independent instance.
+    Dispatch,
     /// Keep the launch valid but withhold the worker's creation power.
     Denied,
     /// Admit the complete checked ABI without providing any management authority.
@@ -57,14 +59,18 @@ impl SystemProfile {
                 "auth_drop",
             ],
             Self::Lifecycle => vec!["domain_retire", "context_release"],
-            Self::Domain | Self::Denied => vec!["domain_create", "domain_create_checked"],
+            Self::Domain | Self::Denied | Self::Dispatch => {
+                vec!["domain_create", "domain_create_checked"]
+            }
         }
     }
 
     /// Reject handles outside their own exercise instead of substituting null.
     fn handle(self, name: &str) -> Result<Handle> {
         match (self, name) {
-            (Self::Domain | Self::Denied | Self::Authority, "$launch") => Ok(Handle::Launch),
+            (Self::Domain | Self::Denied | Self::Authority | Self::Dispatch, "$launch") => {
+                Ok(Handle::Launch)
+            }
             (Self::Authority, "$peer") => Ok(Handle::Peer),
             (Self::Lifecycle, "$target") => Ok(Handle::Target),
             (Self::Lifecycle, "$context") => Ok(Handle::Context),
@@ -291,6 +297,20 @@ impl Program {
             )
         })?;
         let sig = &image.functions[*index].sig;
+        if system == Some(SystemProfile::Dispatch) {
+            let child = image
+                .exports
+                .get("child")
+                .context("Create & run needs an exported child() -> i32")?;
+            let signature = &image.functions[*child].sig;
+            ensure!(
+                image.start.is_none()
+                    && child != index
+                    && signature.params.is_empty()
+                    && signature.results == [Ty::I32],
+                "Create & run needs a separate child() -> i32 and no start function"
+            );
+        }
         ensure!(
             args.len() == sig.params.len(),
             "{entry} expects {} arguments {:?}; got {}",
@@ -349,7 +369,14 @@ impl Program {
 
     /// Include erased Wasm operations; only native words receive a PC.
     pub fn listing(&self, id: &str, state: Value) -> Value {
-        let image = &self.image;
+        let mut listing = Self::image_listing(&self.image, &self.lines);
+        listing["id"] = json!(id);
+        listing["state"] = state;
+        listing
+    }
+
+    /// Use the same address map and help format for programs and system images.
+    pub fn image_listing(image: &Image, lines: &[u32]) -> Value {
         // A loop or large function can repeat the same explanation thousands of times.
         let mut docs = Vec::new();
         let mut ids = HashMap::<Help, usize>::new();
@@ -363,8 +390,9 @@ impl Program {
         let wasm = image
             .wasm
             .iter()
-            .zip(&self.lines)
-            .map(|(op, line)| {
+            .enumerate()
+            .map(|(index, op)| {
+                let line = lines.get(index).copied().unwrap_or_default();
                 json!({"function":op.function,"text":op.text,"offset":op.offset,"line":line,
                 "doc":doc(false, &op.text)})
             })
@@ -381,11 +409,11 @@ impl Program {
                     .functions
                     .partition_point(|f| f.entry <= pc)
                     .checked_sub(1);
-                json!({"pc":pc,"word":format!("{word:08X}"),"text":text,"op":image.origins[i],
+                json!({"pc":pc,"word":format!("{word:08X}"),"text":text,"op":image.origins.get(i).copied().flatten(),
                     "function":function,"inputs":c1_isa::numeric::arity(word),"doc":doc(true, &text)})
             })
             .collect::<Vec<_>>();
-        json!({"id":id,"wasm":wasm,"isa":isa,"docs":docs,"functions":image.functions,
-            "exports":image.exports,"state":state})
+        json!({"wasm":wasm,"isa":isa,"docs":docs,"functions":image.functions,
+            "exports":image.exports})
     }
 }

@@ -325,6 +325,94 @@ fn rejects_import_escape_paths_even_in_dead_code() {
     }
 }
 
+/// Runtime imports use fixed single-word encodings and preserve their status.
+#[test]
+fn allowlisted_runtime_imports_lower_to_exact_words_without_dropping_status() {
+    let cases = [
+        ("context_switch", "i64", "i32", 0xe0030000),
+        ("irq_schedule", "", "i32", 0xe0310003),
+        ("device_write32", "i64 i64 i32", "i32", 0xe0330006),
+        ("device_write64", "i64 i64 i64", "i32", 0xe0330007),
+    ];
+    for (name, params, results, word) in cases {
+        let args = params
+            .split_whitespace()
+            .map(|ty| format!("{ty}.const 0 "))
+            .collect::<String>();
+        let signature = if params.is_empty() {
+            String::new()
+        } else {
+            format!("(param {params})")
+        };
+        let bytes = wat::parse_str(format!(
+            r#"(module (import "c1" "{name}" (func $runtime {signature} (result {results})))
+                (func (export "run") {signature} (result {results}) {args} call $runtime))"#
+        ))
+        .unwrap();
+        let image = translate_with_system_imports(&bytes, 0, &[name]).unwrap();
+        assert_eq!(
+            image.words.iter().filter(|&&w| w == word).count(),
+            1,
+            "{name}"
+        );
+        let pc = image.words.iter().position(|&w| w == word).unwrap();
+        assert_ne!(
+            image.words.get(pc + 1),
+            Some(&0x02000001),
+            "{name} discarded status"
+        );
+        assert!(translate_with_system_imports(&bytes, 0, &[]).is_err());
+        assert!(c1_translate::translate(&bytes).is_err());
+        assert!(
+            c1_translate::SYSTEM_IMPORTS
+                .iter()
+                .all(|abi| abi.name != name)
+        );
+    }
+    assert_eq!(c1_translate::SYSTEM_IMPORTS.len(), 27);
+}
+
+/// Runtime import names are not aliases and their exact signatures are mandatory.
+#[test]
+fn runtime_imports_reject_wrong_types_and_reexports() {
+    for (field, decl, allowed) in [
+        (
+            "context_switch",
+            "(func (param i32) (result i32))",
+            "context_switch",
+        ),
+        ("irq_schedule", "(func (result i64))", "irq_schedule"),
+        (
+            "device_write32",
+            "(func (param i64 i64 i64) (result i32))",
+            "device_write32",
+        ),
+        (
+            "device_write64",
+            "(func (param i64 i64 i32) (result i32))",
+            "device_write64",
+        ),
+        (
+            "device_write32",
+            "(func (param i64 i64 i32) (result i32))",
+            "device_write64",
+        ),
+    ] {
+        let bytes = wat::parse_str(format!(r#"(module (import "c1" "{field}" {decl}))"#)).unwrap();
+        assert!(
+            translate_with_system_imports(&bytes, 0, &[allowed]).is_err(),
+            "{field} {decl}"
+        );
+    }
+    let bytes = wat::parse_str(
+        r#"(module
+        (import "c1" "context_switch" (func $switch (param i64) (result i32)))
+        (export "escape" (func $switch)))"#,
+    )
+    .unwrap();
+    assert!(translate_with_system_imports(&bytes, 0, &["context_switch"]).is_err());
+}
+
 /// The convenience ABI drops only status and budgets its transient extra result.
 #[test]
 fn create_is_inlined_with_origin_and_native_peak() {

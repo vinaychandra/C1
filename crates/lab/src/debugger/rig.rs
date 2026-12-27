@@ -52,7 +52,7 @@ pub(super) struct Rig<'a> {
     system: Option<SystemState>,
     /// Authoritative contexts, CPUs, and devices used by every debugger execution mode.
     pub(super) machine: Machine<'a>,
-    /// Original program context, retained for inspection while interrupted.
+    /// Parent or dispatched child, retained for inspection while interrupted.
     pub(super) worker: ContextId,
     /// Routed handler context with its own persistent operand stack.
     pub(super) irq: ContextId,
@@ -135,7 +135,17 @@ impl<'a> Rig<'a> {
                 next_timer.unwrap_or(u64::MAX),
             )
             .map_err(|e| anyhow!("{e:?}"))?;
-        let mut args = program.args.clone();
+        // The parent must exist before a launch can name it as the exit destination.
+        let worker = machine
+            .provision(
+                worker_domain,
+                ContextSpec::worker(1, 1, 1, config.features),
+                &program.image,
+                &program.entry,
+                &program.args,
+                config.clone(),
+            )
+            .map_err(anyhow::Error::msg)?;
         let system = program
             .system
             .map(|profile| {
@@ -144,21 +154,12 @@ impl<'a> Rig<'a> {
                     &mut machine,
                     worker_domain,
                     permission,
-                    &program.handles,
-                    &mut args,
+                    worker,
+                    &program.image,
+                    config,
                 )
             })
             .transpose()?;
-        let worker = machine
-            .provision(
-                worker_domain,
-                ContextSpec::worker(1, 1, 1, config.features),
-                &program.image,
-                &program.entry,
-                &args,
-                config,
-            )
-            .map_err(anyhow::Error::msg)?;
         let irq = machine
             .provision(
                 runtime_domain,
@@ -191,6 +192,15 @@ impl<'a> Rig<'a> {
             .contexts
             .bootstrap(0, worker)
             .map_err(|e| anyhow!("{e:?}"))?;
+        // Fill only symbolic argument slots, before the first instruction can issue.
+        if let Some(fixture) = &system
+            && !program.handles.is_empty()
+        {
+            let args = machine
+                .debug_stack(worker)
+                .ok_or_else(|| anyhow!("missing initial argument slots"))?;
+            fixture.bind_handles(&program.handles, args)?;
+        }
         machine
             .contexts
             .exchange_ie(0, 1)
@@ -219,12 +229,17 @@ impl<'a> Rig<'a> {
     pub(super) fn observe_request(&mut self, word: u32) {
         if let Some(system) = &mut self.system {
             system.observe(&self.machine, self.worker, word);
+            if self.pending_child().is_some() {
+                self.event("child created", None);
+            }
         }
     }
 
     /// Read target lifetimes from the machine at the current replay boundary.
     pub(super) fn system_state(&self) -> Option<Value> {
-        self.system.as_ref().map(|s| s.snapshot(&self.machine))
+        self.system
+            .as_ref()
+            .map(|s| s.snapshot(&self.machine, self.worker))
     }
 
     /// Execute one machine boundary, advancing worker time and rearming timers after claims.
@@ -251,6 +266,16 @@ impl<'a> Rig<'a> {
             self.irq_steps += 1;
         }
         match step {
+            Step::Transition(Transition::Transferred { from, to })
+                if from == self.worker
+                    && self
+                        .system
+                        .as_ref()
+                        .is_some_and(|system| system.is_child_exit(from, to)) =>
+            {
+                self.worker = to;
+                self.event("parent resumed", None);
+            }
             Step::Interrupt { source, .. } => {
                 // Deassert the real level timer only after its claim is committed.
                 // Handler instructions consume no time, so period 1 still leaves

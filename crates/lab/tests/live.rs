@@ -44,10 +44,199 @@ fn post_api(url: &str, msg: Value, origin: &str) -> Value {
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
     let body = msg.to_string();
-    write!(stream,"POST /api HTTP/1.1\r\nHost: {addr}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nX-C1: 1\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+    // Request close-delimited replies: this small test client does not decode HTTP/1.1 chunks.
+    write!(stream,"POST /api HTTP/1.0\r\nHost: {addr}\r\nOrigin: {origin}\r\nContent-Length: {}\r\nX-C1: 1\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
     let mut response = String::new();
     stream.read_to_string(&mut response).unwrap();
     serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
+}
+
+/// The system monitor is shipped by the same binary and carries the same browser guards.
+#[test]
+fn first_boot_page_is_embedded() {
+    let (_server, url) = start_server();
+    let addr = url.trim_start_matches("http://");
+    let mut stream = TcpStream::connect(addr).unwrap();
+    write!(
+        stream,
+        "GET /boot HTTP/1.0\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut reply = String::new();
+    stream.read_to_string(&mut reply).unwrap();
+    let (headers, body) = reply.split_once("\r\n\r\n").unwrap();
+    assert!(
+        headers.contains("200 OK") && headers.contains("frame-ancestors 'none'"),
+        "{headers}"
+    );
+    assert_eq!(body, include_str!("../../../web/boot.html"));
+}
+
+/// Opening a system board must not evict a paused program or grant it OS imports.
+#[cfg(target_os = "macos")]
+#[test]
+fn first_boot_opens_on_a_separate_paused_scheduler() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let editor = post(
+        json!({"action":"compile","language":"wat","source":"(module (func (export \"run\") (result i32) i32.const 7))"}),
+    );
+    let boot = post(json!({"action":"boot"}));
+    let state = &boot["state"];
+    assert_eq!(state["active"], "scheduler", "{}", boot["error"]);
+    assert_eq!(state["boundary"], 0);
+    assert_eq!(state["contexts"].as_array().unwrap().len(), 5);
+    let scheduler = &boot["images"]["scheduler"];
+    assert!(scheduler["isa"].as_array().unwrap().iter().any(|row| {
+        let Some(op) = row["op"].as_u64() else {
+            return false;
+        };
+        let line = scheduler["wasm"][op as usize]["line"].as_u64().unwrap();
+        line > 0
+            && scheduler["source"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .nth(line as usize - 1)
+                .unwrap()
+                .contains("context_switch(a)")
+    }));
+    assert_ne!(editor["id"], boot["id"]);
+    assert_eq!(
+        post(
+            json!({"action":"step","mode":"run","id":editor["id"],"revision":editor["state"]["revision"]})
+        )["results"],
+        json!(["7"])
+    );
+}
+
+/// The IRQ handoff consumes no tick and leaves the interrupted application intact.
+#[cfg(target_os = "macos")]
+#[test]
+fn first_boot_follows_the_scheduler_through_preemption_and_idle() {
+    let (_server, url) = start_server();
+    let boot = post_api(&url, json!({"action":"boot"}), &url);
+    let step = |s: &Value, mode: &str| {
+        post_api(
+            &url,
+            json!({"action":"bootstep","id":boot["id"],"revision":s["revision"],"mode":mode}),
+            &url,
+        )
+    };
+    let irq = step(&boot["state"], "irq");
+    assert_eq!(irq["active"], "handler", "{}", irq["error"]);
+    assert_eq!(irq["tick"], 128);
+    assert_eq!(irq["boundary"], 129);
+    assert_eq!(irq["ia"], true);
+    assert_eq!(irq["last"]["pc"], Value::Null);
+    assert!(step(&boot["state"], "run")["error"].is_string());
+    let app = |s: &Value, key: &str| {
+        s["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == key)
+            .unwrap()
+            .clone()
+    };
+    let saved = app(&irq, "a");
+    assert_eq!(saved["status"], "suspended");
+    let first = step(&irq, "isa");
+    assert_eq!(first["tick"], 129);
+    assert_eq!(first["last"]["context"], "handler");
+    let mut s = first;
+    let mut saw_b = false;
+    for _ in 0..30 {
+        s = step(&s, "event");
+        if s["active"] == "b" {
+            saw_b = true;
+        }
+        if s["active"] == "a" {
+            break;
+        }
+    }
+    assert!(saw_b);
+    assert_eq!(s["active"], "a");
+    for key in ["stack", "frames", "pc", "fp"] {
+        assert_eq!(app(&s, "a")[key], saved[key]);
+    }
+    let end = step(&s, "run");
+    assert_eq!(end["done"], true);
+    assert_eq!(end["active"], "idle");
+    assert_eq!(end["stop"], "idle");
+    for (key, result) in [("a", "528"), ("b", "300")] {
+        let row = app(&end, key);
+        assert_eq!(row["status"], "released");
+        assert_eq!(row["stack"], json!([]));
+        assert_eq!(row["result"], result);
+    }
+    let events = end["events"].as_array().unwrap();
+    assert_eq!(events.last().unwrap()["kind"], "idle");
+    assert_eq!(
+        events.iter().filter(|e| e["kind"] == "irq").count() as u64,
+        end["interrupts"].as_u64().unwrap()
+    );
+}
+
+/// Rewind must cross IRQ acceptance even though it shares a tick with the preceding word.
+#[cfg(target_os = "macos")]
+#[test]
+fn first_boot_replay_and_stops_are_context_specific() {
+    let (_server, url) = start_server();
+    let boot = post_api(&url, json!({"action":"boot"}), &url);
+    let send = |s: &Value, mode: &str, target: Option<u64>, bps: Value| {
+        post_api(
+            &url,
+            json!({"action":"bootstep","id":boot["id"],"revision":s["revision"],"mode":mode,"target":target,"breakpoints":bps}),
+            &url,
+        )
+    };
+    let step = |s: &Value, mode: &str| send(s, mode, None, json!([]));
+    let irq = step(&boot["state"], "irq");
+    let before = step(&irq, "back");
+    assert_eq!(before["active"], "a", "{}", before["error"]);
+    assert_eq!(before["tick"], irq["tick"]);
+    assert_eq!(before["interrupts"], 0);
+    let replay = step(&before, "isa");
+    assert_eq!(replay["events"], irq["events"]);
+    assert_eq!(replay["contexts"], irq["contexts"]);
+    let reset = step(&replay, "reset");
+    assert_eq!(reset["contexts"], boot["state"]["contexts"]);
+    assert_eq!(reset["events"], json!([]));
+    let wasm = step(&reset, "wasm");
+    assert!(wasm["boundary"].as_u64().unwrap() > 0);
+    let source = step(&wasm, "source");
+    assert!(source["boundary"].as_u64().unwrap() > wasm["boundary"].as_u64().unwrap());
+    let context = |s: &Value, key: &str| {
+        s["contexts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["key"] == key)
+            .unwrap()
+            .clone()
+    };
+    let pc = &context(&reset, "a")["pc"];
+    assert_eq!(*pc, context(&reset, "b")["pc"]);
+    let bp = json!([{"context":"b","pc":pc}]);
+    for invalid in [
+        json!([{"context":"x","pc":0}]),
+        json!([{"context":"a","pc":1}]),
+    ] {
+        assert!(send(&source, "run", None, invalid)["error"].is_string());
+    }
+    let b = send(&source, "run", None, bp.clone());
+    assert_eq!(b["stop"], "breakpoint");
+    assert_eq!(b["active"], "b");
+    assert_eq!(b["interrupts"], 1);
+    assert_eq!(*pc, context(&b, "b")["pc"]);
+    let end = send(&b, "run", None, bp);
+    assert_eq!(end["done"], true);
+    assert!(send(&end, "seek", Some(999999), json!([]))["error"].is_string());
+    let again = send(&end, "seek", irq["boundary"].as_u64(), json!([]));
+    assert_eq!(again["contexts"], irq["contexts"]);
+    assert_eq!(again["events"], irq["events"]);
+    assert_eq!(step(&again, "run")["events"], end["events"]);
 }
 
 /// A system import needs permission to translate and a live, one-use grant to succeed.
@@ -95,6 +284,158 @@ fn domain_import_requires_approval_and_live_authority() {
     assert!(end["system"]["domain"].is_null());
     req["system"] = json!("all");
     assert!(post(req)["error"].is_string());
+}
+
+/// Publication, dispatch and root return must be separately observable and replayable.
+#[test]
+fn dispatch_runs_the_child_in_a_private_instance_and_resumes_the_parent() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let wat = r#"(module
+        (import "c1" "domain_create_checked" (func $new (param i64) (result i64 i32)))
+        (memory 1)
+        (func (export "run") (param i64) (result i32)
+            i32.const 0 i32.const 7 i32.store
+            local.get 0 call $new drop drop i32.const 0 i32.load)
+        (func (export "child") (result i32)
+            i32.const 0 i32.const 42 i32.store i32.const 0 i32.load))"#;
+    let request = json!({"action":"compile","system":"dispatch","language":"wat","source":wat,"args":["$launch"]});
+    let listing = post(request);
+    assert_eq!(listing["state"]["system"]["active"], "parent", "{listing}");
+    let id = &listing["id"];
+    let step = |mode| post(json!({"action":"step","mode":mode,"id":id}));
+    let back = |s: &Value| {
+        post(json!({"action":"control","command":"back","revision":s["revision"],"id":id}))
+    };
+    let create = listing["isa"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["word"] == "E0300001")
+        .unwrap();
+    let run_to =
+        |pc: &Value| post(json!({"action":"step","mode":"run","id":id,"breakpoints":[pc]}));
+    assert_eq!(run_to(&create["pc"])["stop"], "breakpoint");
+    let suspended = step("isa");
+    assert_eq!(suspended["system"]["childState"], "suspended");
+    assert!(
+        suspended["memory"]
+            .as_str()
+            .unwrap()
+            .contains("00000000  07")
+    );
+    let started = step("isa");
+    assert_eq!(started["system"]["active"], "child");
+    assert_eq!(started["system"]["childState"], "running");
+    assert_eq!(started["steps"], suspended["steps"]);
+    assert!(started["memory"].as_str().unwrap().contains("00000000  00"));
+    assert_eq!(back(&started)["system"], suspended["system"]);
+    assert_eq!(step("wasm")["pc"], started["pc"]);
+    let resumed = run_to(&suspended["pc"]);
+    assert_eq!(resumed["stop"], "breakpoint");
+    assert_eq!(resumed["system"]["childResult"], "42");
+    assert_eq!(resumed["system"]["childState"], "terminated");
+    assert_eq!(resumed["system"]["active"], "parent");
+    assert_eq!(resumed["stack"], suspended["stack"]);
+    let returning = back(&resumed);
+    assert_eq!(returning["system"]["active"], "child");
+    assert!(
+        returning["memory"]
+            .as_str()
+            .unwrap()
+            .contains("00000000  2A")
+    );
+    assert_eq!(step("run")["results"], json!(["7"]));
+    assert_eq!(step("reset")["system"], listing["state"]["system"]);
+    let paused = run_to(&started["pc"]);
+    assert_eq!(paused["system"]["active"], "child");
+    let injected = post(
+        json!({"action":"control","command":"inject","value":2,"revision":paused["revision"],"id":id}),
+    );
+    assert_eq!(injected["machine"]["pending"], json!([2]));
+    let irq = step("isa");
+    assert_eq!(irq["machine"]["active"], "irq");
+    assert_eq!(irq["system"]["childState"], "suspended");
+    assert_eq!(step("isa_out")["system"], paused["system"]);
+    let done = step("run");
+    assert_eq!(done["system"]["childResult"], "42");
+    assert_eq!(done["machine"]["returned"], 1);
+}
+
+/// Page controls and memory budgets must follow the instance, not just its bank number.
+#[test]
+fn dispatch_separates_page_permissions_and_accounts_for_both_memories() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let mut req = json!({"action":"compile", "system":"dispatch", "language":"wat",
+        "source":include_str!("../../../examples/private-memory.wat"), "args":["$launch"],
+        "config":{"memoryPages":1}});
+    assert!(
+        post(req.clone())["error"]
+            .as_str()
+            .unwrap()
+            .contains("memory budget")
+    );
+    req["config"]["memoryPages"] = json!(2);
+    let listing = post(req);
+    let id = &listing["id"];
+    let step = |mode| post(json!({"action":"step","mode":mode,"id":id}));
+    let paused = (0..30)
+        .map(|_| step("isa"))
+        .find(|s| s["system"]["childState"] == "suspended")
+        .unwrap();
+    let protected = post(
+        json!({"action":"control","id":id,"revision":paused["revision"],"command":"page","index":0,"offset":0,"value":1}),
+    );
+    assert_eq!(protected["machine"]["pages"][0]["rights"], 1);
+    assert_eq!(step("isa")["machine"]["pages"], json!([]));
+    let done = step("run");
+    assert_eq!(done["machine"]["pages"], protected["machine"]["pages"]);
+    assert_eq!(done["system"]["childResult"], "42");
+    assert_eq!(done["results"], json!(["7"]));
+}
+
+/// Only a successful request can schedule the exact no-argument child export.
+#[test]
+fn dispatch_rejects_invalid_entries_and_never_schedules_a_refused_launch() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let compile = |child: &str, arg: &str| {
+        let source = format!(
+            r#"(module
+            (import "c1" "domain_create" (func $new (param i64) (result i64)))
+            (func (export "run") (param i64) (result i64) local.get 0 call $new)
+            {child})"#
+        );
+        post(
+            json!({"action":"compile","system":"dispatch","language":"wat","source":source,"args":[arg]}),
+        )
+    };
+    for bad in [
+        "",
+        r#"(func (export "child") (param i32) (result i32) local.get 0)"#,
+        r#"(func (export "child") (result i64) i64.const 1)"#,
+    ] {
+        assert!(
+            compile(bad, "$launch")["error"]
+                .as_str()
+                .unwrap()
+                .contains("child() -> i32")
+        );
+    }
+    let trap = r#"(func (export "child") (result i32) unreachable)"#;
+    let run = |arg| {
+        let program = compile(trap, arg);
+        post(json!({"action":"step","id":program["id"],"mode":"run"}))
+    };
+    let refused = run("0");
+    assert_eq!(refused["results"], json!(["0"]));
+    assert!(refused["system"]["domain"].is_null());
+    assert_eq!(refused["machine"]["events"], json!([]));
+    let fault = run("$launch");
+    assert_eq!(fault["stop"], "fault");
+    assert_eq!(fault["system"]["active"], "child");
+    assert!(fault["system"]["childResult"].is_null() && fault["results"].is_null());
 }
 
 /// The browser catalog comes from the translator. Every probe must reach a real checked refusal.

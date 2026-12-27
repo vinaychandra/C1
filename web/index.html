@@ -49,6 +49,7 @@ h1 { font-size: 21px; letter-spacing: -.025em; line-height: 1.2; }
 #args { width: 15ch; box-sizing: content-box; }
 #system-policy, #system-status { padding: 0 12px 9px; overflow-wrap: anywhere; }
 #system-status { color: var(--signal); }
+#child-result { color: var(--signal); background: var(--signal-bg); font-weight: 700; }
 input[type='checkbox'] { accent-color: var(--signal); min-height: auto; }
 .primary { background: var(--signal); color: #202916; border-color: var(--signal); }
 .primary:hover:not(:disabled) { background: #e3f9b8; }
@@ -224,7 +225,10 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
 <main class="shell">
   <header class="mast">
     <div class="brand"><span class="mark" aria-hidden="true">C1</span><div><p class="kicker">Execution workbench</p><h1>C1 Lab</h1></div></div>
-    <span class="status" id="status" role="status">Not compiled</span>
+    <div class="group">
+      <a class="tag" href="/boot" style="color: var(--blue)">First Boot debugger →</a>
+      <span class="status" id="status" role="status">Not compiled</span>
+    </div>
   </header>
   <section class="controls" aria-label="Build and execution controls">
     <form class="bar" id="build">
@@ -245,6 +249,10 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
           <option value="watOverlap">WAT · overlapping copy</option>
         </optgroup>
         <optgroup label="C1 system imports">
+          <option value="watInterrupt">WAT · interrupt a child</option>
+          <option value="rustDispatch">Rust · create and run</option>
+          <option value="watPrivateMemory">WAT · private memory</option>
+          <option value="watDispatchOnce">WAT · one launch, two attempts</option>
           <option value="rustDomain">Rust · create a domain</option>
           <option value="watDomainDenied">WAT · domain create denied</option>
           <option value="watReplay">WAT · reuse a launch</option>
@@ -257,6 +265,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
       <label class="field">Args <input id="args" value="8" placeholder="e.g. 8, -2" spellcheck="false" autocomplete="off"></label>
       <label class="field">C1 system imports <select id="system" aria-describedby="system-policy">
         <option value="">Off</option>
+        <option value="dispatch">Create &amp; run</option>
         <option value="domain">Domain create</option>
         <option value="denied">Domain create denied</option>
         <option value="authority">Grant &amp; drop</option>
@@ -308,6 +317,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
       <span class="kicker">Interrupts</span>
       <label class="field">Source <select id="irq-source"><option value="0">0 · Timer</option><option value="1">1 · External</option><option value="2">2 · External</option><option value="3">3 · External</option></select></label>
       <button type="button" id="inject">Inject IRQ</button>
+      <button type="button" id="run-irq">Run to IRQ</button>
       <form id="timer-form" class="group">
         <label class="field">Timer <input id="timer" type="number" min="0" max="1000000" step="1" value="64" required aria-describedby="timer-help"></label>
         <button type="submit" id="timer-apply">Apply timer</button>
@@ -317,6 +327,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
     <div class="bar"><span id="machine-status" class="tag">Compile to connect the machine · default timer every 64 worker steps</span></div>
   </section>
   <p id="context-note" class="context-banner" role="status">Worker context · Source, Wasm and registers follow the worker.</p>
+  <p id="child-result" class="context-banner" role="status" hidden></p>
   <section id="error" role="alert" hidden><pre id="error-text"></pre></section>
   <section class="workbench" aria-label="Synchronized code views">
     <section class="pane" aria-labelledby="source-heading">
@@ -339,7 +350,7 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
     </section>
   </section>
   <section id="machine-deck" class="machine-deck" aria-label="Protected machine state" hidden>
-    <section class="machine-card call-card"><h2>Worker · stack &amp; calls</h2><p class="tag">Top four slots · inspect the full stack below</p><div id="worker-frames" class="card-body"></div></section>
+    <section class="machine-card call-card"><h2 id="worker-heading">Worker · stack &amp; calls</h2><p class="tag">Top four slots · inspect the full stack below</p><div id="worker-frames" class="card-body"></div></section>
     <section class="machine-card irq-card"><h2>IRQ · private stacks</h2><p class="tag">Separate native context · read-only</p><div id="irq-stacks" class="card-body"></div></section>
     <section class="machine-card"><h2>Context timeline</h2><p class="tag">Recent events · deterministic worker ticks</p><ol id="timeline" class="card-body timeline"></ol><div id="hotspots" class="tag"></div></section>
   </section>
@@ -395,6 +406,21 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
 'use strict';
 
 const examples = {
+  watInterrupt: { language: 'wat', args: '$launch', system: 'dispatch', timer: 4, source: `;; Compile → Run to IRQ. The timer interrupts the child before 6 × 7.
+;; The child stack holds 6 and 7. C1 Step into follows the handler.
+;; C1 Step out resumes at i32.mul. Run finishes the child with 42.
+;; Try again with Timer 0 and Inject IRQ to choose the moment yourself.
+(module
+  (import "c1" "domain_create_checked" (func $create (param i64) (result i64 i32)))
+  (func (export "run") (param $launch i64) (result i64 i32)
+    local.get $launch
+    call $create)  ;; The parent gets the domain ID and status.
+
+  (func (export "child") (result i32)
+    i32.const 6
+    i32.const 7    ;; Timer 4: two parent steps, then two child steps.
+    i32.mul))
+` },
   rustLoop: { language: 'rust', args: '8', source: `// Sum the integers from 1 through n (wrapping i32 arithmetic).
 pub fn run(n: i32) -> i32 {
     let mut sum = 0i32;
@@ -453,6 +479,95 @@ pub fn run(n: i32) -> i32 {
     i32.store
     i32.const 16
     i32.load))
+` },
+  rustDispatch: { language: 'rust', args: '$launch', system: 'dispatch', source: `//! Step in C1: creation suspends the child, then the next step starts it.
+//! The debugger shows 42 from the child. The parent gets only a domain ID.
+
+#[link(wasm_import_module = "c1")]
+unsafe extern "C" {
+    /// Request the approved launch. Zero means the request was refused.
+    fn domain_create(launch: u64) -> u64;
+}
+
+/// The parent resumes here after the child finishes.
+pub fn run(launch: u64) -> u64 {
+    // SAFETY: the import checks the launch handle before use.
+    unsafe { domain_create(launch) }
+}
+
+/// Keep a real call so you can step into the child's private frame.
+#[inline(never)]
+fn multiply(a: i32, b: i32) -> i32 {
+    a.wrapping_mul(b)
+}
+
+/// Change either input and watch the child result, not the parent result.
+pub fn child() -> i32 {
+    multiply(6, 7)
+}
+` },
+  watPrivateMemory: { language: 'wat', args: '$launch', system: 'dispatch', source: `;; Inspect address 0 before creation, in the child, and after the parent resumes.
+;; The child starts at 0 and returns 42; the parent still reads and returns 7.
+;; Change 42 to 99: only the child result should change.
+(module
+  (import "c1" "domain_create" (func $create (param i64) (result i64)))
+  (memory 1)
+  (func (export "run") (param $launch i64) (result i32)
+    i32.const 0
+    i32.const 7
+    i32.store
+    local.get $launch
+    call $create
+    drop
+    i32.const 0
+    i32.load)
+
+  (func (export "child") (result i32)
+    i32.const 0
+    i32.const 42
+    i32.store
+    i32.const 0
+    i32.load))
+` },
+  watDispatchOnce: { language: 'wat', args: '$launch', system: 'dispatch', source: `;; One launch, two attempts: the parent returns statuses 0 (accepted), 1 (refused).
+;; The timeline shows one child run. Its loop returns 21 to the debugger.
+;; Change the initial 6 to 4: the child returns 10, with the same parent statuses.
+(module
+  (import "c1" "domain_create_checked" (func $create (param i64) (result i64 i32)))
+  (func (export "run") (param $launch i64) (result i32 i32)
+    (local $first i32) (local $second i32)
+    local.get $launch
+    call $create
+    local.set $first
+    drop
+    local.get $launch
+    call $create
+    local.set $second
+    drop
+    local.get $first
+    local.get $second)
+
+  (func (export "child") (result i32)
+    (local $n i32) (local $sum i32)
+    i32.const 6
+    local.set $n
+    block $done
+      loop $add
+        local.get $n
+        i32.eqz
+        br_if $done
+        local.get $sum
+        local.get $n
+        i32.add
+        local.set $sum
+        local.get $n
+        i32.const 1
+        i32.sub
+        local.set $n
+        br $add
+      end
+    end
+    local.get $sum))
 ` },
   rustDomain: { language: 'rust', args: '$launch', system: 'domain', source: `// The lab supplies the approved launch handle. Zero means creation was refused.
 #[link(wasm_import_module = "c1")]
@@ -596,6 +711,7 @@ function compileConfig(config) {
 
 const policies = {
   '': 'Off · Translation rejects C1 system imports.',
+  dispatch: 'domain_create or domain_create_checked · $launch starts one child: it is created suspended, then the Lab schedules it. The child result is visible only in the debugger.',
   domain: 'domain_create or domain_create_checked · $launch can create one suspended child.',
   denied: 'Same creation imports and valid $launch, but no permission to create. Expect a refusal.',
   authority: 'Creation, auth_grant and auth_drop · Power 1 applies only to $launch. You can delegate to $peer before giving up your right.',
@@ -603,14 +719,39 @@ const policies = {
   probe: 'All checked imports are available to compile. No plans or management powers: a request can run and still be refused.'
 };
 
-function describeSystem(s) {
+function workerName(s) {
+  return s?.profile === 'dispatch' ? (s.active === 'child' ? 'Child' : 'Parent') : 'Worker';
+}
+
+function describeSystem(s, state) {
   if (!s) return '';
   if (s.profile === 'probe') return 'Probe · No management authority · Status 1 means unavailable.';
   if (s.profile === 'lifecycle') return `Target ${s.target} · Context ${s.context} ${s.targetState}`;
+  if (s.profile === 'dispatch') {
+    const activity = state?.stop === 'done' ? 'finished' : state?.stop === 'fault' ? 'faulted' :
+      state?.machine?.active === 'irq' ? 'suspended by IRQ' : 'active';
+    const child = s.domain === null ? 'Child not created' : `Child ${s.domain} ${s.childState}`;
+    const parent = s.active === 'child' ? ` · Parent saved PC ${hex(s.parentPc)}` : '';
+    return `${workerName(s)} ${activity}${parent} · Launch ${s.launch}${s.domain !== null ? ' spent' : ''} · ${child}`;
+  }
   const child = s.domain === null ? 'Child not created' : `Child ${s.domain} suspended`;
   const policy = s.profile === 'authority' ? `Peer ${s.peer}: ${s.granted ? 'grant accepted' : 'no grant'} · Worker: ${s.dropped ? 'power dropped' : 'create allowed'}` :
     s.profile === 'domain' ? 'domain · create only' : 'denied · no create permission';
   return `${policy} · Launch ${s.launch}${s.domain !== null ? ' spent' : ''} · ${child}`;
+}
+
+function describeChildResult(s) {
+  return s?.profile === 'dispatch' && s.childResult != null
+    ? `Child result: ${s.childResult} · Debugger only; not returned to the parent.` : '';
+}
+
+function hex(value, width = 0) {
+  return Number.isSafeInteger(value) ? '0x' + value.toString(16).padStart(width, '0') : '—';
+}
+
+function describeContextEvent(e) {
+  const source = e.source == null ? '' : ` · IRQ ${e.source}`;
+  return `t${e.tick} · ${e.kind}${source} · PC ${hex(e.pc)}`;
 }
 
 // Use typed zeros to exercise refusal without inventing handles or a host approval.
@@ -790,8 +931,9 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
   }
   async function inspect({ target, index, offset }) {
     if (!view.state?.revision || view.pending || view.running) return;
+    const worker = view.state.system?.active;
     return request({ action: 'inspect', id: view.program.id, revision: view.state.revision, target, index, offset }, data => {
-      view.page = { target, index, offset, values: data.values };
+      view.page = { target, index, offset, values: data.values, worker };
     });
   }
   // An edit invalidates both the cached page and the comparison against an unmodified Wasm
@@ -806,7 +948,9 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     return ok;
   }
   function refresh(page) {
-    if (page && canAdvance(view) && (page.target !== 'stack' || page.index < view.state.sp / 8)) return inspect(page);
+    // The selected address belongs to the paused instance, not the shared code image.
+    if (page && canAdvance(view) && page.worker === view.state.system?.active &&
+        (page.target !== 'stack' || page.index < view.state.sp / 8)) return inspect(page);
   }
   async function move(mode, page = view.page) {
     const breakpoints = [...view.breakpoints].sort((a, b) => a - b);
@@ -827,14 +971,14 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
   let runPage;
   // Keep the selected address across execution budgets, but read its contents only once the CPU
   // pauses.
-  function run() {
+  function run(mode = 'run') {
     if (!canAdvance(view) || view.running || view.pending) return;
     const token = ++runVersion;
     runPage = view.page;
     view.running = true;
     async function tick() {
       if (token !== runVersion || !view.running) return;
-      if (await move('run', runPage) && token === runVersion && view.running) schedule(tick);
+      if (await move(mode, runPage) && token === runVersion && view.running) schedule(tick);
     }
     void tick();
   }
@@ -920,9 +1064,6 @@ function mount() {
     if (className) el.className = className;
     if (text != null) el.textContent = text;
     return el;
-  }
-  function hex(value, width = 0) {
-    return Number.isSafeInteger(value) ? '0x' + value.toString(16).padStart(width, '0') : '—';
   }
   function addGutter(pc, label, line = null) {
     const cls = line == null ? 'bp' : 'gutter-btn';
@@ -1192,7 +1333,7 @@ function mount() {
     if (!state) { message('No machine state. Compile a program to inspect it.'); return; }
     switch (inspector) {
       case 'stack':
-        details.replaceChildren(node('h2', 'operand-heading', 'Worker · Operand stack'),
+        details.replaceChildren(node('h2', 'operand-heading', `${workerName(state.system)} · Operand stack`),
           node('p', 'tag operand-limits', `FP ${hex(state.fp)} → SP ${hex(state.sp)} (first free byte) · ${state.sp} / ${state.machine?.operandBytes ?? '—'} B · parameters, locals & operands; not call records`));
         if (stack.length) {
           const base = page?.index ?? state.stackBase ?? 0;
@@ -1210,7 +1351,10 @@ function mount() {
         break;
       case 'result':
         if (state.fault != null) details.replaceChildren(node('div', 'details-title', `Fault at ${hex(state.pc, 4)}`), node('pre', 'data-text', state.fault));
-        else if (state.results?.length) details.replaceChildren(slots(state.results, index => `#${index}`));
+        else if (state.results?.length) {
+          details.replaceChildren(slots(state.results, index => `#${index}`));
+          if (state.system?.profile === 'dispatch') details.prepend(node('h2', 'operand-heading', 'Parent result'));
+        }
         else if (state.results || state.stop === 'done') message('Execution completed without return values.');
         else message('Execution has not returned.');
         break;
@@ -1225,13 +1369,17 @@ function mount() {
   }
   function drawMachine({ state }) {
     const m = state?.machine, irq = m?.active === 'irq';
+    const worker = workerName(state?.system);
+    const dispatch = state?.system?.profile === 'dispatch';
+    const workerLower = dispatch ? worker.toLowerCase() : 'worker';
     $('machine-deck').hidden = !m;
     $('jump-stacks').hidden = !m;
     $('isa-title').textContent = irq ? 'C1 · IRQ handler' : 'C1 native';
     $('context-note').classList.toggle('irq-active', irq);
     $('context-note').textContent = irq
-      ? `IRQ ${m.source ?? '—'} active · Worker suspended: Source, Wasm and registers retain its position. C1 shows the live handler; Step into follows IRQ boundaries. Higher-level steps resume the worker.`
-      : 'Worker context · Source, Wasm, C1 and registers follow the worker. IRQ stacks remain separate.';
+      ? `IRQ ${m.source ?? '—'} active · ${worker} suspended: Source, Wasm and registers retain its position. C1 shows the live handler; Step into follows IRQ boundaries. Higher-level steps resume the ${workerLower}.`
+      : `${worker} context · Source, Wasm, C1 and the data inspector follow the ${workerLower}. IRQ stacks remain separate.`;
+    $('worker-heading').textContent = `${worker} · stack & calls`;
     $('source-note').textContent = irq ? 'worker suspended' : $('language').value === 'wasm' ? 'paste hex bytes' : 'editable';
     $('wasm-note').textContent = irq ? 'worker suspended' : model.view.program ? `${model.view.program.wasm.length} ops · offsets` : 'byte offsets';
     const bank = $('page-bank').value;
@@ -1240,11 +1388,11 @@ function mount() {
     pageLimit();
     $('page-state').textContent = m?.pages?.length ? m.pages.map(p => `Memory ${p.index} · page ${p.page}: ${{0: 'denied', 1: 'read-only', 3: 'read / write'}[p.rights] ?? 'unknown'}`).join(' / ') : 'No page overrides.';
     if (!m) {
-      $('machine-status').textContent = state ? 'Machine controls unavailable on this server · rebuild and restart to enable' : 'Compile to connect the machine · default timer every 64 worker steps';
+      $('machine-status').textContent = state ? 'Machine controls unavailable on this server · rebuild and restart to enable' : 'Compile to use the timer period above. Run to IRQ pauses before the first handler instruction.';
       return;
     }
     $('timer').value = m.timer;
-    const active = state.fault ? 'Faulted' : state.results ? 'Finished' : irq ? 'IRQ active' : 'Worker active';
+    const active = state.fault ? 'Faulted' : state.results ? 'Finished' : irq ? 'IRQ active' : `${worker} active`;
     $('machine-status').textContent = `${active} · IE ${m.ie ? 'on' : 'off'} / IA ${m.ia ? 'on' : 'off'} · pending [${m.pending.join(', ') || 'none'}] · timer ${m.timer ? `every ${m.timer}` : 'off'} · tick ${m.ticks} · next ${m.nextTimer ?? '—'} · accepted ${m.accepted} / returned ${m.returned} · IRQ steps ${m.irqSteps}`;
     const frame = (text, current = false) => node('div', 'frame-row' + (current ? ' active-frame' : ''), text);
     const top = state.stack.slice(-4);
@@ -1265,9 +1413,11 @@ function mount() {
       node('p', 'details-title', 'Protected call frames'),
       ...h.frames.map(f => frame(`Return ${hex(f.pc)} · FP ${hex(f.fp)}`)),
       ...(!h.frames.length ? [node('p', 'tag', 'No saved callers')] : []));
-    $('timeline').replaceChildren(...m.events.slice().reverse().map(e => node('li', '', `t${e.tick} · ${e.kind} · IRQ ${e.source ?? '—'} · PC ${hex(e.pc)}`)));
+    $('timeline').replaceChildren(...m.events.slice().reverse().map(e => node('li', '', describeContextEvent(e))));
     $('timeline').scrollTop = 0;
-    if (!m.events.length) $('timeline').append(node('li', 'tag', 'No context events yet. Inject an IRQ or step to the next timer tick.'));
+    if (!m.events.length) $('timeline').append(node('li', 'tag', dispatch ?
+      'No context events yet. Step to creation, child scheduling, and parent resumption.' :
+      'No context events yet. Inject an IRQ or step to the next timer tick.'));
     $('hotspots').textContent = 'Worker hotspots · ' + (m.hot.map(h => `${hex(h.pc)} × ${h.count}`).join(' / ') || 'no executed PCs');
   }
   function render(view) {
@@ -1315,24 +1465,27 @@ function mount() {
     $('error').hidden = !error;
     if ($('error-text').textContent !== error) $('error-text').textContent = error;
     const status = error ? 'Request failed' : view.running ? 'Running' : view.pending === 'compile' && !view.dirty ? 'Compiling' :
-      view.pending === 'compile' ? 'Build pending' : view.pending === 'run' ? 'Pausing' :
+      view.pending === 'compile' ? 'Build pending' : ['run', 'run_to_irq'].includes(view.pending) ? 'Pausing' :
       view.pending ? (view.pending === 'verify' ? 'Verifying' : 'Working') :
-      (state?.stop === 'budget' && view.stopMode === 'run' ? 'Paused' : stopNames[state?.stop]) || (view.dirty ? 'Edited' : 'Not compiled');
+      (state?.stop === 'budget' && ['run', 'run_to_irq'].includes(view.stopMode) ? 'Paused' : stopNames[state?.stop]) || (view.dirty ? 'Edited' : 'Not compiled');
     if ($('status').textContent !== status) $('status').textContent = status;
     $('status').dataset.tone = error || state?.fault ? 'error' : program || view.pending ? 'active' : '';
     const count = view.breakpoints.size;
     $('activity').textContent = count ? `${count} breakpoint${count === 1 ? '' : 's'}` : state ? 'No breakpoints' : 'Compile to begin';
     $('optimized').disabled = $('language').value !== 'rust';
     $('system-policy').textContent = policies[$('system').value];
-    const systemStatus = describeSystem(system);
+    const systemStatus = describeSystem(system, state);
+    const childResult = describeChildResult(system);
     $('imports-panel').inert = !!view.pending || view.running;
     $('system-status').hidden = !system;
     if ($('system-status').textContent !== systemStatus) $('system-status').textContent = systemStatus;
+    $('child-result').hidden = !childResult;
+    if ($('child-result').textContent !== childResult) $('child-result').textContent = childResult;
     $('compile').disabled = !!view.pending || view.running;
     const machineLocked = !state?.machine || !!view.pending || view.running;
     $('back').disabled = machineLocked || !state?.machine?.back;
     $('replay-limit').hidden = !state?.machine?.replayLimit;
-    for (const id of ['inject', 'irq-source', 'timer-apply']) $(id).disabled = machineLocked || !canAdvance(view);
+    for (const id of ['inject', 'irq-source', 'timer-apply', 'run-irq']) $(id).disabled = machineLocked || !canAdvance(view);
     for (const id of ['fault-next', 'page-apply']) $(id).disabled = machineLocked || !canAdvance(view) || irq;
     $('page-apply').disabled ||= !(state?.memorySizes?.[Number($('page-bank').value)] > 0);
     $('page-form').inert = machineLocked || !canAdvance(view) || irq;
@@ -1483,6 +1636,7 @@ function mount() {
     optimized: 'Optimize Rust. Inlining or merging lines can make source steps less precise.',
     compile: 'Build a new C1 image, reset the CPU and clear breakpoints.',
     run: 'Execute until a breakpoint, fault or return. Pause takes effect after the current batch.',
+    'run-irq': 'Stop at the next interrupt before its handler runs. Breakpoints, faults and completion can stop execution sooner.',
     reset: 'Start again with the original arguments and memory. Keep breakpoints.',
     verify: 'Compare fresh C1 and Node WebAssembly runs without moving this machine, without interrupts or injected faults. Checks results or traps, not memory or platform behavior.',
     back: 'Restore the previous execution boundary with bounded deterministic replay, including IRQ transitions. Reset clears history.',
@@ -1679,7 +1833,12 @@ function mount() {
   });
 
   function changed() { localError = ''; model.invalidate(); }
+  // A lesson can temporarily select a timer without changing the next example.
+  let previousTimer;
   function loadExample(example) {
+    if (previousTimer !== undefined) $('timer').value = previousTimer;
+    previousTimer = example.timer === undefined ? undefined : $('timer').value;
+    if (example.timer !== undefined) $('timer').value = example.timer;
     $('language').value = example.language;
     $('entry').value = example.entry ?? 'run';
     $('args').value = example.args;
@@ -1692,6 +1851,7 @@ function mount() {
   const drafts = new Map();
   function saveDraft() {
     drafts.set(renderedLanguage, { language: renderedLanguage, source: source.value,
+      timer: previousTimer === undefined ? undefined : $('timer').value,
       entry: $('entry').value, args: $('args').value, optimized: $('optimized').checked, system: $('system').value });
   }
   // Listing imports is read-only and does not invalidate the current paused session.
@@ -1699,8 +1859,8 @@ function mount() {
   let catalog;
   function describeImport() {
     const row = catalog[picker.selectedIndex];
-    const hint = ({ domain_create: 'Try Rust · create a domain for a successful request. This wrapper drops the native status.',
-      domain_create_checked: 'Try WAT · reuse a launch for success followed by refusal.',
+    const hint = ({ domain_create: 'Try Rust · create and run. This wrapper returns the domain ID and drops the native status.',
+      domain_create_checked: 'Try WAT · one launch, two attempts for success followed by refusal.',
       auth_grant: 'Try WAT · grant then drop.', auth_drop: 'Try Rust · give up creation.',
       domain_retire: 'Try WAT · retire and release.', context_release: 'Try WAT · retire and release.'
     })[row.name] || 'Probe only in this workbench. Success requires platform setup outside these presets.';
@@ -1790,6 +1950,7 @@ function mount() {
     if ($('timer').checkValidity()) void model.control('timer', { value: Number($('timer').value) });
   });
   $('run').addEventListener('click', () => model.view.running ? model.pause() : model.run());
+  $('run-irq').addEventListener('click', () => model.run('run_to_irq'));
   $('verify').addEventListener('click', () => { inspector = 'verify'; void model.verify(); });
   for (const button of stepButtons) button.addEventListener('click', () => { void model.step(button.dataset.step); });
   for (const button of inspectButtons) button.addEventListener('click', () => { inspector = button.dataset.inspect; render(model.view); });
@@ -1803,8 +1964,11 @@ function mount() {
       syncEditor();
     }
   });
-  loadExample(examples.rustLoop);
-  $('examples').value = 'rustLoop';
+  // A lesson link selects bundled code only. It never compiles or runs on load.
+  const requested = new URLSearchParams(location.hash.slice(1)).get('example');
+  $('examples').value = requested || 'rustLoop';
+  if (!$('examples').value) $('examples').value = 'rustLoop';
+  loadExample(examples[$('examples').value]);
   render(model.view);
 }
 

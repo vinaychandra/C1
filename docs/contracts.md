@@ -1,8 +1,9 @@
 # Debugger HTTP API
 
 The browser and command line use the same [Rust debugger](../crates/lab/src/debugger.rs).
-The [local server](../crates/lab/src/server.rs) holds one live program. Each step,
-edit or interrupt applies to a particular pause in that program.
+The [local server](../crates/lab/src/server.rs) holds one live editor program and
+one independent [First Boot board](#first-boot-system-debugger). Each command
+applies to a particular pause in its own session.
 
 ## Make a first request
 
@@ -36,6 +37,39 @@ A loading error leaves the previous session intact. If loading succeeds but
 machine setup fails (for example, the module needs more pages than allowed),
 the server clears the session. Compile again before stepping.
 
+## First Boot system debugger
+
+`GET /boot` serves the [system debugger](../os/first-boot/README.md). The page
+sends `{"action":"boot"}` to the same guarded `/api` endpoint. This replaces only
+the board. The reply contains its `id`, initial `state` and `images` for the
+scheduler, application, handler and idle loop. The Rust sources are bundled;
+clients cannot supply code or choose which context gets the CPU.
+
+```json
+{"action":"bootstep","id":"<board id>","revision":"<state.revision>","mode":"irq"}
+```
+
+The reply is the next state. Both tokens are required. A new board, another step
+or a server restart invalidates the previous pair. Rewind also issues a new revision.
+
+| Mode | Stop |
+| --- | --- |
+| `event`, `irq`, `run` | Next recorded event, next accepted interrupt, or idle. |
+| `isa`, `wasm`, `source` | Next machine boundary, Wasm operation or mapped line. A context change stops the step. |
+| `back`, `reset`, `seek` | Replay to the previous boundary, the beginning or a numeric `target` at or before the current boundary. |
+
+Forward commands honor up to 256 `breakpoints`, e.g. `[{"context":"b","pc":16}]`.
+Use a byte PC from the selected image. A and B share code but not breakpoints.
+Use `state.active` to find the current row in `contexts` by `key`. Each row names
+its image and includes decimal slot strings, frame pointers in bytes, and up to
+64 bytes of bank zero as hex. These are debugger observations, not guest access.
+
+`last` names the issuing context. IRQ acceptance has a null `last.pc`: the
+interrupted instruction did not run. That is why replay uses `boundary`, not
+`tick`. The board retains the last 256 `events` and stops after at most 100,000
+boundaries. An earlier event’s `pc` belongs to its originating context, not the
+one that gained the CPU.
+
 ## Compile
 
 `compile` requires `language` and `source`. Use `rust` for a snippet, `wat` for
@@ -58,6 +92,7 @@ Set `system` on `compile` to choose a simulation. For example, pass
 | `system` | Symbolic arguments | Imports and authority |
 | --- | --- | --- |
 | `domain` | `$launch` | `domain_create` and `domain_create_checked`. One successful creation consumes the plan. |
+| `dispatch` | `$launch` | Same imports. The lab schedules the approved `child() -> i32` export in a fresh instance. |
 | `denied` | `$launch` | Same imports and plan, but no creation power. |
 | `authority` | `$launch`, `$peer` | Also `auth_grant` and `auth_drop`. Power `1` means creation for this launch only. The peer starts without it. |
 | `lifecycle` | `$target`, `$context` | `domain_retire` and `context_release` for one disposable domain and its worker. |
@@ -69,6 +104,22 @@ creation); delegation adds `peer`, `granted` and `dropped`. Lifecycle reports
 `target`, `context` and `targetState` (suspended, terminated or released).
 IDs are decimal strings. Rewind reconstructs the exercise; Reset starts it over.
 `verify` returns `unavailable` because Node has no matching platform.
+
+### Follow a child
+
+With `dispatch`, the parent and child share a code listing but have separate
+stacks, globals and memories. Both instances count toward `memoryPages`.
+The lab gives the parent scheduling power at setup, independently of creation.
+Only the lab uses it: the guest cannot pass a scheduling target. After successful
+creation the lab looks up the actual root and switches to it at a separate
+boundary. This costs no guest instruction or timer tick. Root return resumes
+the parent at its saved PC.
+
+`state.system.active` names the worker (`parent` or `child`) shown in the panes,
+even during an IRQ. `parentPc` keeps the parent's position. `childState` moves
+from null to `suspended`, `running` and `terminated`; an IRQ can suspend it again.
+`childResult` is a debugger-only decimal string after return, not a guest message.
+The parent's results stay in `state.results`.
 
 ### Machine limits
 
@@ -97,11 +148,12 @@ All subsequent requests use `id` and `revision`. Older clients can omit
 | `isa_over`, `wasm_over`, `source_over` | The selected boundary after crossing any nested call. |
 | `isa_out`, `wasm_out`, `source_out` | The caller. During an interrupt, `isa_out` returns to the saved worker PC. |
 | `run` | A breakpoint, fault, result or execution budget. |
+| `run_to_irq` | The next accepted interrupt, before the handler executes, or any earlier `run` stop. |
 | `reset` | A fresh instance with the original arguments and compile settings. |
 
 `breakpoints` holds up to 256 native byte addresses. A breakpoint stops before
 execution. Run again to pass it once. A `budget` stop means the request used
-its 25,000 machine boundaries; send another `run` to continue. Legacy `over`
+its 25,000 machine boundaries; repeat the same run mode to continue. Legacy `over`
 and `out` remain available. Without a line map, source modes use Wasm boundaries.
 A backward jump can stop on the same operation or line. Source steps also stop
 when the function changes, even if the line number stays the same.

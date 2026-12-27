@@ -4,6 +4,7 @@
 //! shows the generated words, `run` executes them, and `verify` compares a fresh
 //! run with Node. See [`server`] for the HTTP session and request types.
 
+mod first_boot;
 mod server;
 use anyhow::{Context, Result, bail, ensure};
 use c1_lab::{Debugger, Mode, Program, SystemProfile, Translation, verify};
@@ -11,9 +12,10 @@ use std::{env, fs, path::Path};
 
 /// Usage text shared by help output and invalid command or file diagnostics.
 const HELP: &str = "c1-lab serve [port]
-c1-lab run|disasm [--system domain|denied|authority|lifecycle|probe | --link MODULE PROVIDER | --relaxed] FILE [export [args...]]
+c1-lab first-boot
+c1-lab run|disasm [--system domain|dispatch|denied|authority|lifecycle|probe | --link MODULE PROVIDER | --relaxed] FILE [export [args...]]
 c1-lab verify FILE [export [args...]]
-FILE: .rs, .wat or .wasm. Quote handles: '$launch' (domain, denied, authority),
+FILE: .rs, .wat or .wasm. Quote handles: '$launch' (domain, dispatch, denied, authority),
 '$peer' (authority), '$target' and '$context' (lifecycle). Probe grants no powers.";
 
 /// Keep file access in the CLI. No guest import or HTTP parameter can select a host path.
@@ -34,6 +36,10 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "serve".into());
     match command.as_str() {
+        "first-boot" => {
+            ensure!(args.next().is_none(), "{HELP}");
+            return first_boot::run();
+        }
         "serve" => {
             return server::serve(args.next().map(|p| p.parse()).transpose()?.unwrap_or(7321));
         }
@@ -49,6 +55,7 @@ fn main() -> Result<()> {
     let path = match first.as_str() {
         "--system" => Translation::System(match args.next().as_deref() {
             Some("domain") => SystemProfile::Domain,
+            Some("dispatch") => SystemProfile::Dispatch,
             Some("denied") => SystemProfile::Denied,
             Some("authority") => SystemProfile::Authority,
             Some("lifecycle") => SystemProfile::Lifecycle,
@@ -112,7 +119,11 @@ fn main() -> Result<()> {
                 bail!("{fault}")
             }
             ensure!(d.finished(), "instruction budget exhausted");
-            println!("{}  ({} C1 steps)", d.state()["results"], d.steps);
+            let state = d.state();
+            if let Some(result) = state["system"]["childResult"].as_str() {
+                println!("Child returned {result} (debugger observation)");
+            }
+            println!("{}  ({} C1 steps)", state["results"], d.steps);
         }
     }
     Ok(())
