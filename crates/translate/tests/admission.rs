@@ -1,0 +1,127 @@
+use c1_translate::{translate, translate_with_features};
+
+#[test]
+fn nan_debug_text_preserves_sign_and_payload() {
+    let bytes = wat::parse_str(
+        "(module (func f32.const -nan:0x12345 drop f64.const nan:0x123456789 drop))",
+    )
+    .unwrap();
+    let i = translate(&bytes).unwrap();
+    assert_eq!(i.wasm[0].text, "f32.const -nan:0x12345");
+    assert_eq!(i.wasm[2].text, "f64.const nan:0x123456789");
+}
+
+#[test]
+fn repeated_large_signatures_have_an_amplification_limit() {
+    let params = "i32 ".repeat(1000);
+    let functions = "(func (type 0)) ".repeat(1001);
+    let source = format!("(module (type (func (param {params}))) {functions})");
+    let error = match translate(&wat::parse_str(source).unwrap()) {
+        Ok(_) => panic!("oversized signatures must be rejected"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("signature slot limit"));
+}
+
+#[test]
+fn debug_memory_immediates_and_atomic_wat_spelling() {
+    let bytes = wat::parse_str("(module (memory 1 1 shared) (func i32.const 0 i32.atomic.load offset=8 drop i32.const 0 i32.load offset=17 align=1 drop))").unwrap();
+    let i = translate(&bytes).unwrap();
+    assert!(
+        i.wasm
+            .iter()
+            .any(|o| o.text == "i32.atomic.load 0 offset=8 align=4")
+    );
+    assert!(
+        i.wasm
+            .iter()
+            .any(|o| o.text == "i32.load 0 offset=17 align=1")
+    );
+}
+#[test]
+fn target_feature_gate_checks_actual_emitted_words() {
+    let bytes =
+        wat::parse_str("(module (func (result i32) i32.const 4 i32.const 2 i32.div_s))").unwrap();
+    assert_eq!(translate_with_features(&bytes, 0).unwrap().required, 0);
+    assert_eq!(
+        translate_with_features(&bytes, c1_isa::DIV)
+            .unwrap()
+            .required,
+        c1_isa::DIV
+    );
+    assert!(
+        translate_with_features(&bytes, 1 << 63)
+            .unwrap_err()
+            .to_string()
+            .contains("unknown target features")
+    );
+    for (source, feature) in [
+        (
+            "(module (func (result f32) f32.const 1 f32.sqrt))",
+            c1_isa::FP,
+        ),
+        (
+            "(module (memory 1) (func i32.const 0 i32.const 0 i32.const 1 memory.fill))",
+            c1_isa::BULK,
+        ),
+    ] {
+        let bytes = wat::parse_str(source).unwrap();
+        assert_eq!(
+            translate_with_features(&bytes, feature).unwrap().required,
+            feature
+        );
+        assert!(
+            translate_with_features(&bytes, 0)
+                .unwrap_err()
+                .to_string()
+                .contains(&format!("missing required mask {feature:#x}"))
+        );
+    }
+    let dead =
+        wat::parse_str("(module (func unreachable f32.const 1 f32.sqrt drop i64.div_u drop))")
+            .unwrap();
+    let image = translate_with_features(&dead, 0).unwrap();
+    assert_eq!(image.required, 0);
+    assert_eq!(image.functions.len(), 1);
+}
+#[test]
+fn unsupported_and_malformed_modules_never_publish_images() {
+    for source in [
+        "(module (import \"env\" \"f\" (func)))",
+        "(module (func (result v128) v128.const i32x4 0 0 0 0))",
+        "(module (type (struct (field i32))))",
+        "(module (memory 1) (data \"x\") (func data.drop 0))",
+        "(module (memory 1 1 shared) (func i32.const 0 i32.const 0 i64.const 0 memory.atomic.wait32 drop))",
+        "(module (table 1 funcref) (func i32.const 0 call_indirect))",
+        "(module (memory 4097))",
+        "(module (memory 0) (data (i32.const 0) \"x\"))",
+    ] {
+        assert!(
+            translate(&wat::parse_str(source).unwrap()).is_err(),
+            "accepted {source}"
+        );
+    }
+    let bytes = wat::parse_str("(module (func (result i32) i32.const 1))").unwrap();
+    for end in 0..bytes.len() {
+        let _ = translate(&bytes[..end]);
+    }
+    assert!(translate(b"not wasm").is_err());
+    assert!(
+        translate(&wat::parse_str("(module (func (result i32) i64.const 1))").unwrap()).is_err()
+    );
+}
+#[test]
+fn debug_preserves_names_labels_and_erased_instructions() {
+    let bytes = wat::parse_str(
+        r#"(module (func $named (export "run") (result i32)
+      block (result i32) i32.const 3 br 0 end))"#,
+    )
+    .unwrap();
+    let i = translate(&bytes).unwrap();
+    assert_eq!(i.functions[0].name, "named");
+    assert!(i.wasm.iter().any(|o| o.text == "br 0"));
+    assert!(i.wasm.iter().any(|o| o.text == "block (result i32)"));
+    for o in &i.wasm {
+        assert!(o.offset < bytes.len());
+    }
+}

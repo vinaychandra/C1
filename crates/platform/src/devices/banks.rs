@@ -1,0 +1,343 @@
+use super::{Devices, PhysicalReason, Source};
+use std::{collections::BTreeMap, ops::Range};
+
+pub const CONTROL_BASE: u64 = 0x8000_0000_0000_0000;
+pub const TIMER_FREQUENCY_HZ: u64 = 10_000_000;
+const PAGE: u64 = 0x10000;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Bank {
+    Controller,
+    Timer,
+    Control,
+}
+
+impl Bank {
+    fn width(self) -> u8 {
+        if self == Self::Controller { 4 } else { 8 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct BankRights {
+    read: bool,
+    write: bool,
+}
+
+impl BankRights {
+    pub const READ: Self = Self {
+        read: true,
+        write: false,
+    };
+    pub const WRITE: Self = Self {
+        read: false,
+        write: true,
+    };
+    pub const READ_WRITE: Self = Self {
+        read: true,
+        write: true,
+    };
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum AccessError {
+    Denied,
+    Physical(PhysicalReason),
+    /// Host invariant: execution has stopped. Not a guest refusal with a successor.
+    Stopped,
+}
+
+impl From<PhysicalReason> for AccessError {
+    fn from(reason: PhysicalReason) -> Self {
+        Self::Physical(reason)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Stop {
+    Shutdown(u64),
+    SystemReset(u64),
+    Fatal(u8),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteOutcome {
+    Continue,
+    Stop(Stop),
+}
+
+/// Standard non-software causes. Platform-specific codes use `reset_system_platform`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum DefaultResetCause {
+    Unknown = 0,
+    PowerOn = 1,
+    External = 3,
+    Watchdog = 4,
+    FatalRecovery = 5,
+    DebuggerRequested = 6,
+    Brownout = 7,
+    Thermal = 8,
+}
+
+#[derive(Debug)]
+struct Assignment {
+    bank: Bank,
+    owner: u64,
+    extent: Range<u64>,
+    rights: BankRights,
+}
+
+#[derive(Debug)]
+pub(super) struct Banks {
+    owners: [Option<u64>; 3],
+    assignments: BTreeMap<u64, Assignment>,
+    next_id: u64,
+    counter: u64,
+    compare: u64,
+    last_reset: (u8, u64),
+    stop: Option<Stop>,
+}
+
+impl Default for Banks {
+    fn default() -> Self {
+        Self {
+            owners: [None; 3],
+            assignments: BTreeMap::new(),
+            next_id: 1,
+            counter: 0,
+            compare: u64::MAX,
+            last_reset: (1, 0),
+            stop: None,
+        }
+    }
+}
+
+impl Devices {
+    pub fn max_source_id(&self) -> u32 {
+        self.controller.max_id()
+    }
+    pub fn timer_source(&self) -> u32 {
+        self.timer_source
+    }
+
+    /// Size of the dedicated bank in bytes, including its reserved holes.
+    pub fn bank_extent(&self, bank: Bank) -> u64 {
+        match bank {
+            Bank::Controller => controller_extent(self.max_source_id()),
+            Bank::Timer | Bank::Control => PAGE,
+        }
+    }
+
+    /// Provision an exclusive bank assignment from trusted platform state. Domain IDs must be
+    /// lifetime identities, not reusable indices. Extent and access offsets are bank-relative.
+    /// No live cross-owner transfer: this model has no independent bank-sanitization procedure.
+    pub fn assign_bank(
+        &mut self,
+        bank: Bank,
+        owner: u64,
+        extent: Range<u64>,
+        rights: BankRights,
+    ) -> Option<u64> {
+        if self.stop().is_some()
+            || extent.start >= extent.end
+            || extent.end > self.bank_extent(bank)
+        {
+            return None;
+        }
+        let current_owner = &mut self.banks.owners[bank as usize];
+        if current_owner.is_some_and(|id| id != owner) {
+            return None;
+        }
+        let id = self.banks.next_id;
+        self.banks.next_id = id.checked_add(1)?;
+        *current_owner = Some(owner);
+        self.banks.assignments.insert(
+            id,
+            Assignment {
+                bank,
+                owner,
+                extent,
+                rights,
+            },
+        );
+        Some(id)
+    }
+
+    /// Invalidate the reference synchronously; ownership persists until system reset.
+    pub fn revoke_assignment(&mut self, assignment: u64) -> bool {
+        self.banks.assignments.remove(&assignment).is_some()
+    }
+
+    fn authorize(
+        &self,
+        owner: u64,
+        assignment: u64,
+        offset: u64,
+        bytes: u8,
+        write: bool,
+    ) -> Result<Bank, AccessError> {
+        if self.stop().is_some() {
+            return Err(AccessError::Stopped);
+        }
+        let a = self
+            .banks
+            .assignments
+            .get(&assignment)
+            .ok_or(AccessError::Denied)?;
+        if a.owner != owner
+            || !(if write { a.rights.write } else { a.rights.read })
+            || !a.extent.contains(&offset)
+            || offset
+                .checked_add(u64::from(bytes))
+                .is_none_or(|end| end > a.extent.end)
+        {
+            return Err(AccessError::Denied);
+        }
+        if bytes != a.bank.width() {
+            return Err(PhysicalReason::UnsupportedWidth.into());
+        }
+        if !offset.is_multiple_of(u64::from(bytes)) {
+            return Err(PhysicalReason::UnsupportedAlignment.into());
+        }
+        Ok(a.bank)
+    }
+
+    /// Issue an authorized, synchronous bank read. Width is in bytes; reads are zero-extended.
+    pub fn read(
+        &self,
+        owner: u64,
+        assignment: u64,
+        offset: u64,
+        bytes: u8,
+    ) -> Result<u64, AccessError> {
+        match self.authorize(owner, assignment, offset, bytes, false)? {
+            Bank::Controller => Ok(u64::from(self.controller.read(offset)?)),
+            Bank::Timer => match offset {
+                0 => Ok(self.banks.counter),
+                8 => Ok(self.banks.compare),
+                16 => Ok(TIMER_FREQUENCY_HZ),
+                _ => Err(PhysicalReason::Unmapped.into()),
+            },
+            Bank::Control => match offset {
+                0 | 8 => Err(PhysicalReason::UnsupportedOperation.into()),
+                16 => Ok(u64::from(self.banks.last_reset.0)),
+                24 => Ok(self.banks.last_reset.1),
+                _ => Err(PhysicalReason::Unmapped.into()),
+            },
+        }
+    }
+
+    /// Issue an authorized, synchronous bank write. A confirmed stop has no guest successor.
+    pub fn write(
+        &mut self,
+        owner: u64,
+        assignment: u64,
+        offset: u64,
+        bytes: u8,
+        value: u64,
+    ) -> Result<WriteOutcome, AccessError> {
+        match self.authorize(owner, assignment, offset, bytes, true)? {
+            Bank::Controller => self.controller.write(offset, value as u32)?,
+            Bank::Timer => match offset {
+                0 | 16 => return Err(PhysicalReason::UnsupportedOperation.into()),
+                8 => {
+                    self.banks.compare = value;
+                    self.sample_timer();
+                }
+                _ => return Err(PhysicalReason::Unmapped.into()),
+            },
+            Bank::Control => {
+                let stop = match offset {
+                    0 => Stop::Shutdown(value),
+                    8 => Stop::SystemReset(value),
+                    16 | 24 => return Err(PhysicalReason::UnsupportedOperation.into()),
+                    _ => return Err(PhysicalReason::Unmapped.into()),
+                };
+                self.banks.stop = Some(stop);
+                return Ok(WriteOutcome::Stop(stop));
+            }
+        }
+        Ok(WriteOutcome::Continue)
+    }
+
+    fn sample_timer(&mut self) {
+        let asserted = self.banks.compare != u64::MAX && self.banks.counter >= self.banks.compare;
+        self.controller.sources[self.timer_source as usize].set_input(asserted);
+    }
+
+    /// Advance virtual time without execution, wrapping modulo 2^64. Insert a boundary at a
+    /// deadline if the adapter needs to observe delivery/wake before the end of a tick batch.
+    pub fn advance_ticks(&mut self, ticks: u64) {
+        self.banks.counter = self.banks.counter.wrapping_add(ticks);
+        self.sample_timer();
+    }
+
+    pub fn stop(&self) -> Option<Stop> {
+        self.banks.stop
+    }
+
+    /// Latch core containment without completing a source or replacing an accepted stop command.
+    pub fn fatal(&mut self, reason: u8) {
+        if self.banks.stop.is_none() {
+            self.ie = false;
+            self.banks.stop = Some(Stop::Fatal(reason));
+        }
+    }
+
+    /// Warm device reset. Preserve timer time, comparator, reset report and bank owners.
+    /// Provider must quiesce old CPU work and validate/publish new boot state before executing.
+    pub fn reset_core(&mut self) {
+        if matches!(self.stop(), Some(Stop::Shutdown(_) | Stop::SystemReset(_))) {
+            return;
+        }
+        self.reset_core_state();
+    }
+
+    fn reset_core_state(&mut self) {
+        for s in &mut self.controller.sources {
+            *s = Source::new(s.wiring, s.high);
+        }
+        self.controller.errors = 0;
+        self.controller.next.fill(0);
+        self.ie = false;
+        self.episode = None;
+        self.banks.assignments.clear();
+        self.banks.stop = None;
+    }
+
+    pub fn reset_system(&mut self, cause: DefaultResetCause) {
+        self.reset_system_state(cause as u8, 0);
+    }
+
+    pub fn reset_system_platform(&mut self, cause: u8) -> bool {
+        if cause < 128 {
+            return false;
+        }
+        self.reset_system_state(cause, 0);
+        true
+    }
+
+    /// Apply a previously confirmed software reset, including its full-width reason.
+    pub fn apply_requested_reset(&mut self) -> bool {
+        let Some(Stop::SystemReset(reason)) = self.stop() else {
+            return false;
+        };
+        self.reset_system_state(2, reason);
+        true
+    }
+
+    fn reset_system_state(&mut self, cause: u8, reason: u64) {
+        // All built-in registers are synchronous; no posted writes or DMA to drain here.
+        self.banks.counter = 0;
+        self.banks.compare = u64::MAX;
+        self.banks.last_reset = (cause, reason);
+        self.banks.owners.fill(None);
+        self.sample_timer();
+        self.reset_core_state();
+    }
+}
+
+pub(super) fn controller_extent(max_id: u32) -> u64 {
+    PAGE * (1 + (u64::from(max_id) + 1).div_ceil(4096))
+}

@@ -1,0 +1,12 @@
+[package]
+name = "c1-platform"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+c1-isa = { path = "../isa" }
+c1-cpu = { path = "../cpu" }
+
+[dev-dependencies]
+wat.workspace = true

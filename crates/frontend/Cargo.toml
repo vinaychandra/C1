@@ -1,0 +1,15 @@
+[package]
+name = "c1-frontend"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+wasmparser.workspace = true
+anyhow.workspace = true
+gimli = { version = "0.34", default-features = false, features = ["read", "std"] }
+tempfile = "3"
+libc = "0.2"
+
+[dev-dependencies]
+wat.workspace = true

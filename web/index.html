@@ -1,0 +1,695 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C1 Lab · Execution workbench</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #111719; --surface: #182023; --well: #141b1e; --raised: #212c30;
+  --line: #354247; --text: #edf3ed; --muted: #a9bab9; --dim: #91a6a7;
+  --signal: #d4ee91; --signal-bg: #303c27; --red: #ff9f9d; --blue: #9ed7e7;
+  --mono: ui-monospace, 'SF Mono', Consolas, 'Liberation Mono', monospace;
+  --code: 13px/24px var(--mono); --row: 24px; --pad: 10px;
+  font: 14px/1.45 'Avenir Next', 'Segoe UI', sans-serif;
+  background: var(--bg); color: var(--text);
+}
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; }
+button, input, select, textarea { font: inherit; }
+button, input, select {
+  border: 1px solid var(--line); border-radius: 5px; background: var(--raised); color: var(--text);
+  min-height: 34px; padding: 4px 10px;
+}
+button { cursor: pointer; font-weight: 600; }
+button:hover:not(:disabled), select:hover, input:hover { border-color: var(--dim); }
+button:disabled { cursor: default; opacity: .52; }
+:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+[hidden] { display: none !important; }
+.shell { width: min(100%, 1800px); margin: auto; padding: 22px clamp(12px, 2.5vw, 36px) 24px; }
+.mast { display: flex; align-items: center; justify-content: space-between; gap: 14px; margin-bottom: 16px; }
+.brand { display: flex; align-items: center; gap: 12px; }
+.mark { font: 700 16px var(--mono); color: var(--signal); border: 1px solid #637657; padding: 8px; border-radius: 5px; }
+h1, h2, p, pre { margin: 0; }
+h1 { font-size: 21px; letter-spacing: -.025em; line-height: 1.2; }
+.kicker, .tag, .legend, .pane-note { font: 11px/1.45 var(--mono); color: var(--muted); }
+.kicker { text-transform: uppercase; letter-spacing: .095em; }
+.status { display: inline-flex; align-items: center; gap: 8px; font: 12px var(--mono); color: var(--muted); }
+.status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; flex: none; }
+.status[data-tone='active'] { color: var(--signal); }
+.status[data-tone='error'] { color: var(--red); }
+.controls, .workbench, .inspector { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.controls { margin-bottom: 12px; }
+.bar { display: flex; flex-wrap: wrap; align-items: center; gap: 7px 9px; padding: 9px 12px; }
+.bar + .bar { border-top: 1px solid var(--line); }
+.field { display: inline-flex; align-items: center; gap: 6px; min-width: 0; color: var(--muted); }
+.field input:not([type='checkbox']) { font: 12px var(--mono); }
+#entry { width: 8ch; box-sizing: content-box; }
+#args { width: 15ch; box-sizing: content-box; }
+input[type='checkbox'] { accent-color: var(--signal); min-height: auto; }
+.primary { background: var(--signal); color: #202916; border-color: var(--signal); }
+.primary:hover:not(:disabled) { background: #e3f9b8; }
+.spacer { flex: 1; }
+.group { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; }
+.group + .group { border-left: 1px solid var(--line); padding-left: 10px; }
+#activity { font: 12px var(--mono); color: var(--muted); }
+#error { margin-bottom: 12px; padding: 10px 12px; border: 1px solid #865654; border-radius: 6px; color: var(--red); background: #2d2021; }
+#error pre, .data-text, .memory-text { font: 12px/1.65 var(--mono); }
+#error pre, .data-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+#error pre { max-height: 160px; overflow: auto; }
+.workbench { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); overflow: hidden; }
+.pane { min-width: 0; }
+.pane + .pane { border-left: 1px solid var(--line); }
+.pane-head { min-height: 43px; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 11px; border-bottom: 1px solid var(--line); }
+.pane-head h2 { font-size: 14px; font-weight: 650; display: flex; gap: 8px; align-items: center; }
+.ordinal { color: var(--signal); font: 11px var(--mono); }
+.pane-note { text-align: right; }
+.code { height: clamp(258px, 45vh, 650px); background: var(--well); font: var(--code); tab-size: 4; }
+.code-list { overflow: auto; padding: var(--pad) 0; }
+.editor { display: grid; grid-template-columns: 52px minmax(0, 1fr); }
+.gutter, .editor-body { position: relative; overflow: hidden; }
+.gutter { border-right: 1px solid var(--line); overflow: clip; }
+#gutter-lines, #mirror { position: absolute; inset: var(--pad) auto auto 0; min-width: 100%; }
+#mirror { margin: 0; pointer-events: none; color: var(--text); }
+#source {
+  position: absolute; inset: 0; width: 100%; height: 100%; margin: 0;
+  border: 0; padding: var(--pad) 10px; resize: none; overflow: auto;
+  background: transparent; color: transparent; caret-color: var(--text); -webkit-text-fill-color: transparent;
+  outline-offset: -2px; white-space: pre;
+}
+#source, #mirror, .source-row { font: var(--code); letter-spacing: normal; tab-size: 4; font-variant-ligatures: none; }
+#source::selection { background: #7ea69566; }
+.source-row { min-height: var(--row); padding: 0 10px; white-space: pre; }
+.list-body { min-width: 100%; width: max-content; }
+.code-row { display: flex; align-items: start; min-width: 100%; min-height: var(--row); white-space: pre; }
+.code-row.current, .source-row.current, .gutter-btn.current { background: var(--signal-bg); }
+.current .address, .gutter-btn.current { color: var(--signal); }
+.address { color: var(--dim); min-width: 8ch; text-align: right; margin-right: 12px; }
+.code-row .word { color: var(--dim); margin-right: 10px; }
+.insn { padding-right: 16px; }
+.bp, .gutter-btn { font: var(--code); line-height: var(--row); min-height: var(--row); border: 0; border-radius: 0; padding: 0 3px; background: transparent; color: var(--dim); }
+.bp { width: 26px; flex: none; }
+.gutter-btn { width: 100%; display: block; text-align: right; padding-right: 7px; }
+.gutter-btn:not(button), .bp:not(button) { display: block; }
+.bp-dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; border: 1px solid transparent; margin-right: 5px; }
+.bp .bp-dot, .legend .bp-dot { margin-right: 0; }
+button:hover .bp-dot, button:focus-visible .bp-dot { border-color: var(--red); }
+.is-break .bp-dot, .legend .bp-dot { background: var(--red); }
+.code-row:focus-within, .gutter-btn:focus-visible { outline-offset: -2px; }
+.empty { padding: 9px 14px; color: var(--muted); font: 12px/1.7 var(--mono); }
+.kw { color: var(--blue); } .num { color: #edc895; } .comment { color: var(--dim); }
+.inspector { margin-top: 12px; }
+.regs { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); margin: 0; }
+.regs > div { padding: 9px 12px; min-width: 0; }
+.regs > div + div { border-left: 1px solid var(--line); }
+.regs dt { font: 11px var(--mono); color: var(--muted); }
+.regs dd { margin: 4px 0 0; font: 13px var(--mono); overflow-wrap: anywhere; }
+.rail { display: flex; flex-wrap: wrap; gap: 5px; align-items: center; border-top: 1px solid var(--line); padding: 7px 9px; }
+.rail h2 { padding: 0 5px; margin-right: 8px; }
+.rail h2 { font-size: 13px; }
+.rail button { background: transparent; border-color: transparent; color: var(--muted); min-height: 29px; }
+.rail button[aria-pressed='true'] { background: var(--raised); color: var(--signal); border-color: var(--line); }
+#details { min-height: 75px; max-height: 260px; overflow: auto; padding: 10px 14px; background: var(--well); border-radius: 0 0 8px 8px; }
+.details-title { font-weight: 700; margin-bottom: 4px; }
+.slots { margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(min(203px, 100%), 1fr)); gap: 3px 20px; }
+.slots > div { display: flex; gap: 8px; align-items: baseline; font: 12px/1.7 var(--mono); }
+.slots dt { color: var(--muted); } .slots dd { margin: 0; overflow-wrap: anywhere; min-width: 0; }
+footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
+.active-dot { color: var(--signal); }
+@media (max-width: 930px) { .pane-note { display: none; } #activity { width: 100%; } }
+@media (max-width: 740px) {
+  .workbench { grid-template-columns: minmax(0, 1fr); }
+  .pane + .pane { border-left: 0; border-top: 1px solid var(--line); }
+  .pane-note { display: block; }
+  .code { height: clamp(220px, 38vh, 360px); }
+  .regs { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .regs > div:nth-child(n+5) { border-top: 1px solid var(--line); }
+  .regs > div:nth-child(5) { border-left: 0; }
+  .bar button, .bar select, .bar input:not([type='checkbox']), .rail button { min-height: 44px; }
+  .group + .group { border: 0; padding: 0; }
+}
+@media (forced-colors: active) {
+  #source { color: CanvasText; -webkit-text-fill-color: CanvasText; }
+  #mirror { visibility: hidden; }
+  .code-row.current, .gutter-btn.current { outline: 1px solid Highlight; outline-offset: -1px; }
+  .is-break .bp-dot { background: LinkText; forced-color-adjust: none; }
+}
+</style>
+</head>
+<body>
+<main class="shell">
+  <header class="mast">
+    <div class="brand"><span class="mark" aria-hidden="true">C1</span><div><p class="kicker">Execution workbench</p><h1>C1 Lab</h1></div></div>
+    <span class="status" id="status" role="status">Not compiled</span>
+  </header>
+  <section class="controls" aria-label="Build and execution controls">
+    <form class="bar" id="build">
+      <label class="field">Input <select id="language"><option value="rust">Rust</option><option value="wat">WAT</option><option value="wasm">Wasm hex</option></select></label>
+      <label class="field">Example <select id="examples"><option value="">Choose…</option><option value="rustLoop">Rust · wrapping sum</option><option value="watCall">WAT · function call</option><option value="watMemory">WAT · memory round-trip</option></select></label>
+      <label class="field">Entry <input id="entry" value="run" spellcheck="false" autocomplete="off" required></label>
+      <label class="field">Args <input id="args" value="8" placeholder="e.g. 8, -2" title="Comma-separated arguments" spellcheck="false" autocomplete="off"></label>
+      <label class="field" title="Optimize Rust at compile time; source mappings may be coarser"><input id="optimized" type="checkbox"> Optimize</label>
+      <button type="submit" class="primary" id="compile">Compile</button>
+    </form>
+    <div class="bar">
+      <div class="group" aria-label="Execution">
+        <button type="button" id="run">Run</button>
+        <button type="button" data-step="reset" title="Re-instantiate the current program">Reset</button>
+        <button type="button" id="verify" title="Compare this execution with the reference engine">Verify</button>
+      </div>
+      <div class="group" aria-label="Step modes">
+        <span class="tag">STEP</span>
+        <button type="button" data-step="isa" title="Step one C1 instruction">C1</button>
+        <button type="button" data-step="wasm" title="Step to the next Wasm boundary">Wasm</button>
+        <button type="button" data-step="source" title="Step to the next mapped Rust source line (Wasm boundary if unmapped)">Source</button>
+        <button type="button" data-step="over" title="Step over calls">Over</button>
+        <button type="button" data-step="out" title="Step out of the current function">Out</button>
+      </div>
+      <span class="spacer"></span><span id="activity">Compile to begin</span>
+    </div>
+  </section>
+  <section id="error" role="alert" hidden><pre id="error-text"></pre></section>
+  <section class="workbench" aria-label="Synchronized code views">
+    <section class="pane" aria-labelledby="source-heading">
+      <header class="pane-head"><h2 id="source-heading"><span class="ordinal">01</span> <span id="source-title">Rust source</span></h2><span class="pane-note" id="source-note">editable</span></header>
+      <div class="code editor">
+        <div class="gutter"><div id="gutter-lines"></div></div>
+        <div class="editor-body"><div id="mirror" aria-hidden="true"></div><textarea id="source" aria-label="Source code" wrap="off" spellcheck="false" autocorrect="off" autocapitalize="off"></textarea></div>
+      </div>
+    </section>
+    <section class="pane" aria-labelledby="wasm-heading">
+      <header class="pane-head"><h2 id="wasm-heading"><span class="ordinal">02</span> WebAssembly</h2><span class="pane-note" id="wasm-note">byte offsets</span></header>
+      <div id="wasm-scroll" class="code code-list" tabindex="0" aria-label="Wasm disassembly"><div class="list-body" id="wasm-code"></div></div>
+    </section>
+    <section class="pane" aria-labelledby="isa-heading">
+      <header class="pane-head"><h2 id="isa-heading"><span class="ordinal">03</span> C1 native</h2><span class="pane-note" id="isa-note">byte PCs</span></header>
+      <div id="isa-scroll" class="code code-list" tabindex="0" aria-label="C1 disassembly"><div class="list-body" id="isa-code"></div></div>
+    </section>
+  </section>
+  <section class="inspector" aria-labelledby="inspector-heading">
+    <dl class="regs">
+      <div><dt>PC</dt><dd id="reg-pc">—</dd></div><div><dt>SP</dt><dd id="reg-sp">—</dd></div>
+      <div><dt>FP</dt><dd id="reg-fp">—</dd></div><div><dt>CSP</dt><dd id="reg-csp">—</dd></div>
+      <div><dt>DEPTH</dt><dd id="reg-depth">—</dd></div><div><dt>FUNCTION</dt><dd id="reg-function">—</dd></div>
+      <div><dt>STEPS</dt><dd id="reg-steps">—</dd></div>
+    </dl>
+    <div class="rail"><h2 id="inspector-heading">Inspect</h2>
+      <button type="button" data-inspect="stack" aria-pressed="true" aria-controls="details">Stack</button>
+      <button type="button" data-inspect="memory" aria-pressed="false" aria-controls="details">Memory</button>
+      <button type="button" data-inspect="globals" aria-pressed="false" aria-controls="details">Globals</button>
+      <button type="button" data-inspect="result" aria-pressed="false" aria-controls="details">Results / fault</button>
+      <button type="button" data-inspect="verify" aria-pressed="false" aria-controls="details">Verification</button>
+    </div>
+    <div id="details" tabindex="0" role="region" aria-label="Stack inspector"></div>
+  </section>
+  <footer class="legend"><span><span class="active-dot">▸</span> Highlight marks the next instruction or fault</span><span><span class="bp-dot"></span> Click a mapped gutter to toggle a breakpoint</span></footer>
+</main>
+<script>
+'use strict';
+
+const examples = {
+  rustLoop: { language: 'rust', args: '8', source: `// Sum the integers from 1 through n (wrapping i32 arithmetic).
+pub fn run(n: i32) -> i32 {
+    let mut sum = 0i32;
+    let mut i = n;
+    while i > 0 {
+        sum = sum.wrapping_add(i);
+        i = i.wrapping_sub(1);
+    }
+    sum
+}
+` },
+  watCall: { language: 'wat', args: '6', source: `;; Use Step Over or Step Out at the call boundary.
+(module
+  (func $double (param i32) (result i32)
+    local.get 0
+    i32.const 2
+    i32.mul)
+  (func (export "run") (param i32) (result i32)
+    local.get 0
+    call $double
+    i32.const 1
+    i32.add))
+` },
+  watMemory: { language: 'wat', args: '42', source: `;; Inspect memory after the store and before the load.
+(module
+  (memory 1)
+  (func (export "run") (param i32) (result i32)
+    i32.const 16
+    local.get 0
+    i32.store
+    i32.const 16
+    i32.load))
+` },
+  wasm: { language: 'wasm', args: '', source: '' }
+};
+
+function compileInput(language, source, optimized, entry, rawArgs) {
+  const args = rawArgs.trim() ? rawArgs.split(',').map(arg => arg.trim()) : [];
+  if (args.some(arg => !arg)) throw new Error('Arguments must be comma-separated with no empty entries.');
+  if (!entry.trim()) throw new Error('Enter an exported function name.');
+  if (!source.trim()) throw new Error('Enter source code or choose an example.');
+  return { language, source, optimized: language === 'rust' && optimized, entry: entry.trim(), args };
+}
+
+// Source and Wasm breakpoints resolve to the first native instruction at each location.
+// Native breakpoints always retain byte-PC precision, including the second word of a lowering.
+function breakpointMap(program) {
+  const source = new Map(), wasm = new Map();
+  for (const { pc, op } of program.isa) {
+    if (op == null || !program.wasm[op]) continue;
+    if (!wasm.has(op)) wasm.set(op, pc);
+    const line = program.wasm[op].line;
+    if (line > 0 && !source.has(line)) source.set(line, pc);
+  }
+  return { source, wasm };
+}
+
+function canAdvance(view) {
+  return !!view.state && !['done', 'fault'].includes(view.state.stop);
+}
+
+function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
+  const view = { program: null, state: null, breakpoints: new Set(), running: false,
+    pending: '', error: '', verification: null, dirty: false, stopMode: '' };
+  let revision = 0, runVersion = 0;
+  const emit = () => render(view);
+  function clearSession() {
+    Object.assign(view, { program: null, state: null, breakpoints: new Set(), verification: null });
+  }
+  function invalidate() {
+    ++revision;
+    ++runVersion;
+    clearSession();
+    Object.assign(view, { running: false, error: '', dirty: true });
+    // Keep the in-flight lock until the old request settles; aborting fetch need not abort the server.
+    emit();
+  }
+  async function request(payload, accept) {
+    const submitted = revision;
+    view.pending = payload.mode || payload.action;
+    view.error = '';
+    emit();
+    try {
+      const data = await send(payload);
+      if (submitted !== revision) return false;
+      accept(data);
+      return true;
+    } catch (error) {
+      if (submitted === revision) {
+        if (payload.action === 'step') clearSession(); // The server may have advanced without a reply.
+        view.running = false;
+        view.error = error.message || String(error);
+      }
+      return false;
+    } finally {
+      view.pending = '';
+      emit();
+    }
+  }
+  async function compile(input) {
+    if (view.pending || view.running) return;
+    clearSession();
+    view.dirty = false;
+    return request({ action: 'compile', ...input }, data => {
+      Object.assign(view, { program: data, state: data.state, stopMode: '' });
+    });
+  }
+  function move(mode) {
+    const breakpoints = [...view.breakpoints].sort((a, b) => a - b);
+    return request({ action: 'step', id: view.program.id, mode, breakpoints }, data => {
+      view.state = data;
+      view.stopMode = mode;
+      view.verification = null;
+      if (data.stop !== 'budget') view.running = false;
+    });
+  }
+  async function step(mode) {
+    if (!view.program || view.pending || view.running || (mode !== 'reset' && !canAdvance(view))) return;
+    return move(mode);
+  }
+  function run() {
+    if (!canAdvance(view) || view.running || view.pending) return;
+    const token = ++runVersion;
+    view.running = true;
+    async function tick() {
+      if (token !== runVersion || !view.running) return;
+      if (await move('run') && token === runVersion && view.running) schedule(tick);
+    }
+    void tick();
+  }
+  function pause() {
+    if (!view.running) return;
+    ++runVersion;
+    view.running = false;
+    emit();
+  }
+  async function verify() {
+    if (!view.program || view.pending || view.running) return;
+    view.verification = null;
+    return request({ action: 'verify', id: view.program.id }, data => { view.verification = data; });
+  }
+  function toggleBreakpoint(pc) {
+    if (!view.program || view.running || view.pending) return;
+    const next = new Set(view.breakpoints);
+    if (next.has(pc)) next.delete(pc); else next.add(pc);
+    view.breakpoints = next;
+    emit();
+  }
+  return { view, invalidate, compile, step, run, pause, verify, toggleBreakpoint };
+}
+
+async function post(payload) {
+  const response = await fetch('/api', {
+    method: 'POST', mode: 'same-origin', cache: 'no-store', redirect: 'error',
+    headers: { 'Content-Type': 'application/json', 'X-C1': '1' },
+    body: JSON.stringify(payload)
+  });
+  const data = await response.json().catch(() => {
+    throw new Error(`Expected JSON from /api (HTTP ${response.status}). Open the workbench through the C1 lab server.`);
+  });
+  if (!response.ok) throw new Error(data?.error || `Request failed (HTTP ${response.status}).`);
+  return data;
+}
+
+function mount() {
+  const $ = id => document.getElementById(id);
+  const stepButtons = [...document.querySelectorAll('[data-step]')];
+  const inspectButtons = [...document.querySelectorAll('[data-inspect]')];
+  const regions = { stack: 'Stack', memory: 'Memory', globals: 'Globals', result: 'Results and fault', verify: 'Verification' };
+  const stopNames = { ready: 'Ready', step: 'Stepped', budget: 'Budget reached', breakpoint: 'Breakpoint', done: 'Completed', fault: 'Fault' };
+  const labels = { rust: 'Rust source', wat: 'WAT source', wasm: 'Wasm hex' };
+  const source = $('source');
+  const gutter = $('gutter-lines');
+  const mirror = $('mirror');
+  const rows = { source: new Map(), gutter: new Map(), wasm: new Map(), isa: new Map() };
+  const bpButtons = new Map();
+  let links = breakpointMap({ isa: [] }), inspector = 'stack';
+  let lastProgram, lastState, lastBreakpoints, lastVerification, lastInspector, lastLock;
+  let renderedSource, renderedLanguage, localError = '';
+  let markers = [];
+  const model = createDebugger(post, render);
+
+  function node(tag, className, text) {
+    const el = document.createElement(tag);
+    if (className) el.className = className;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+  function hex(value, width = 0) {
+    return Number.isSafeInteger(value) ? '0x' + value.toString(16).padStart(width, '0') : '—';
+  }
+  function addGutter(pc, label, line = null) {
+    const cls = line == null ? 'bp' : 'gutter-btn';
+    const el = node(pc == null ? 'span' : 'button', cls);
+    if (pc != null) {
+      el.type = 'button';
+      el.dataset.pc = String(pc);
+      el.dataset.label = label;
+      el.append(node('span', 'bp-dot'));
+      if (!bpButtons.has(pc)) bpButtons.set(pc, []);
+      bpButtons.get(pc).push(el);
+    } else if (line == null) {
+      el.setAttribute('aria-hidden', 'true');
+    }
+    if (line != null) el.append(document.createTextNode(String(line)));
+    return el;
+  }
+  function tokens(el, text, language) {
+    // Lightweight lexical coloring; the real textarea is the only editable/control surface.
+    const pattern = language === 'rust'
+      ? /\/\/.*|"(?:\\.|[^"\\])*"|\b(?:pub|fn|let|mut|while|if|else|loop|return|i32|i64)\b|\b\d[\w]*\b/g
+      : language === 'wat' ? /;;.*|"(?:\\.|[^"\\])*"|\b(?:module|func|export|result|param|memory)\b|\b\d[\w]*\b/g : null;
+    if (!pattern) { el.textContent = text; return; }
+    let end = 0;
+    for (const match of text.matchAll(pattern)) {
+      const word = match[0];
+      el.append(document.createTextNode(text.slice(end, match.index)));
+      const kind = word.startsWith('//') || word.startsWith(';;') ? 'comment' : /^[\d"]/.test(word) ? 'num' : 'kw';
+      el.append(node('span', kind, word));
+      end = match.index + word.length;
+    }
+    el.append(document.createTextNode(text.slice(end)));
+  }
+  function syncEditor() {
+    gutter.style.transform = `translateY(${-source.scrollTop}px)`;
+    mirror.style.transform = `translate(${-source.scrollLeft}px, ${-source.scrollTop}px)`;
+  }
+  function drawSource() {
+    const language = $('language').value;
+    const lineMap = language === 'rust' ? links.source : new Map();
+    const contents = document.createDocumentFragment();
+    const numbers = document.createDocumentFragment();
+    rows.source.clear(); rows.gutter.clear();
+    source.value.split('\n').forEach((text, index) => {
+      const line = index + 1;
+      const visible = node('div', 'source-row');
+      tokens(visible, text, language);
+      contents.append(visible);
+      rows.source.set(line, visible);
+      const button = addGutter(lineMap.get(line), `Rust line ${line}`, line);
+      numbers.append(button);
+      rows.gutter.set(line, button);
+    });
+    mirror.replaceChildren(contents);
+    gutter.replaceChildren(numbers);
+    $('source-title').textContent = labels[language];
+    $('source-note').textContent = language === 'wasm' ? 'paste hex bytes' : 'editable';
+    renderedSource = source.value;
+    renderedLanguage = language;
+    syncEditor();
+  }
+  function drawList(kind, list, describe) {
+    const body = $(`${kind}-code`);
+    const items = rows[kind];
+    items.clear();
+    if (!list.length) {
+      body.replaceChildren(node('p', 'empty', `Compile to view ${kind === 'wasm' ? 'Wasm operations' : 'native instructions'}.`));
+      return;
+    }
+    const fragment = document.createDocumentFragment();
+    list.forEach((item, index) => {
+      const { key, pc, label, address, word, title } = describe(item, index);
+      const row = node('div', 'code-row');
+      row.title = title;
+      row.append(addGutter(pc, label), node('span', 'address', address));
+      if (word != null) row.append(node('span', 'word', word));
+      row.append(node('span', 'insn', item.text));
+      fragment.append(row);
+      items.set(key, row);
+    });
+    body.replaceChildren(fragment);
+    $(`${kind}-scroll`).scrollTop = 0;
+    $(`${kind}-scroll`).scrollLeft = 0;
+  }
+  function reveal(scroller, y, lineHeight) {
+    const margin = lineHeight;
+    if (y < scroller.scrollTop + margin || y + lineHeight > scroller.scrollTop + scroller.clientHeight - margin) {
+      scroller.scrollTop = Math.max(0, y - (scroller.clientHeight - lineHeight) / 2);
+    }
+  }
+  function drawPosition(state) {
+    for (const mark of markers) { mark.classList.remove('current'); mark.removeAttribute('aria-current'); }
+    markers = [];
+    if (!state || state.stop === 'done') return;
+    const lineHeight = parseFloat(getComputedStyle(source).lineHeight);
+    if ($('language').value === 'rust' && state.line > 0 && rows.source.has(state.line)) {
+      markers.push(rows.source.get(state.line), rows.gutter.get(state.line));
+      rows.gutter.get(state.line).setAttribute('aria-current', 'location');
+      reveal(source, rows.source.get(state.line).offsetTop + mirror.offsetTop, lineHeight);
+      syncEditor();
+    }
+    for (const [kind, key] of [['wasm', state.op], ['isa', state.pc]]) {
+      const row = rows[kind].get(key);
+      if (!row) continue;
+      markers.push(row);
+      row.setAttribute('aria-current', 'location');
+      const scroll = $(`${kind}-scroll`);
+      reveal(scroll, row.getBoundingClientRect().top - scroll.getBoundingClientRect().top + scroll.scrollTop, lineHeight);
+    }
+    for (const mark of markers) mark.classList.add('current');
+  }
+  function markBreakpoints(view) {
+    const locked = !!view.pending || view.running;
+    for (const [pc, buttons] of bpButtons) {
+      const set = view.breakpoints.has(pc);
+      for (const button of buttons) {
+        // Keep focused gutters in the DOM while an execution request completes.
+        button.setAttribute('aria-disabled', String(locked));
+        button.setAttribute('aria-pressed', String(set));
+        button.classList.toggle('is-break', set);
+        const label = `${set ? 'Remove' : 'Set'} breakpoint: ${button.dataset.label} → ${hex(pc, 4)}`;
+        button.setAttribute('aria-label', label);
+        button.title = label;
+      }
+    }
+    lastLock = locked;
+  }
+  function message(text) { $('details').replaceChildren(node('p', 'tag', text)); }
+  function slots(values, offset) {
+    const list = node('dl', 'slots');
+    values.forEach((value, index) => {
+      const row = node('div');
+      row.append(node('dt', '', offset(index)), node('dd', '', value));
+      list.append(row);
+    });
+    return list;
+  }
+  function drawInspector(view) {
+    const details = $('details');
+    const { state, verification } = view;
+    const stack = state?.stack || [], globals = state?.globals || [];
+    for (const button of inspectButtons) {
+      const key = button.dataset.inspect;
+      button.setAttribute('aria-pressed', String(inspector === key));
+      const counts = { stack: stack.length, globals: globals.length };
+      const base = { result: 'Results / fault' }[key] || regions[key];
+      button.textContent = base + (counts[key] ? ` · ${counts[key]}` : '') +
+        (key === 'result' && state?.fault ? ' !' : '') + (key === 'verify' && verification ? ` · ${verification.status}` : '');
+    }
+    details.setAttribute('aria-label', regions[inspector] + ' inspector');
+    if (lastInspector !== inspector) details.scrollTop = 0;
+    if (!state) { message('No machine state. Compile a program to inspect it.'); return; }
+    switch (inspector) {
+      case 'stack':
+        if (stack.length) details.replaceChildren(slots(stack, index => hex(((state.stackBase ?? 0) + index) * 8, 4)));
+        else message('Stack is empty.');
+        break;
+      case 'globals':
+        if (globals.length) details.replaceChildren(slots(globals, index => `#${index}`));
+        else message('No globals.');
+        break;
+      case 'memory':
+        if (state.memory) details.replaceChildren(node('pre', 'memory-text', state.memory));
+        else message('No memory preview.');
+        break;
+      case 'result':
+        if (state.fault != null) details.replaceChildren(node('div', 'details-title', `Fault at ${hex(state.pc, 4)}`), node('pre', 'data-text', state.fault));
+        else if (state.results?.length) details.replaceChildren(slots(state.results, index => `#${index}`));
+        else if (state.results || state.stop === 'done') message('Execution completed without return values.');
+        else message('Execution has not returned.');
+        break;
+      case 'verify':
+        if (verification) details.replaceChildren(node('div', 'details-title', verification.status), node('pre', 'data-text', verification.detail));
+        else message('Select Verify for the reference-engine comparison.');
+        break;
+    }
+  }
+  function render(view) {
+    const { program, state } = view;
+    const rebuilt = program !== lastProgram || source.value !== renderedSource || $('language').value !== renderedLanguage;
+    if (rebuilt) {
+      links = program ? breakpointMap(program) : breakpointMap({ isa: [] });
+      bpButtons.clear();
+      drawSource();
+      drawList('wasm', program?.wasm || [], (op, index) => ({ key: index, pc: links.wasm.get(index),
+        label: `Wasm offset ${hex(op.offset, 4)}`, address: hex(op.offset, 4),
+        title: `Function ${op.function}${op.line > 0 ? ` · Rust line ${op.line}` : ''}` }));
+      drawList('isa', program?.isa || [], op => ({ key: op.pc, pc: op.pc, label: 'C1 byte PC',
+        address: hex(op.pc, 4), word: op.word, title: op.op != null ? `Wasm operation #${op.op}` : 'No Wasm origin' }));
+      $('wasm-note').textContent = program ? `${program.wasm.length} ops · offsets` : 'byte offsets';
+      $('isa-note').textContent = program ? `${program.isa.length} words · PCs` : 'byte PCs';
+    }
+    if (rebuilt || view.breakpoints !== lastBreakpoints || (!!view.pending || view.running) !== lastLock) markBreakpoints(view);
+    if (rebuilt || state !== lastState) drawPosition(state);
+    if (state !== lastState && state && (state.stop === 'done' || state.stop === 'fault')) inspector = 'result';
+    if (state !== lastState || view.verification !== lastVerification || inspector !== lastInspector) drawInspector(view);
+    for (const reg of ['pc', 'sp', 'fp', 'csp', 'depth', 'function', 'steps']) {
+      const value = state?.[reg];
+      $('reg-' + reg).textContent = value == null ? '—' : reg === 'function'
+        ? (program?.functions[value]?.name || `#${value}`) : ['pc', 'sp', 'fp', 'csp'].includes(reg) ? hex(value) : String(value);
+    }
+    const error = localError || view.error;
+    $('error').hidden = !error;
+    if ($('error-text').textContent !== error) $('error-text').textContent = error;
+    const status = error ? 'Request failed' : view.running ? 'Running' : view.pending === 'compile' && !view.dirty ? 'Compiling' :
+      view.pending === 'compile' ? 'Build pending' : view.pending === 'run' ? 'Pausing' :
+      view.pending ? (view.pending === 'verify' ? 'Verifying' : 'Working') :
+      (state?.stop === 'budget' && view.stopMode === 'run' ? 'Paused' : stopNames[state?.stop]) || (view.dirty ? 'Edited' : 'Not compiled');
+    if ($('status').textContent !== status) $('status').textContent = status;
+    $('status').dataset.tone = error || state?.fault ? 'error' : program || view.pending ? 'active' : '';
+    const count = view.breakpoints.size;
+    $('activity').textContent = count ? `${count} breakpoint${count === 1 ? '' : 's'}` : state ? 'No breakpoints' : 'Compile to begin';
+    $('optimized').disabled = $('language').value !== 'rust';
+    $('compile').disabled = !!view.pending || view.running;
+    $('run').textContent = view.running ? 'Pause' : 'Run';
+    $('run').disabled = !view.running && (!!view.pending || !canAdvance(view));
+    $('verify').disabled = !program || !!view.pending || view.running;
+    for (const button of stepButtons) {
+      const mode = button.dataset.step;
+      button.disabled = !program || !!view.pending || view.running || (mode !== 'reset' && !canAdvance(view));
+    }
+    lastProgram = program; lastState = state; lastBreakpoints = view.breakpoints;
+    lastVerification = view.verification; lastInspector = inspector;
+  }
+
+  function changed() { localError = ''; model.invalidate(); }
+  function loadExample(example) {
+    $('language').value = example.language;
+    $('entry').value = example.entry ?? 'run';
+    $('args').value = example.args;
+    $('optimized').checked = example.optimized ?? false;
+    source.value = example.source;
+    source.scrollTop = 0;
+    source.scrollLeft = 0;
+  }
+  const drafts = new Map();
+  function saveDraft() {
+    drafts.set(renderedLanguage, { language: renderedLanguage, source: source.value,
+      entry: $('entry').value, args: $('args').value, optimized: $('optimized').checked });
+  }
+  $('examples').addEventListener('change', event => {
+    const example = examples[event.target.value];
+    if (!example) return;
+    if (example.language !== renderedLanguage) saveDraft();
+    loadExample(example);
+    changed();
+  });
+  $('language').addEventListener('change', event => {
+    saveDraft();
+    const language = event.target.value;
+    const sample = { rust: 'rustLoop', wat: 'watCall', wasm: 'wasm' }[language];
+    loadExample(drafts.get(language) ?? examples[sample]);
+    $('examples').value = '';
+    changed();
+  });
+  source.addEventListener('input', () => { $('examples').value = ''; changed(); });
+  source.addEventListener('scroll', syncEditor, { passive: true });
+  for (const id of ['entry', 'args', 'optimized']) $(id).addEventListener('input', changed);
+  $('build').addEventListener('submit', event => {
+    event.preventDefault();
+    if (model.view.pending || model.view.running) return;
+    try {
+      const input = compileInput($('language').value, source.value, $('optimized').checked, $('entry').value, $('args').value);
+      localError = '';
+      inspector = 'stack';
+      void model.compile(input);
+    } catch (error) {
+      localError = error.message;
+      render(model.view);
+    }
+  });
+  $('run').addEventListener('click', () => model.view.running ? model.pause() : model.run());
+  $('verify').addEventListener('click', () => { inspector = 'verify'; void model.verify(); });
+  for (const button of stepButtons) button.addEventListener('click', () => { void model.step(button.dataset.step); });
+  for (const button of inspectButtons) button.addEventListener('click', () => { inspector = button.dataset.inspect; render(model.view); });
+  document.querySelector('.workbench').addEventListener('click', event => {
+    const button = event.target.closest('button[data-pc]');
+    if (button) model.toggleBreakpoint(Number(button.dataset.pc));
+  });
+  gutter.addEventListener('focusin', event => {
+    if (event.target.matches('button')) {
+      reveal(source, event.target.offsetTop + mirror.offsetTop, parseFloat(getComputedStyle(source).lineHeight));
+      syncEditor();
+    }
+  });
+  loadExample(examples.rustLoop);
+  $('examples').value = 'rustLoop';
+  render(model.view);
+}
+
+if (typeof document !== 'undefined') mount();
+</script>
+</body>
+</html>

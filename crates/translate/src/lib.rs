@@ -1,0 +1,440 @@
+//! Validate portable Wasm before publishing an owned C1 image.
+mod control;
+mod division;
+mod resources;
+use anyhow::{Result, bail, ensure};
+use c1_isa::{Function, Image, Signature, Ty, WasmOp};
+use wasmparser::{Operator, Parser, Payload, ValType, ValidPayload, Validator};
+
+fn ty(t: ValType) -> Result<Ty> {
+    Ok(match t {
+        ValType::I32 => Ty::I32,
+        ValType::I64 => Ty::I64,
+        ValType::F32 => Ty::F32,
+        ValType::F64 => Ty::F64,
+        ValType::Ref(r) if r == wasmparser::RefType::FUNCREF => Ty::FuncRef,
+        ValType::Ref(r) if r == wasmparser::RefType::EXTERNREF => Ty::ExternRef,
+        _ => bail!("unsupported value type: {t}"),
+    })
+}
+
+fn mnemonic(op: &Operator<'_>) -> String {
+    macro_rules! names {
+        ($( @$proposal:ident $name:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
+            match op { $(Operator::$name $( { $($arg: _),* } )? => stringify!($visit),)* _ => "visit_unknown" }
+        };
+    }
+    let name = wasmparser::for_each_operator!(names).trim_start_matches("visit_");
+    let mut name = name.to_owned();
+    for prefix in [
+        "i32_", "i64_", "f32_", "f64_", "local_", "global_", "memory_", "table_", "ref_", "data_",
+        "elem_", "atomic_",
+    ] {
+        if name.starts_with(prefix) {
+            name.replace_range(prefix.len() - 1..prefix.len(), ".");
+            break;
+        }
+    }
+    name = name.replace("atomic_", "atomic.");
+    for stem in ["rmw_", "rmw8_", "rmw16_", "rmw32_"] {
+        name = name.replace(stem, &(stem.trim_end_matches('_').to_owned() + "."));
+    }
+    name
+}
+fn text(op: &Operator<'_>) -> String {
+    let name = mnemonic(op);
+    if let Some(m) = resources::memarg(op)
+        && let wasmparser::MemArgTarget::Memory(memory) = m.target
+    {
+        return format!(
+            "{name} {memory} offset={} align={}",
+            m.offset,
+            1u64 << m.align
+        );
+    }
+    match op {
+        Operator::I32Const { value } => format!("{name} {value}"),
+        Operator::I64Const { value } => format!("{name} {value}"),
+        Operator::F32Const { value } => {
+            let bits = value.bits();
+            if f32::from_bits(bits).is_nan() {
+                format!(
+                    "{name} {}nan:{:#x}",
+                    if bits >> 31 != 0 { "-" } else { "" },
+                    bits & 0x7fffff
+                )
+            } else {
+                format!("{name} {:?}", f32::from_bits(bits))
+            }
+        }
+        Operator::F64Const { value } => {
+            let bits = value.bits();
+            if f64::from_bits(bits).is_nan() {
+                format!(
+                    "{name} {}nan:{:#x}",
+                    if bits >> 63 != 0 { "-" } else { "" },
+                    bits & 0xfffffffffffff
+                )
+            } else {
+                format!("{name} {:?}", f64::from_bits(bits))
+            }
+        }
+        Operator::LocalGet { local_index }
+        | Operator::LocalSet { local_index }
+        | Operator::LocalTee { local_index } => format!("{name} {local_index}"),
+        Operator::Call { function_index }
+        | Operator::ReturnCall { function_index }
+        | Operator::RefFunc { function_index } => format!("{name} {function_index}"),
+        Operator::Br { relative_depth } | Operator::BrIf { relative_depth } => {
+            format!("{name} {relative_depth}")
+        }
+        Operator::BrTable { targets } => format!(
+            "{name} {}{}",
+            targets
+                .targets()
+                .map(|x| x.unwrap().to_string() + " ")
+                .collect::<String>(),
+            targets.default()
+        ),
+        Operator::Block { blockty } | Operator::Loop { blockty } | Operator::If { blockty } => {
+            match blockty {
+                wasmparser::BlockType::Empty => name,
+                wasmparser::BlockType::Type(t) => format!("{name} (result {t})"),
+                wasmparser::BlockType::FuncType(i) => format!("{name} (type {i})"),
+            }
+        }
+        Operator::GlobalGet { global_index } | Operator::GlobalSet { global_index } => {
+            format!("{name} {global_index}")
+        }
+        Operator::MemorySize { mem }
+        | Operator::MemoryGrow { mem }
+        | Operator::MemoryFill { mem } => format!("{name} {mem}"),
+        Operator::MemoryCopy { dst_mem, src_mem } => format!("{name} {dst_mem} {src_mem}"),
+        Operator::MemoryInit { mem, data_index } => format!("{name} {mem} {data_index}"),
+        Operator::TableGet { table }
+        | Operator::TableSet { table }
+        | Operator::TableSize { table } => format!("{name} {table}"),
+        Operator::RefNull { hty } => format!(
+            "{name} {}",
+            if *hty == wasmparser::HeapType::FUNC {
+                "func"
+            } else {
+                "extern"
+            }
+        ),
+        _ => name,
+    }
+}
+
+#[derive(Default)]
+struct Emitter {
+    image: Image,
+    records: Vec<(usize, Vec<u64>)>,
+    origin: Option<usize>,
+    dead: bool,
+}
+impl Emitter {
+    fn emit(&mut self, word: u32) -> usize {
+        let pc = self.image.words.len();
+        if self.dead {
+            return pc;
+        }
+        self.image.words.push(word);
+        self.image.origins.push(self.origin);
+        pc
+    }
+    fn record(&mut self, opcode: u32, values: &[u64]) {
+        if self.dead {
+            return;
+        }
+        let pc = self.emit(opcode << 24);
+        self.records.push((pc, values.to_vec()));
+    }
+    fn index(&mut self, opcode: u32, extended: u32, index: u64) {
+        if index <= 0xffffff {
+            self.emit(opcode << 24 | index as u32);
+        } else {
+            self.record(extended, &[index]);
+        }
+    }
+    fn constant(&mut self, value: u64, narrow: bool) {
+        let signed = if narrow {
+            value as u32 as i32 as i64
+        } else {
+            value as i64
+        };
+        if (-8388608..8388608).contains(&signed) {
+            self.emit((if narrow { 4 } else { 5 }) << 24 | signed as u32 & 0xffffff);
+        } else {
+            self.record(6, &[value]);
+        }
+    }
+    fn finish(mut self) -> Result<Image> {
+        ensure!(
+            self.image.words.len() <= 4_000_000,
+            "native code limit exceeded"
+        );
+        let mut address = (self.image.words.len() as u64 * 4 + 7) & !7;
+        for (pc, values) in self.records {
+            let disp = (address as i64 - ((pc as i64 * 4) & !7)) / 8;
+            ensure!(
+                (-8388608..8388608).contains(&disp),
+                "record displacement exceeds P24"
+            );
+            self.image.words[pc] |= disp as u32 & 0xffffff;
+            for v in values {
+                self.image.records.insert(address, v);
+                address += 8;
+            }
+        }
+        Ok(self.image)
+    }
+}
+
+/// Reject invalid or unsupported modules before returning any executable image.
+pub fn translate(bytes: &[u8]) -> Result<Image> {
+    translate_with_features(bytes, c1_isa::DEFAULT_FEATURES)
+}
+
+/// Select optional native capabilities explicitly. On targets without DIV,
+/// integer division and remainder use local C1 helpers, not fault-time emulation.
+pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
+    ensure!(
+        target & !c1_isa::DEFAULT_FEATURES == 0,
+        "unknown target features"
+    );
+    ensure!(
+        bytes.len() <= 16 * 1024 * 1024,
+        "module exceeds 16 MiB limit"
+    );
+    use wasmparser::WasmFeatures as F;
+    let features = F::MUTABLE_GLOBAL
+        | F::SATURATING_FLOAT_TO_INT
+        | F::SIGN_EXTENSION
+        | F::REFERENCE_TYPES
+        | F::MULTI_VALUE
+        | F::BULK_MEMORY
+        | F::THREADS
+        | F::TAIL_CALL
+        | F::FLOATS
+        | F::MULTI_MEMORY
+        | F::MEMORY64
+        | F::GC_TYPES;
+    Validator::new_with_features(features).validate_all(bytes)?;
+    let mut validator = Validator::new_with_features(features);
+    let mut e = Emitter::default();
+    let mut division_helpers = division::Helpers::default();
+    let mut types = Vec::new();
+    let mut globals = Vec::new();
+    let mut names = std::collections::BTreeMap::new();
+    let mut next_function = 0;
+    let mut signature_slots = 0usize;
+    for payload in Parser::new(0).parse_all(bytes) {
+        let payload = payload?;
+        let validated = validator.payload(&payload)?;
+        if resources::section(&mut e, &payload, &mut globals)? {
+            continue;
+        }
+        match payload {
+            Payload::Version { encoding, .. } => ensure!(
+                encoding == wasmparser::Encoding::Module,
+                "components unsupported"
+            ),
+            Payload::TypeSection(reader) => {
+                ensure!(reader.count() <= 100_000, "type count limit exceeded");
+                for t in reader.into_iter_err_on_gc_types() {
+                    let t = t?;
+                    types.push(Signature {
+                        params: t.params().iter().copied().map(ty).collect::<Result<_>>()?,
+                        results: t.results().iter().copied().map(ty).collect::<Result<_>>()?,
+                    });
+                }
+            }
+            Payload::FunctionSection(reader) => {
+                ensure!(reader.count() <= 100_000, "function count limit exceeded");
+                for t in reader {
+                    let sig = &types[t? as usize];
+                    signature_slots += sig.params.len() + sig.results.len();
+                    ensure!(
+                        signature_slots <= 1_000_000,
+                        "function signature slot limit exceeded"
+                    );
+                    e.image.functions.push(Function {
+                        sig: sig.clone(),
+                        ..Function::default()
+                    });
+                }
+            }
+            Payload::ExportSection(reader) => {
+                for x in reader {
+                    let x = x?;
+                    if x.kind == wasmparser::ExternalKind::Func {
+                        e.image.exports.insert(x.name.into(), x.index as usize);
+                    }
+                }
+            }
+            Payload::CodeSectionEntry(body) => {
+                let ValidPayload::Func(fv, _) = validated else {
+                    bail!("missing function validation context")
+                };
+                let mut fv = fv.into_validator(Default::default());
+                fv.read_locals(&mut body.get_binary_reader())?;
+                let f = next_function;
+                next_function += 1;
+                e.image.functions[f].entry = e.image.words.len() as u64 * 4;
+                let mut locals = 0u32;
+                for local in body.get_locals_reader()? {
+                    let (n, t) = local?;
+                    ty(t)?;
+                    locals = locals
+                        .checked_add(n)
+                        .ok_or_else(|| anyhow::anyhow!("local count overflow"))?;
+                }
+                let mut scan = body.get_operators_reader()?;
+                let mut scratch_needed = false;
+                while !scan.eof() {
+                    scratch_needed |= matches!(scan.read()?, Operator::BrTable { .. });
+                }
+                let scratch = e.image.functions[f].sig.params.len() as u32 + locals;
+                locals += u32::from(scratch_needed);
+                ensure!(locals <= 100_000, "local count exceeds limit");
+                e.image.functions[f].locals = locals;
+                e.origin = None;
+                e.dead = false;
+                for chunk in (0..locals).step_by(32) {
+                    e.emit(0x3c000000 | ((locals - chunk).min(32) - 1));
+                }
+                let mut control = control::Control::new(
+                    e.image.functions[f].sig.params.len() as u32 + locals,
+                    e.image.functions[f].sig.results.len() as u32,
+                    scratch,
+                );
+                let mut reader = body.get_operators_reader()?;
+                while !reader.eof() {
+                    ensure!(
+                        e.image.words.len() <= 4_000_000 && e.image.wasm.len() < 1_000_000,
+                        "translation instruction limit exceeded"
+                    );
+                    let offset = usize::try_from(reader.original_position())?;
+                    let op = reader.read()?;
+                    let height = fv.operand_stack_height();
+                    fv.op(offset as u64, &op)?;
+                    e.image.functions[f].peak =
+                        e.image.functions[f].peak.max(fv.operand_stack_height());
+                    e.origin = Some(e.image.wasm.len());
+                    e.image.wasm.push(WasmOp {
+                        function: f,
+                        offset,
+                        text: text(&op),
+                    });
+                    e.dead = false;
+                    if matches!(op, Operator::BrTable { .. }) && control.live {
+                        e.image.functions[f].peak = e.image.functions[f].peak.max(height + 1);
+                    }
+                    if control.lower(&mut e, &op, height, &types)? {
+                        continue;
+                    }
+                    e.dead = !control.live;
+                    if resources::lower(&mut e, &op, bytes, offset, &globals)? {
+                        continue;
+                    }
+                    match op {
+                        Operator::I32Const { value } => e.constant(value as u32 as u64, true),
+                        Operator::I64Const { value } => e.constant(value as u64, false),
+                        Operator::F32Const { value } => e.constant(value.bits() as u64, true),
+                        Operator::F64Const { value } => e.constant(value.bits(), false),
+                        Operator::LocalGet { local_index } => {
+                            e.index(0x20, 0x30, local_index as u64)
+                        }
+                        Operator::LocalSet { local_index } => {
+                            e.index(0x21, 0x31, local_index as u64)
+                        }
+                        Operator::LocalTee { local_index } => {
+                            e.index(0x22, 0x32, local_index as u64)
+                        }
+                        Operator::Call { function_index } => {
+                            e.index(0x18, 0x1c, function_index as u64)
+                        }
+                        Operator::Drop => {
+                            e.emit(0x02000001);
+                        }
+                        Operator::Select | Operator::TypedSelect { .. } => {
+                            e.emit(0x03000000);
+                        }
+                        Operator::Nop => {
+                            e.emit(0x01000000);
+                        }
+                        _ => {
+                            let code = bytes[offset];
+                            let group = match code {
+                                0x45..=0x5a | 0x67..=0x8a | 0xa7 | 0xac..=0xad | 0xc0..=0xc4 => 8,
+                                0x5b..=0x66 | 0x8b..=0xa6 | 0xa8..=0xab | 0xae..=0xbb => 9,
+                                0xbc..=0xbf => continue,
+                                0xfc if matches!(
+                                    op,
+                                    Operator::I32TruncSatF32S
+                                        | Operator::I32TruncSatF32U
+                                        | Operator::I32TruncSatF64S
+                                        | Operator::I32TruncSatF64U
+                                        | Operator::I64TruncSatF32S
+                                        | Operator::I64TruncSatF32U
+                                        | Operator::I64TruncSatF64S
+                                        | Operator::I64TruncSatF64U
+                                ) =>
+                                {
+                                    10
+                                }
+                                _ => bail!("unsupported operator at {offset}: {op:?}"),
+                            };
+                            let selector = if group == 10 {
+                                bytes[offset + 1] & 0x7f
+                            } else {
+                                code
+                            };
+                            if !e.dead && group >= 9 {
+                                e.image.required |= c1_isa::FP;
+                            }
+                            if !e.dead
+                                && let Some(op) = division::Op::decode(code)
+                            {
+                                if target & c1_isa::DIV == 0 {
+                                    division_helpers.lower(&mut e, op);
+                                    continue;
+                                }
+                                e.image.required |= c1_isa::DIV;
+                            }
+                            e.emit(group << 24 | (selector as u32) << 16);
+                        }
+                    }
+                }
+            }
+            Payload::CustomSection(c) => {
+                if let wasmparser::KnownCustom::Name(reader) = c.as_known() {
+                    for subsection in reader {
+                        if let wasmparser::Name::Function(map) = subsection? {
+                            for name in map {
+                                let name = name?;
+                                names.insert(name.index as usize, name.name.to_owned());
+                            }
+                        }
+                    }
+                }
+            }
+            Payload::CodeSectionStart { .. } | Payload::End(_) => {}
+            _ => bail!("unsupported module section"),
+        }
+    }
+    for (name, index) in &e.image.exports {
+        names.entry(*index).or_insert_with(|| name.clone());
+    }
+    for (i, f) in e.image.functions.iter_mut().enumerate() {
+        f.name = names.remove(&i).unwrap_or_else(|| format!("func[{i}]"));
+    }
+    ensure!(
+        e.image.required & !target == 0,
+        "target features missing required mask {:#x}",
+        e.image.required & !target
+    );
+    division_helpers.finish(&mut e)?;
+    e.finish()
+}

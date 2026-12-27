@@ -1,0 +1,424 @@
+//! Serialized, single-core native execution adapter. All public provisioning and
+//! inspection fields are trusted host APIs, not guest capabilities.
+use crate::{
+    contexts::*,
+    devices::{AccessError, Devices, WriteOutcome},
+};
+use c1_cpu::{Config, Cpu};
+use c1_isa::Image;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Private instance lifetime, not a CPU address, context reference or image ID.
+#[derive(Clone, Copy)]
+struct InstanceId(u64);
+
+struct Resident<'a> {
+    cpu: Cpu<'a>,
+    instance: InstanceId,
+    image: &'a Image,
+    domain: DomainId,
+    capacity: usize,
+    features: u64,
+    role: Role,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Step {
+    Instruction {
+        context: ContextId,
+        pc: u64,
+    },
+    Interrupt {
+        from: ContextId,
+        to: ContextId,
+        source: u32,
+    },
+    Transition(Transition),
+    Fault {
+        context: ContextId,
+        fault: c1_isa::Fault,
+        transition: Transition,
+    },
+    Stopped,
+    Wait {
+        context: ContextId,
+        ready: bool,
+    },
+}
+/// Retains entire Cpu objects (including private frames/bulk progress) by lifetime
+/// identity; switching never reconstructs registers from a readable snapshot.
+pub struct Machine<'a> {
+    pub contexts: Contexts,
+    pub devices: Devices,
+    residents: BTreeMap<ContextId, Resident<'a>>,
+    next_instance: u64,
+    fetch_failures: BTreeSet<(ContextId, u64)>,
+    fetch_repairs: BTreeMap<u64, (ContextId, u64, bool)>,
+}
+impl<'a> Machine<'a> {
+    pub fn new(contexts: Contexts, devices: Devices) -> Self {
+        Self {
+            contexts,
+            devices,
+            residents: BTreeMap::new(),
+            next_instance: u64::MAX,
+            fetch_failures: BTreeSet::new(),
+            fetch_repairs: BTreeMap::new(),
+        }
+    }
+    /// Trusted admission: caller supplies sealed image and approved tokens.
+    pub fn provision(
+        &mut self,
+        domain: DomainId,
+        spec: ContextSpec,
+        image: &'a Image,
+        export: &str,
+        args: &[u64],
+        config: Config,
+    ) -> Result<ContextId, String> {
+        if image.required & !spec.features != 0 {
+            return Err("context feature manifest mismatch".into());
+        }
+        let capacity = config.operand_bytes / 8;
+        let features = config.features;
+        let role = spec.role;
+        let cpu = Cpu::with_config(image, export, args, config)?;
+        // Each Cpu owns a fresh instantiation, even for repeated uses of one image.
+        let instance = InstanceId(self.next_instance);
+        let next = self
+            .next_instance
+            .checked_sub(1)
+            .ok_or("instance IDs exhausted")?;
+        let id = self
+            .contexts
+            .provision_context(domain, spec)
+            .map_err(|s| format!("{s:?}"))?;
+        self.next_instance = next;
+        self.residents.insert(
+            id,
+            Resident {
+                cpu,
+                instance,
+                image,
+                domain,
+                capacity,
+                features,
+                role,
+            },
+        );
+        Ok(id)
+    }
+    pub fn cpu(&self, id: ContextId) -> Option<&Cpu<'a>> {
+        self.residents.get(&id).map(|r| &r.cpu)
+    }
+    fn resident_id(&self, raw: u64) -> Option<ContextId> {
+        self.residents.keys().copied().find(|id| id.raw() == raw)
+    }
+    /// Trusted deterministic instruction-bus failure injection, before issue.
+    /// Remains failed until host repair; cannot synthesize a completed instruction.
+    pub fn inject_fetch_failure(&mut self, id: ContextId, pc: u64) -> Result<(), String> {
+        let r = self.residents.get(&id).ok_or("unknown resident")?;
+        if !pc.is_multiple_of(4)
+            || usize::try_from(pc / 4)
+                .ok()
+                .and_then(|n| r.image.words.get(n))
+                .is_none()
+        {
+            return Err("not an admitted fetch".into());
+        }
+        self.fetch_failures.insert((id, pc));
+        Ok(())
+    }
+    /// Repair only this simulator's failed instruction-bus mapping. No CPU stack,
+    /// page, device transaction or language fault can receive repair evidence here.
+    pub fn confirm_fetch_repair(&mut self, event: u64) -> Result<(), String> {
+        if self.contexts.event_read(0, EventField::Occurrence) != EventRead::success(event) {
+            return Err("not current accepted occurrence".into());
+        }
+        let (id, pc, repaired) = self
+            .fetch_repairs
+            .get_mut(&event)
+            .ok_or("not a fetch failure")?;
+        self.fetch_failures.remove(&(*id, *pc));
+        *repaired = true;
+        Ok(())
+    }
+    fn fault(&mut self, id: ContextId, cause: u16, info0: u64, info1: u64) -> Step {
+        let fault = c1_isa::Fault {
+            pc: self.residents[&id].cpu.pc,
+            cause,
+            info0,
+            info1,
+        };
+        // Capture before switching to recovery. Only linear-memory events retain
+        // this association; an instance identity does not confer retry permission.
+        let instance = self.residents[&id].instance;
+        let report = Fault::implementation(cause, info0, info1, Some(instance.0), false);
+        let transition = self.contexts.raise_fault(0, report);
+        self.sync();
+        Step::Fault {
+            context: id,
+            fault,
+            transition,
+        }
+    }
+    fn sync(&mut self) {
+        if let Some(reason) = self.contexts.fatal_reason(0) {
+            self.devices.fatal(reason);
+            return;
+        }
+        if let Some((ie, ia)) = self.contexts.masks(0) {
+            if self.devices.ia() && !ia {
+                self.devices.commit_ordinary_dispatch();
+            }
+            self.devices.exchange_ie(true, u64::from(ie));
+        }
+    }
+    fn commit(&mut self, id: ContextId, consume: usize, values: &[u64]) {
+        let c = &mut self.residents.get_mut(&id).unwrap().cpu;
+        c.stack.truncate(c.stack.len() - consume);
+        c.stack.extend_from_slice(values);
+        c.pc += 4;
+    }
+    /// A call is either a boundary IRQ acceptance or one native instruction.
+    /// External events are injected between calls; acceptance always precedes fetch.
+    pub fn step(&mut self) -> Result<Step, String> {
+        self.sync();
+        if self.devices.stop().is_some() {
+            return Ok(Step::Stopped);
+        }
+        let contexts = &mut self.contexts;
+        let mut transfer = None;
+        self.devices.claim_if(|event| {
+            let t = contexts.request_irq(0, event.source());
+            if let Transition::Transferred { from, to } = t {
+                transfer = Some((from, to, event.source()));
+                true
+            } else {
+                false
+            }
+        });
+        if let Some((from, to, source)) = transfer {
+            if !self.residents.contains_key(&to) {
+                self.contexts.contain(0, FatalReason::HandlerLoad);
+                self.sync();
+                return Ok(Step::Stopped);
+            }
+            return Ok(Step::Interrupt { from, to, source });
+        }
+        let id = self.contexts.current(0).ok_or("no running context")?;
+        let Some(r) = self.residents.get(&id) else {
+            self.contexts.contain(0, FatalReason::HandlerLoad);
+            self.sync();
+            return Ok(Step::Stopped);
+        };
+        let pc = r.cpu.pc;
+        if self.fetch_failures.contains(&(id, pc)) {
+            let info1 = 5 | (2 << 3) | (1 << 6) | (1 << 8) | (3 << 16);
+            let fault = c1_isa::Fault {
+                pc,
+                cause: 0x60,
+                info0: 0,
+                info1,
+            };
+            let transition = self
+                .contexts
+                .raise_fault(0, Fault::physical(0, info1, true));
+            let e = self.contexts.event_read(0, EventField::Occurrence);
+            if e.status == Status::Success {
+                self.fetch_repairs.insert(e.value, (id, pc, false));
+            }
+            self.sync();
+            return Ok(Step::Fault {
+                context: id,
+                fault,
+                transition,
+            });
+        }
+        if !pc.is_multiple_of(4)
+            || usize::try_from(pc / 4)
+                .ok()
+                .and_then(|n| r.image.words.get(n))
+                .is_none()
+        {
+            return Ok(self.fault(id, 0x60, 0, 0x10155));
+        }
+        let word = r.image.words[(pc / 4) as usize];
+        if !c1_isa::validate_word(word, r.features) {
+            return Ok(self.fault(id, 0, word.into(), 0));
+        }
+        if word >> 24 != 0xe0 || word == 0xe0140000 {
+            match self.residents.get_mut(&id).unwrap().cpu.step_word(word) {
+                Ok(()) => {
+                    if self.residents[&id].cpu.result.is_some() {
+                        let t = self.contexts.exit(0);
+                        self.sync();
+                        return Ok(Step::Transition(t));
+                    }
+                    return Ok(Step::Instruction { context: id, pc });
+                }
+                Err(f) => return Ok(self.fault(id, f.cause, f.info0, f.info1)),
+            }
+        }
+        self.system(id, word)
+    }
+    fn system(&mut self, id: ContextId, word: u32) -> Result<Step, String> {
+        let selector = (word >> 16) & 255;
+        let low = word as u16;
+        let (inputs, outputs) = match selector {
+            0 => (0, 0),
+            1 | 3 => (1, 1),
+            0x32 => (0, 2),
+            0x33 => {
+                if low & 4 != 0 {
+                    (3, 1)
+                } else {
+                    (2, 2)
+                }
+            }
+            0x31 if low == 1 => (0, 0),
+            0x31 if low <= 4 => (0, 1),
+            0x30 if low == 0x50 => (1, 1),
+            0x30 if low == 0x51 => (2, 1),
+            _ => return Ok(self.fault(id, 0, word.into(), 0)),
+        };
+        let r = &self.residents[&id];
+        let c = &r.cpu;
+        if c.stack.len().saturating_sub(c.fp) < inputs {
+            return Ok(self.fault(id, 0x31, 0, 0));
+        }
+        if c.stack.len() - inputs + outputs > r.capacity {
+            return Ok(self.fault(
+                id,
+                0x30,
+                ((c.stack.len() - inputs + outputs - r.capacity) * 8) as u64,
+                0,
+            ));
+        }
+        if c.pc.checked_add(4).is_none() {
+            return Ok(self.fault(id, 0, word.into(), 0));
+        }
+        let args = c.stack[c.stack.len() - inputs..].to_vec();
+        let pc = c.pc;
+        match selector {
+            0 => {
+                if self.residents[&id].role != Role::Idle(0) {
+                    return Ok(self.fault(id, 0, word.into(), 0));
+                }
+                let ready = self.devices.wait_ready();
+                self.commit(id, 0, &[]);
+                return Ok(Step::Wait { context: id, ready });
+            }
+            0x30 if low == 0x50 => {
+                let status = self
+                    .resident_id(args[0])
+                    .map_or(Status::Unavailable, |worker| {
+                        self.contexts.accept_fault(0, worker)
+                    });
+                self.commit(id, inputs, &[status as u64]);
+            }
+            0x30 => {
+                let repair = if self
+                    .fetch_repairs
+                    .get(&args[0])
+                    .is_some_and(|(_, _, ok)| *ok)
+                {
+                    Repair::Complete
+                } else {
+                    Repair::Pending
+                };
+                let status = match args[1] {
+                    0 => {
+                        self.contexts
+                            .resolve_fault(0, args[0], Resolution::Retire, Repair::Pending)
+                    }
+                    1 => self
+                        .contexts
+                        .resolve_fault(0, args[0], Resolution::Retry, repair),
+                    _ => Status::Unavailable,
+                };
+                if status == Status::Success {
+                    self.fetch_repairs.remove(&args[0]);
+                }
+                if self.contexts.fatal_reason(0).is_none() {
+                    self.commit(id, inputs, &[status as u64]);
+                }
+                self.sync();
+            }
+            1 => match self.contexts.exchange_ie(0, args[0]) {
+                Ok(old) => {
+                    self.devices.exchange_ie(true, args[0]);
+                    self.commit(id, 1, &[old as u64]);
+                }
+                Err(_) => return Ok(self.fault(id, 0, word.into(), 0)),
+            },
+            0x32 => {
+                let e = self
+                    .contexts
+                    .event_read(0, EventField::try_from(low).unwrap());
+                self.commit(id, 0, &[e.value, e.status as u64]);
+            }
+            3 | 0x31 => {
+                let t = if selector == 3 {
+                    self.resident_id(args[0])
+                        .map(|target| self.contexts.switch(0, target))
+                        .unwrap_or(Transition::Stayed(Status::Unavailable))
+                } else {
+                    match low {
+                        0 => self.contexts.yield_now(0),
+                        1 => self.contexts.exit(0),
+                        2 => self.contexts.irq_return(0),
+                        3 => self.contexts.irq_schedule(0),
+                        4 => self.contexts.irq_retry(0),
+                        _ => unreachable!(),
+                    }
+                };
+                let status = match t {
+                    Transition::Stayed(s) => s,
+                    _ => Status::Success,
+                };
+                if !(matches!(t, Transition::Fatal(_)) || selector == 0x31 && low == 1) {
+                    self.commit(id, inputs, &[status as u64]);
+                }
+                self.sync();
+                return Ok(Step::Transition(t));
+            }
+            0x33 => {
+                let owner = self.residents[&id].domain.raw();
+                let bytes = 1 << (low & 3);
+                let result = if low & 4 != 0 {
+                    self.devices
+                        .write(owner, args[0], args[1], bytes, args[2])
+                        .map(|w| match w {
+                            WriteOutcome::Continue => Some(vec![0]),
+                            WriteOutcome::Stop(_) => None,
+                        })
+                } else {
+                    self.devices
+                        .read(owner, args[0], args[1], bytes)
+                        .map(|v| Some(vec![v, 0]))
+                };
+                match result {
+                    Ok(Some(values)) => self.commit(id, inputs, &values),
+                    Ok(None) | Err(AccessError::Stopped) => return Ok(Step::Stopped),
+                    Err(AccessError::Denied) => {
+                        let values = if low & 4 != 0 { vec![1] } else { vec![0, 1] };
+                        self.commit(id, inputs, &values);
+                    }
+                    Err(AccessError::Physical(reason)) => {
+                        return Ok(self.fault(
+                            id,
+                            0x60,
+                            0,
+                            (if low & 4 != 0 { 2 } else { 1 })
+                                | (u64::from(low & 3) << 3)
+                                | (0x11 << 8)
+                                | ((reason as u64) << 16),
+                        ));
+                    }
+                }
+            }
+            _ => unreachable!(),
+        }
+        Ok(Step::Instruction { context: id, pc })
+    }
+}

@@ -1,0 +1,159 @@
+use crate::{Program, program::display};
+use anyhow::{Result, anyhow};
+use c1_cpu::Cpu;
+use c1_isa::Fault;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use std::fmt::Write;
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum Mode {
+    Isa,
+    Wasm,
+    Source,
+    Over,
+    Out,
+    Run,
+    Reset,
+}
+
+pub struct Debugger<'p> {
+    pub cpu: Cpu<'p>,
+    pub program: &'p Program,
+    pub steps: u64,
+    pub fault: Option<Fault>,
+    stop: &'static str,
+}
+
+impl<'p> Debugger<'p> {
+    pub fn new(program: &'p Program) -> Result<Self> {
+        let cpu =
+            Cpu::new(&program.image, &program.entry, &program.args).map_err(|e| anyhow!("{e}"))?;
+        Ok(Self {
+            cpu,
+            program,
+            steps: 0,
+            fault: None,
+            stop: "ready",
+        })
+    }
+
+    fn position(&self) -> (Option<usize>, u32) {
+        let op = self
+            .program
+            .image
+            .origins
+            .get((self.cpu.pc / 4) as usize)
+            .copied()
+            .flatten();
+        (op, op.map_or(0, |i| self.program.lines[i]))
+    }
+
+    pub fn finished(&self) -> bool {
+        self.fault.is_some() || self.cpu.result.is_some()
+    }
+
+    /// Bound even a single source step: a one-line loop may never change lines.
+    pub fn advance(&mut self, mode: Mode, breakpoints: &[u64]) -> Result<Value> {
+        if mode == Mode::Reset {
+            *self = Self::new(self.program)?;
+        } else if !self.finished() {
+            self.execute(mode, breakpoints, 25_000);
+        }
+        Ok(self.state())
+    }
+
+    pub fn execute(&mut self, mode: Mode, breakpoints: &[u64], budget: usize) {
+        if self.finished() {
+            return;
+        }
+        // Only Run honors a fresh stop here. Resume must execute the stopped word
+        // once; the post-step check below still catches a branch back to itself.
+        if mode == Mode::Run && self.stop != "breakpoint" && breakpoints.contains(&self.cpu.pc) {
+            self.stop = "breakpoint";
+            return;
+        }
+        let (op, line) = self.position();
+        let depth = self.cpu.depth;
+        let function = self.cpu.function;
+        let use_lines = self.program.lines.iter().any(|&l| l != 0);
+        self.stop = "budget";
+        for _ in 0..budget {
+            let prev_pc = self.cpu.pc;
+            if let Err(fault) = self.cpu.step() {
+                self.fault = Some(fault);
+                self.stop = "fault";
+                return;
+            }
+            self.steps += 1;
+            if self.cpu.result.is_some() {
+                self.stop = "done";
+                return;
+            }
+            if breakpoints.contains(&self.cpu.pc) {
+                self.stop = "breakpoint";
+                return;
+            }
+            let (next_op, next_line) = self.position();
+            let word = self.program.image.words[(prev_pc / 4) as usize];
+            let loop_back = self.cpu.pc <= prev_pc && !matches!(word >> 24, 0xc1..=0xc6);
+            let wasm_boundary = next_op.is_some() && (next_op != op || loop_back);
+            let source_boundary = if use_lines {
+                next_line != 0 && (next_line != line || self.cpu.function != function || loop_back)
+            } else {
+                wasm_boundary
+            };
+            let stop = match mode {
+                Mode::Isa => true,
+                Mode::Wasm => wasm_boundary,
+                Mode::Source => source_boundary,
+                Mode::Over => {
+                    self.cpu.depth < depth || (self.cpu.depth == depth && source_boundary)
+                }
+                Mode::Out => self.cpu.depth < depth,
+                Mode::Run => false,
+                Mode::Reset => unreachable!("reset is handled before execution"),
+            };
+            if stop {
+                self.stop = "step";
+                return;
+            }
+        }
+    }
+
+    pub fn state(&self) -> Value {
+        let c = &self.cpu;
+        let (op, line) = self.position();
+        let slots = |values: &[u64]| {
+            values
+                .iter()
+                .map(|v| format!("0x{v:016X}"))
+                .collect::<Vec<_>>()
+        };
+        let mut memory = String::new();
+        for (i, bytes) in c.memories.iter().take(4).enumerate() {
+            writeln!(memory, "Memory {i} · {} bytes", bytes.len()).unwrap();
+            for (row, data) in bytes.chunks(16).take(16).enumerate() {
+                write!(memory, "{:08X}  ", row * 16).unwrap();
+                for byte in data {
+                    write!(memory, "{byte:02X} ").unwrap();
+                }
+                memory.push('\n');
+            }
+        }
+        let results = c.result.as_ref().map(|v| {
+            self.program
+                .signature()
+                .results
+                .iter()
+                .zip(v)
+                .map(|(&ty, &bits)| display(ty, bits))
+                .collect::<Vec<_>>()
+        });
+        let base = c.stack.len().saturating_sub(256);
+        json!({"pc":c.pc,"sp":8*c.stack.len(),"fp":8*c.fp,"csp":24*c.depth,"depth":c.depth,"function":c.function,"steps":self.steps,"op":op,"line":line,
+        "stack":slots(&c.stack[base..]),"stackBase":base,"globals":slots(&c.globals[..c.globals.len().min(256)]),"memory":memory,
+        "results":results,"fault":self.fault.as_ref().map(ToString::to_string),"stop":self.stop})
+    }
+}
