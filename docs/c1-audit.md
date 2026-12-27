@@ -14,7 +14,7 @@ The findings below describe the reviewed snapshot. **M7, UI-1 and the missing FA
 | High · B1/B2, C1, I1/I2 | [Admission](../crates/platform/src/admission/README.md) owns validated packages and versions; native creation consumes a protected approval. Shared bindings and grower recovery have CPU tests. | No unrestricted linker, on-target translator domain or hardware isolation claim. |
 | Medium · D3, M2/M3 | [Base helpers](../crates/translate/README.md) cover integer division, a subset of FP, private fill/copy and single-instance indirect calls. Native BULK supports aliased mappings. | Full software FP, no-BULK passive initialization and indirect tail calls remain open. |
 
-See the [executable §10 ledger](conformance.md) for current evidence and residual risks.
+See the [executable §10 ledger](conformance.md) for current evidence and residual risks. All proposed checked forms now have native dispatch; the [additional tests](conformance.md#additional-checked-request-and-differential-tests) distinguish trusted setup from actual execution and independent comparison.
 
 The findings and coverage matrix below describe the **original review**, not the later fixes.
 

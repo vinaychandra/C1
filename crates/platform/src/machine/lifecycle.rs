@@ -9,6 +9,9 @@ impl Machine<'_> {
                 let Some(domain) = self.contexts.retirement_target(0, raw) else {
                     return Status::Unavailable;
                 };
+                if self.images_in_use(domain) {
+                    return Status::Unavailable;
+                }
                 if let Some(&memory) = self.memory_domains.get(&domain)
                     && self.ownership.withdraw_domain(memory).is_err()
                 {
@@ -18,6 +21,9 @@ impl Machine<'_> {
                 // withdrawal and commitment; no authority change can interleave.
                 let status = self.contexts.retire_domain(0, domain, Withdrawal::Complete);
                 if status == Status::Success {
+                    self.images_withdraw(domain);
+                    self.withdraw_tables(domain);
+                    self.withdraw_banks(domain);
                     self.waits
                         .retain(|id, _| self.residents[id].domain != domain);
                     self.grant_routes
@@ -31,6 +37,7 @@ impl Machine<'_> {
                 };
                 let status = self.contexts.release_context(0, target);
                 if status == Status::Success {
+                    self.release_tables(target);
                     let mut resident = self.residents.remove(&target).unwrap();
                     if let Some((actor, bindings)) = resident.memory {
                         if let Some((ticket, _)) = self.waits.remove(&target) {

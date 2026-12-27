@@ -94,23 +94,26 @@ impl Debugger<'_> {
             !self.finished(),
             "Cannot edit a terminal session; reset first"
         );
+        // Replay retains the input string. Bound padding as well as decoded bytes.
+        ensure!(value.len() <= 3 * PAGE_SIZE, "Edit text exceeds 768 bytes");
         let location = Location::parse(target, index, offset)?;
+        let rig = &mut self.cpu.0;
         match location {
             Location::Stack(index) | Location::Global(index) => {
                 let slots = match location {
-                    Location::Stack(_) => &mut self.cpu.stack,
-                    _ => &mut self.cpu.globals,
-                };
+                    Location::Stack(_) => rig.machine.debug_stack(rig.worker),
+                    _ => rig.machine.debug_globals(rig.worker),
+                }
+                .context("Worker is not active")?;
                 let slot = slots.get_mut(index).context("Slot index out of bounds")?;
                 *slot = parse_slot(value)?;
             }
             Location::Memory { index, offset } => {
                 let bytes = parse_bytes(value)?;
-                let memory = self
-                    .cpu
-                    .memories
-                    .get_mut(index)
-                    .context("Memory index out of bounds")?;
+                let memory = rig
+                    .machine
+                    .debug_memory(rig.worker, index)
+                    .context("Worker is not active or memory index out of bounds")?;
                 let end = offset
                     .checked_add(bytes.len())
                     .context("Memory edit extent overflow")?;
@@ -121,6 +124,12 @@ impl Debugger<'_> {
             }
         }
         self.edited = true;
+        self.trace.record(super::controls::Change::Edit(
+            target.to_owned(),
+            index,
+            offset,
+            value.to_owned(),
+        ));
         Ok(())
     }
 

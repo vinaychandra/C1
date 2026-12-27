@@ -25,6 +25,7 @@ fn edits_touch_only_existing_data_and_reset_rebuilds_the_cpu() {
         "0x10000000000000000",
         "-9223372036854775809",
         "18446744073709551616",
+        &"0".repeat(1024),
     ] {
         assert!(d.edit("stack", 0, 0, value).is_err(), "{value:?}");
     }
@@ -37,6 +38,7 @@ fn edits_touch_only_existing_data_and_reset_rebuilds_the_cpu() {
         "FF G0",
         "é",
         &"00".repeat(257),
+        &format!("AA{}BB", " ".repeat(1024)),
     ] {
         assert!(d.edit("memory", 1, 400, value).is_err(), "{value:?}");
     }

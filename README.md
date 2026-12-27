@@ -32,6 +32,18 @@ Hover or focus a Wasm or C1 row for its meaning, stack effect and corresponding 
 
 An edit changes existing data only, without running an instruction. **Reset** restores the original instance and re-enables **Verify**: the independent Wasm engine cannot reproduce mid-run changes. Instructions, control frames and registers are not editable.
 
+### Watch an interrupt
+
+1. Compile **Rust · function call** and choose Source **Step into**. The worker now has a saved caller. Open **Memory** to see raw bytes and ASCII alongside the stack summaries.
+2. Choose **2 · External**, click **Inject IRQ**, then C1 **Step into**. Injection sets a pending bit. Acceptance switches the C1 pane to the real handler without executing a worker instruction. Source, Wasm and the register strip stay on the suspended worker.
+3. Step through `event.read`, controller completion and `irq.return`, or choose C1 **Step out** to return directly to the saved worker PC. Source and Wasm steps run through the handler. The timeline shows the order of events; the two stack cards distinguish live operands from saved return records.
+
+The browser starts a periodic timer on source **0** every **64 worker steps**. Pausing and executing handler code do not advance it. **Apply timer** reschedules from the current tick; `0` disables future deadlines without cancelling pending events. **Reset** restores the timer and limits used at compile time.
+
+**Step back** replays to the preceding machine boundary, including IRQ entry and return. Edits and injections made before that boundary are retained; later changes are discarded. Beyond 100,000 boundaries or 1,024 changes, forward execution still works but history requires a reset.
+
+**Compile configuration** selects CPU extensions, operand/control stack sizes and the initial memory budget. **Development faults & page permissions** can deny access to a page or fail the next worker fetch. These changes disable Verify, as do data edits. Verification always runs afresh without interrupts; it checks portable Wasm behavior, not the handler.
+
 ## Headless use
 
 ```sh
@@ -57,7 +69,7 @@ The CPU consumes native words and metadata, never Wasm bytecode. The debugger is
 
 ## Coverage
 
-The web debugger runs one instance, including local `call_indirect`. [Native platform tests](crates/platform/src/machine/README.md) exercise interrupts, recovery, grants, mapped bulk operations and context lifetimes using the same CPU. [Admission](crates/platform/src/admission/README.md) models trusted offline publication. The [scenario ledger](docs/conformance.md) maps Draft 2 §10 to tests and limitations; the [translator profile](crates/translate/README.md) lists supported Wasm features.
+The web debugger runs one translated worker, including local `call_indirect`, with a separate native IRQ handler and an idle context. [Native platform tests](crates/platform/src/machine/README.md) exercise all proposed checked requests. [Admission](crates/platform/src/admission/README.md) models trusted offline publication. The [scenario ledger](docs/conformance.md) maps Draft 2 §10 to tests and limitations; the [translator profile](crates/translate/README.md) lists supported Wasm features.
 
 ## Checks
 

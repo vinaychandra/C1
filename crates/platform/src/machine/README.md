@@ -19,7 +19,7 @@ cargo clippy -p c1-platform --all-targets --locked -- -D warnings
 Construct `Contexts` and `Devices`, provision domains/authority, then call
 `Machine::provision(domain, spec, image, export, args, config)` for each resident.
 It constructs/preflights the CPU before publishing the context and retains its
-immutable domain, image, stack capacity and role. Tokens and images must already
+immutable domain, image and role, plus the initial stack capacities. Tokens and images must already
 be admitted by the trusted host: this is not package admission or image sealing.
 Set routes and bootstrap through `machine.contexts` before first execution.
 Provision device banks with actual domain lifetime IDs. Do not reset, replace,
@@ -111,7 +111,28 @@ Do not independently reset/replace either service or use bindings from another
 Machine lifetime. The mutable service accessor is a trusted harness interface,
 not a guest capability or isolation from arbitrary host Rust.
 
-## Implemented native SYSTEM slice
+## Protected requests
+
+The adapter dispatches all 26 proposed `E0 30` forms. Host provisioning supplies
+immutable plans, not permission to commit. A matching guest operand must still
+pass the live authority, identity and resource checks at issue.
+
+- `DOMAIN.CREATE` consumes an approved launch and publishes a suspended worker.
+  `ROUTE.BIND` checks the role and target lifetime before changing future dispatch.
+- `IMAGE.SEAL` and `INSTANCE.BIND` use approved translator output. `BIND.REPLACE`
+  affects future resolutions; `OBJECT.RETIRE` and domain retirement respect leases
+  held by prior resolutions and outstanding returns. Execution uses a separate
+  private launch, not in-place replacement of a resident CPU.
+- `STACK.EXTEND` appends backing for a real call-entry or tail-check deficit on
+  the accepted occurrence. It neither changes the faulting PC nor approves retry.
+- `TABLE.BACK` installs a reserved extent, not a new visible size. Trusted growth
+  code initializes and publishes the suffix. `finish_table_growth` releases the
+  published lease; context release or domain retirement discards unfinished work.
+- `DEVICE.ASSIGN` binds an approved bank extent and rights to the owner. Clean
+  `DEVICE.WITHDRAW` permits reassignment under a fresh identity. An uncertain
+  issued write quarantines the bank until reset.
+
+## Native SYSTEM execution
 
 - `E0010000` IE.EXCHANGE delegates current authority to Contexts then mirrors IE.
 - `E0000000` WAIT is authorized for a resident `Role::Idle(0)`. It always returns
@@ -135,10 +156,10 @@ not a guest capability or isolation from arbitrary host Rust.
 - `E0300050`: FAULT.ACCEPT by the registered, free recovery handler for a pending
   worker in its domain. Null, stale, unauthorized and duplicate attempts return 1.
 - `E0300051`: FAULT.RESOLVE; retirement or retry approval by the accepting handler.
-  Guest mode 1 is not repair evidence. Only the trusted read repairs below qualify.
+  Guest mode 1 is not repair evidence. Retry requires a matching stack extension
+  or the trusted read repairs below.
 - CPU.INFO and all non-SYSTEM execution use the existing CPU evaluator.
-  Other SYSTEM requests are intentionally unsupported and fault as illegal;
-  this is not a complete production implementation of every checked service.
+  Unassigned SYSTEM encodings fault as illegal.
 
 Words are validated before SYSTEM operand access. Input availability, output
 space, and successor arithmetic are checked before side effects or dispatch.
@@ -193,8 +214,8 @@ These are bounded integration observations, not full C1 conformance.
 ## Explicit limits
 
 - [Admission](../admission/README.md) models offline launch, reset epochs and
-  bounded linking, not hardware isolation or general imports. Machine residents
-  retain private globals/tables; shared binding tests exercise `Cpu` directly.
+  bounded linking, not hardware isolation or general imports. Private storage is
+  the default; `attach_table_resources` installs shared bindings on a suspended resident.
 - No physical stack repair, DMA, host parking or parallel coherence model.
   Remote issue excludes mapped RAM and IRQ devices. Uncertain writes are
   deterministic fault injections, not measurements of an external bus.

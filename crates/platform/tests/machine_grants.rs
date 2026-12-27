@@ -3,6 +3,9 @@ use c1_isa::{Function, Image, Memory, Ty};
 use c1_platform::ownership::{AddressWidth, Rights, Width};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
 
+#[path = "support/irq.rs"]
+mod irq;
+
 const ISSUE: u32 = 0xe0300040;
 const DELEGATE: u32 = 0xe0300041;
 const MAP: u32 = 0xe0300042;
@@ -68,6 +71,26 @@ fn instructions(m: &mut Machine<'_>, who: ContextId, count: usize) {
     }
 }
 
+fn irq_permissions(enabled: bool) -> Vec<Permission> {
+    if enabled {
+        vec![Permission {
+            power: Power::InterruptEnable,
+            scope: Scope::Core(0),
+        }]
+    } else {
+        vec![]
+    }
+}
+
+fn checked_commit(m: &mut Machine<'_>, who: ContextId, irq: Option<&irq::Probe>) {
+    let pc = m.cpu(who).unwrap().pc;
+    let step = match irq {
+        Some(irq) => irq.around(m),
+        None => m.step().unwrap(),
+    };
+    assert_eq!(step, Step::Instruction { context: who, pc });
+}
+
 fn handoff(m: &mut Machine<'_>, from: ContextId, to: ContextId) {
     assert_eq!(
         m.step().unwrap(),
@@ -117,9 +140,18 @@ fn issue_requires_current_recipient_policy_and_does_not_truncate_rights() {
 
 #[test]
 fn release_requires_the_exact_grant_even_after_revocation() {
+    release_after_revocation(false);
+}
+
+#[test]
+fn release_commit_survives_two_sided_irqs_after_revocation() {
+    release_after_revocation(true);
+}
+
+fn release_after_revocation(with_irq: bool) {
     let code = image(&[RELEASE, 0x02000001, RELEASE], 6);
     let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
-    let d = c.provision_domain([]).unwrap();
+    let d = c.provision_domain(irq_permissions(with_irq)).unwrap();
     let mut m = Machine::with_memory(c, Devices::new(1, 0).unwrap(), 1);
     let actor = m.memory_domain(d).unwrap();
     let o = m.ownership_mut();
@@ -145,6 +177,7 @@ fn release_requires_the_exact_grant_even_after_revocation() {
         )
         .unwrap();
     m.contexts.bootstrap(0, w).unwrap();
+    let irq = with_irq.then(|| irq::Probe::install(&mut m, d));
     instructions(&mut m, w, 1);
     assert_eq!(m.cpu(w).unwrap().stack, [win.raw(), 0, old.raw(), 1]);
     assert!(
@@ -152,7 +185,8 @@ fn release_requires_the_exact_grant_even_after_revocation() {
             .map_window(actor, win, 0, next, 0, 1, Rights::READ)
             .is_err()
     );
-    instructions(&mut m, w, 2);
+    instructions(&mut m, w, 1);
+    checked_commit(&mut m, w, irq.as_ref());
     assert_eq!(m.cpu(w).unwrap().stack, [0]);
     m.ownership_mut()
         .map_window(actor, win, 0, next, 0, 1, Rights::READ)
@@ -161,6 +195,15 @@ fn release_requires_the_exact_grant_even_after_revocation() {
 
 #[test]
 fn native_grants_pass_through_a_mailbox_and_revoke_the_derived_mapping() {
+    mailbox_grants(false);
+}
+
+#[test]
+fn issue_delegate_map_and_revoke_commits_survive_two_sided_irqs() {
+    mailbox_grants(true);
+}
+
+fn mailbox_grants(with_irq: bool) {
     const YIELD: u32 = 0xe0310000;
     const DROP: u32 = 0x02000001;
     const ZERO: u32 = 0x04000000;
@@ -183,7 +226,7 @@ fn native_grants_pass_through_a_mailbox_and_revoke_the_derived_mapping() {
     );
     receive.memories.push(receive.memories[0].clone());
     let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
-    let a = c.provision_domain([]).unwrap();
+    let a = c.provision_domain(irq_permissions(with_irq)).unwrap();
     let b = c.provision_domain([]).unwrap();
     let d = c.provision_domain([]).unwrap();
     let mut m = Machine::with_memory(c, Devices::new(1, 0).unwrap(), 2);
@@ -252,23 +295,28 @@ fn native_grants_pass_through_a_mailbox_and_revoke_the_derived_mapping() {
             .unwrap();
     }
     m.contexts.bootstrap(0, x).unwrap();
-    instructions(&mut m, x, 1);
+    let irq = with_irq.then(|| irq::Probe::install(&mut m, a));
+    checked_commit(&mut m, x, irq.as_ref());
     let original = m.cpu(x).unwrap().stack[1];
     assert_ne!(original, 0);
     assert_eq!(m.cpu(x).unwrap().stack, [0, original, 0]);
     instructions(&mut m, x, 2);
     handoff(&mut m, x, y);
-    instructions(&mut m, y, 7);
+    instructions(&mut m, y, 6);
+    checked_commit(&mut m, y, irq.as_ref());
     let derived = m.cpu(y).unwrap().stack[2];
     assert_ne!(derived, 0);
     assert_ne!(derived, original);
     instructions(&mut m, y, 2);
     handoff(&mut m, y, z);
-    instructions(&mut m, z, 8);
+    instructions(&mut m, z, 5);
+    checked_commit(&mut m, z, irq.as_ref());
+    instructions(&mut m, z, 2);
     assert_eq!(m.cpu(z).unwrap().stack, [0, 42]);
     assert!(m.ownership_mut().surrender(owner, payload, 0).is_err());
     handoff(&mut m, z, x);
-    instructions(&mut m, x, 3);
+    instructions(&mut m, x, 2);
+    checked_commit(&mut m, x, irq.as_ref());
     assert_eq!(m.cpu(x).unwrap().stack, [0, 0]);
     m.ownership_mut().surrender(owner, payload, 0).unwrap();
     handoff(&mut m, x, y);

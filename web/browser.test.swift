@@ -31,7 +31,8 @@ for (const kind of ['source', 'wasm', 'isa']) {
     assert(steps.map(b => b.dataset.step).join() === [kind, kind + '_over', kind + '_out'].join(), kind + ' step modes');
     assert(steps.every(b => b.scrollWidth <= b.clientWidth && b.textContent.includes('Step')), kind + ' labels fit');
 }
-if (compact) return '390px: single-column layout, no horizontal page overflow';
+assert($('inject') && $('timer') && $('back'), 'visible interrupt and history controls');
+assert(!$('inject').closest('details'), 'IRQ controls are not hidden in a disclosure');
 
 const injection = '<img id="not-an-image" src="x">';
 const wasm = Array.from({ length: 80 }, (_, i) => ({ function: 0, offset: i + 30, text: injection, line: i + 1 }));
@@ -49,6 +50,7 @@ replies.push({ id: 'fixture', wasm, isa, functions: [{ name: 'run' }], exports: 
 $('build').requestSubmit();
 await turn();
 assert(calls[0].url === '/api' && calls[0].header === '1' && calls[0].payload.args[0] === '8', 'compile request');
+assert(JSON.stringify(calls[0].payload.config) === JSON.stringify({ features: 14, operandBytes: 1048576, controlBytes: 24576, memoryPages: 1024, timer: 64 }), 'explicit default machine configuration');
 assert($('status').textContent === 'Ready', 'ready status');
 assert(document.activeElement === $('source'), 'editor focus survives response');
 assert(document.querySelectorAll('.current').length === 4, 'Rust/gutter, Wasm and C1 all highlight');
@@ -110,14 +112,116 @@ replies.push(state);
 $('reset').click();
 await turn();
 assert($('details').textContent.includes('aa'), 'reset from verification returns to stack');
+const machine = { active: 'worker', ie: true, ia: false, source: null, pending: [2], timer: 64,
+    ticks: 5, nextTimer: 64, accepted: 1, returned: 1, irqSteps: 4, back: true,
+    features: 14, operandBytes: 1048576, controlBytes: 24576, memoryPages: 1024,
+    frames: [{ pc: 44, fp: 0, function: 0 }],
+    irq: { pc: 4, sp: 8, fp: 0, csp: 0, depth: 0, stack: ['0000000000000002'], frames: [],
+        code: [{ pc: 0, word: 'E0330006', text: 'device.write32' }, { pc: 4, word: 'E0310002', text: 'irq.return', help: { summary: 'Resume the interrupted worker.' } }] },
+    events: [{ tick: 5, kind: 'irq.return', source: 2, pc: 200 }],
+    hot: [{ pc: 200, count: 9 }], pages: [{ index: 0, page: 0, rights: 3 }] };
+replies.push({ ...state, depth: 1, csp: 24, machine });
+$('reset').click();
+await turn();
+assert(!$('inject').disabled && !$('back').disabled, 'machine controls enabled');
+assert($('machine-status').textContent.includes('64'), 'timer status visible');
+assert($('worker-frames').textContent.includes('return 0x2c') && $('worker-frames').textContent.includes('24576'), 'protected caller frame and control limit');
+assert($('details').textContent.includes('Operand') && $('details').textContent.includes('1048576'), 'worker operand stack and limit distinct from call records');
+const irqState = { ...state, revision: 'irq', stop: 'interrupt', machine: { ...machine, active: 'irq', ia: true, source: 2, accepted: 2 } };
+replies.push(irqState);
+$('irq-source').value = '2';
+$('inject').click();
+await turn();
+assert(calls.at(-1).payload.command === 'inject' && calls.at(-1).payload.value === 2, 'inject command and source');
+assert($('isa-code').textContent.includes('irq.return') && !$('isa-code').textContent.includes('TEST'), 'live handler C1 not worker listing');
+assert($('isa-heading').textContent.includes('IRQ'), 'handler identity is visible even when pane notes collapse');
+assert($('isa-code').querySelector('.current').textContent.includes('irq.return'), 'handler PC uses byte address');
+assert(!$('isa-code').querySelector('button[data-pc]'), 'handler does not create worker breakpoints');
+assert($('context-note').textContent.includes('suspended') && $('reg-pc').textContent === '0xc8', 'worker remains separately visible');
+assert(!$('details').classList.contains('editable') && $('fault-next').disabled && $('page-apply').disabled, 'handler disables edits and faults');
+assert($('irq-stacks').textContent.includes('0000000000000002'), 'independent handler stack');
+assert($('worker-frames').textContent.includes('00000000000000aa'), 'suspended operands remain beside handler stack');
+assert(!document.querySelector('[data-step="isa_out"]').disabled && document.querySelector('[data-step="wasm_out"]').disabled, 'IRQ can return even when worker has no caller');
+$('isa-code').querySelector('.current').focus({ preventScroll: true });
+await turn();
+assert(!$('hint').hidden && $('hint').textContent.includes('IRQ') && !$('hint').textContent.includes('Example instruction'), 'IRQ-specific keyboard help without fake Wasm mapping');
+assert($('hint').textContent.includes('Resume the interrupted worker.'), 'handler instruction help');
+document.querySelector('#wasm-code [data-index="1"]').focus({ preventScroll: true });
+await turn();
+assert(!$('isa-code').querySelector('.related'), 'worker Wasm cannot cross-link to an IRQ PC with the same number');
+replies.push({ ...irqState, revision: 'timer', machine: { ...irqState.machine, timer: 0 } });
+$('timer').value = '0';
+$('timer-form').requestSubmit();
+await turn();
+assert(calls.at(-1).payload.command === 'timer' && calls.at(-1).payload.value === 0, 'timer may change during IRQ');
+replies.push({ ...state, machine });
+$('back').click();
+await turn();
+assert(calls.at(-1).payload.command === 'back' && $('isa-code').textContent.includes('TEST'), 'step back restores worker listing');
+assert($('timeline').textContent.includes('irq.return') && $('hotspots').textContent.includes('9'), 'events and hotspots');
+document.querySelector('[data-inspect="memory"]').click();
+replies.push({ values: ['41', '3C', '00', 'FF', '7E'] });
+$('address').value = '0x100';
+$('browse').requestSubmit();
+await turn();
+assert($('details').textContent.includes('00000100') && $('details').textContent.includes('41 3C 00 FF 7E'), 'raw hex memory with absolute addresses');
+assert($('details').querySelector('.ascii').textContent === 'A<..~', 'ASCII printable range with nonprintable dots');
+const byte = $('details').querySelector('.byte');
+byte.focus({ preventScroll: true });
+byte.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true }));
+assert(document.activeElement.dataset.offset === '257', 'memory arrow key navigation retained');
+replies.push({ ...state, machine });
+$('reset').click();
+await turn();
+document.querySelector('.fault-tools').open = true;
+$('page-bank').value = '1'; $('page-bank').dispatchEvent(new Event('change'));
+assert($('page-apply').disabled, 'empty memory cannot change page rights');
+$('page-bank').value = '0'; $('page-bank').dispatchEvent(new Event('change'));
+assert(!$('page-apply').disabled, 'leaving an empty bank restores page controls');
+replies.push({ ...state, revision: 'page', edited: true, machine: { ...machine, pages: [{ index: 0, page: 0, rights: 1 }] } });
+$('page-bank').value = '0'; $('page-number').value = '0'; $('page-rights').value = '1';
+$('page-form').requestSubmit();
+await turn();
+assert(JSON.stringify(calls.at(-1).payload) === JSON.stringify({ action: 'control', id: 'fixture', revision: 'a', command: 'page', index: 0, offset: 0, value: 1 }), 'page rights use page index, not byte address');
+assert($('page-state').textContent.includes('read-only') && $('verify').disabled, 'page controls report actual rights and disable verify');
+replies.push({ ...state, revision: 'fault', edited: true, machine });
+$('fault-next').click();
+await turn();
+assert(calls.at(-1).payload.command === 'fault' && calls.at(-1).payload.value === 1, 'one-shot fetch failure control');
+replies.push({ ...state, stop: 'fault', fault: 'fetch failed', machine });
+document.querySelector('[data-step="isa"]').click();
+await turn();
+assert($('inject').disabled && $('timer-apply').disabled && !$('back').disabled, 'terminal only allows back or reset among machine controls');
+replies.push({ ...state, sp: 2056, fp: 2048, machine });
+$('back').click();
+await turn();
+assert($('details').querySelector('.frame-start')?.dataset.slot === '256', 'back from fault exposes operand frame marker at absolute FP');
+assert($('comparison-scope')?.textContent.includes('without interrupts or injected faults'), 'comparison scope is visible, not an equivalence claim');
+assert(document.documentElement.scrollWidth === innerWidth, 'machine view must not overflow horizontally');
 $('source').value += '\\n// edited';
 $('source').dispatchEvent(new Event('input'));
 assert(!document.querySelector('.current') && $('run').disabled, 'edits invalidate disassembly and execution');
 $('examples').value = 'watMemory';
 $('examples').dispatchEvent(new Event('change'));
 assert($('language').value === 'wat' && $('args').value === '42' && $('source').value.includes('i32.store'), 'WAT example selector');
+document.querySelector('#config-panel').open = true;
+$('feature-fp').checked = false;
+$('operand-bytes').value = '4096';
+$('timer').value = '0';
+replies.push({ id: 'fixture2', wasm, isa, functions: [{ name: 'run' }], exports: { run: 0 }, state,
+    docs: [{ summary: 'Example instruction' }] });
+$('build').requestSubmit();
+await turn();
+assert(calls.at(-1).payload.config.features === 10 && calls.at(-1).payload.config.operandBytes === 4096 && calls.at(-1).payload.config.timer === 0, 'custom config reaches compile');
 assert(errors.length === 0, 'uncaught browser errors: ' + errors.join('; '));
-return '1280px: pane layout, focus and scroll sync, breakpoints, requests, inspectors, invalidation and literal text';
+// Leave the mocked machine visible for optional local layout snapshots.
+replies.push({ ...state, sp: 2056, fp: 2048, depth: 1, csp: 24, machine });
+$('reset').click();
+await turn();
+$('config-panel').open = false;
+document.querySelector('.fault-tools').open = false;
+document.activeElement?.blur();
+return innerWidth + 'px: stepping, docs, editing, IRQ listing/stacks, timer, history, hex/ASCII, config, page/fault controls, no overflow';
 """
 
 let app = NSApplication.shared
@@ -140,11 +244,31 @@ let page = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).append
             switch result {
             case .success(let value):
                 print(value)
-                self.index += 1
-                DispatchQueue.main.async { self.next() }
+                self.finish(webView)
             case .failure(let error):
                 fputs("WebKit check failed: \(error)\n", stderr)
                 exit(1)
+            }
+        }
+    }
+    func finish(_ web: WKWebView) {
+        let advance = { self.index += 1; DispatchQueue.main.async { self.next() } }
+        guard let directory = ProcessInfo.processInfo.environment["C1_WEB_SCREENSHOTS"] else { advance(); return }
+        // Optional fixture screenshots are not live API evidence.
+        web.frame.size.height = widths[index] < 740 ? 3600 : 1800
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+            web.takeSnapshot(with: nil) { image, error in
+                guard let data = image?.tiffRepresentation,
+                      let bitmap = NSBitmapImageRep(data: data),
+                      let png = bitmap.representation(using: .png, properties: [:]) else {
+                    fputs("Snapshot failed: \(String(describing: error))\n", stderr); exit(1)
+                }
+                do {
+                    let url = URL(fileURLWithPath: directory).appendingPathComponent("c1-ui-\(self.widths[self.index]).png")
+                    try png.write(to: url)
+                    print("Fixture screenshot: \(url.path)")
+                    advance()
+                } catch { fputs("Snapshot write failed: \(error)\n", stderr); exit(1) }
             }
         }
     }
@@ -156,7 +280,8 @@ let page = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).append
 MainActor.assumeIsolated {
     let runner = Runner()
     runner.config.userContentController.addUserScript(WKUserScript(source: harness, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-    DispatchQueue.main.asyncAfter(deadline: .now() + 25) {
+    let timeout: Double = ProcessInfo.processInfo.environment["C1_WEB_SCREENSHOTS"] == nil ? 25 : 90
+    DispatchQueue.main.asyncAfter(deadline: .now() + timeout) {
         fputs("WebKit checks timed out\n", stderr)
         exit(1)
     }

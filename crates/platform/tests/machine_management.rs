@@ -1,3 +1,6 @@
+#[path = "support/irq.rs"]
+mod irq;
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Memory, Ty};
 use c1_platform::{
@@ -26,6 +29,10 @@ fn c5_c8_native_grant_rechecks_authority_without_reloading_operands() {
         let sender = c
             .provision_domain([
                 permit,
+                Permission {
+                    power: Power::InterruptEnable,
+                    scope: Scope::Core(0),
+                },
                 Permission {
                     power: Power::Schedule,
                     scope: Scope::Domain(peer),
@@ -99,6 +106,7 @@ fn c5_c8_native_grant_rechecks_authority_without_reloading_operands() {
         m.contexts.provision_route(Route::Scheduler(a), b).unwrap();
         m.contexts.provision_route(Route::Scheduler(b), a).unwrap();
         m.contexts.bootstrap(0, a).unwrap();
+        let irq = irq::Probe::install(&mut m, sender);
         for _ in 0..7 {
             m.step().unwrap();
         }
@@ -106,12 +114,23 @@ fn c5_c8_native_grant_rechecks_authority_without_reloading_operands() {
         m.ownership_mut()
             .store(actor, binding, 0, 0, Width::B8, false, 0)
             .unwrap();
-        for _ in 0..3 {
+        if drop {
+            assert_eq!(irq.around(&mut m), Step::Instruction { context: b, pc: 0 });
+            assert_eq!(m.cpu(b).unwrap().stack, [0]);
+        } else {
+            m.step().unwrap();
+        }
+        for _ in 0..2 {
             m.step().unwrap();
         }
         assert_eq!(m.cpu(a).unwrap().stack, args);
-        assert_eq!(m.step().unwrap(), Step::Instruction { context: a, pc: 32 });
         let denied = drop || stale || high;
+        let result = if denied {
+            m.step().unwrap()
+        } else {
+            irq.around(&mut m)
+        };
+        assert_eq!(result, Step::Instruction { context: a, pc: 32 });
         assert_eq!(m.cpu(a).unwrap().stack, [u64::from(denied)]);
         assert!(matches!(m.contexts.switch(0,dst),Transition::Transferred{to,..} if to==dst));
         let outcome = m.contexts.switch(0, worker);
@@ -173,7 +192,12 @@ fn m5_native_surrender_and_reacquire_are_independent_page_commits() {
         },
     ];
     let mut c = Contexts::new([0]);
-    let d = c.provision_domain([]).unwrap();
+    let d = c
+        .provision_domain([Permission {
+            power: Power::InterruptEnable,
+            scope: Scope::Core(0),
+        }])
+        .unwrap();
     let mut m = Machine::with_memory(c, Devices::new(1, 0).unwrap(), 3);
     let actor = m.memory_domain(d).unwrap();
     let o = m.ownership_mut();
@@ -200,12 +224,18 @@ fn m5_native_surrender_and_reacquire_are_independent_page_commits() {
         )
         .unwrap();
     m.contexts.bootstrap(0, w).unwrap();
+    let irq = irq::Probe::install(&mut m, d);
     let advance = |m: &mut Machine<'_>, count| {
         for _ in 0..count {
             assert!(matches!(m.step().unwrap(), Step::Instruction { .. }));
         }
     };
-    advance(&mut m, 12);
+    // Keep the first (still granted) surrender refusal as the control.
+    advance(&mut m, 7);
+    assert_eq!(irq.around(&mut m), Step::Instruction { context: w, pc: 28 });
+    advance(&mut m, 2);
+    assert_eq!(irq.around(&mut m), Step::Instruction { context: w, pc: 40 });
+    advance(&mut m, 1);
     assert_eq!(&m.cpu(w).unwrap().stack[2..], &[1, 0, 0, 0, 2]);
     m.ownership_mut()
         .create_memory(peer, AddressWidth::I32, 1, 1, false)
@@ -217,7 +247,13 @@ fn m5_native_surrender_and_reacquire_are_independent_page_commits() {
         m.ownership_mut()
             .store(actor, input, 0, 0, Width::B8, false, plan)
             .unwrap();
-        advance(&mut m, 5);
+        advance(&mut m, 4);
+        if page == 0 {
+            assert_eq!(irq.around(&mut m), Step::Instruction { context: w, pc: 64 });
+        } else {
+            // Exhausted backing still refuses the second page independently.
+            advance(&mut m, 1);
+        }
     }
     advance(&mut m, 3);
     assert_eq!(&m.cpu(w).unwrap().stack[7..], &[0, 1, 2, 0]);
@@ -243,7 +279,12 @@ fn backing_plans_cannot_retarget_or_replay_growth_and_remap() {
             ..Default::default()
         });
         let mut c = Contexts::new([0]);
-        let d = c.provision_domain([]).unwrap();
+        let d = c
+            .provision_domain([Permission {
+                power: Power::InterruptEnable,
+                scope: Scope::Core(0),
+            }])
+            .unwrap();
         let mut m = Machine::with_memory(c, Devices::new(1, 0).unwrap(), 3);
         let actor = m.memory_domain(d).unwrap();
         let mem = m
@@ -281,7 +322,8 @@ fn backing_plans_cannot_retarget_or_replay_growth_and_remap() {
             )
             .unwrap();
         m.contexts.bootstrap(0, w).unwrap();
-        m.step().unwrap();
+        let irq = irq::Probe::install(&mut m, d);
+        assert_eq!(irq.around(&mut m), Step::Instruction { context: w, pc: 0 });
         assert_eq!(m.cpu(w).unwrap().stack.last(), Some(&0));
         for _ in 0..5 {
             m.step().unwrap();

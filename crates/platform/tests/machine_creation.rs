@@ -1,4 +1,6 @@
 use c1_cpu::Config;
+#[path = "support/irq.rs"]
+mod irq;
 use c1_isa::{Function, Image, Memory, Ty};
 use c1_platform::{
     contexts::*,
@@ -63,8 +65,15 @@ impl Rig {
             power: Power::Routes,
             scope: Scope::AllDomains,
         };
-        c.provision_authority(owner, [schedule, routes], [schedule, routes])
-            .unwrap();
+        let powers = [
+            schedule,
+            routes,
+            Permission {
+                power: Power::InterruptEnable,
+                scope: Scope::Core(0),
+            },
+        ];
+        c.provision_authority(owner, powers, powers).unwrap();
         let mut words = vec![];
         for _ in 0..8 {
             for at in [0, 8, 16, 24, 32].into_iter().take(inputs) {
@@ -144,16 +153,20 @@ impl Rig {
             )
             .unwrap()
     }
-    fn request(&mut self, request: [u64; 5]) -> Vec<u64> {
+    fn prepare(&mut self, request: [u64; 5]) {
         for (at, value) in [0, 8, 16, 24, 32].into_iter().zip(request) {
             self.m
                 .ownership_mut()
                 .store(self.memory, self.binding, at, 0, Width::B8, false, value)
                 .unwrap();
         }
-        for _ in 0..11 {
+        for _ in 0..10 {
             assert!(matches!(self.m.step().unwrap(), Step::Instruction { .. }));
         }
+    }
+    fn request(&mut self, request: [u64; 5]) -> Vec<u64> {
+        self.prepare(request);
+        assert!(matches!(self.m.step().unwrap(), Step::Instruction { .. }));
         self.m.cpu(self.caller).unwrap().stack.clone()
     }
     fn advance(&mut self) {
@@ -220,10 +233,13 @@ fn admission_rejects_bad_entry_arguments_and_independent_stack_limits() {
 #[test]
 fn native_create_publishes_real_cpu_and_denies_replay() {
     let mut r = Rig::new(true);
+    let irq = irq::Probe::install(&mut r.m, r.owner);
     let approval = r.approve(300);
     r.m.step().unwrap(); // native owner YIELD to manager
     let request = [r.owner.raw(), 100, 200, 300, approval.raw()];
-    let result = r.request(request);
+    r.prepare(request);
+    irq.around(&mut r.m);
+    let result = &r.m.cpu(r.caller).unwrap().stack;
     assert_ne!(result[0], 0);
     assert_eq!(result[1], 0);
     r.advance();

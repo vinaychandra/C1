@@ -1,5 +1,5 @@
 use anyhow::{Result, anyhow, bail, ensure};
-use c1_lab::{Debugger, Mode, Program, verify};
+use c1_lab::{Control, Debugger, Mode, Program, Settings, verify_configured};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::io::{Read, Write};
@@ -17,6 +17,14 @@ enum Action {
         entry: String,
         #[serde(default)]
         args: Vec<String>,
+        #[serde(default)]
+        config: Settings,
+    },
+    Control {
+        id: String,
+        revision: String,
+        #[serde(flatten)]
+        command: Control,
     },
     Step {
         id: String,
@@ -179,10 +187,20 @@ pub fn serve(port: u16) -> Result<()> {
                 optimized,
                 entry,
                 args,
-            } => match Program::load(&language, &source, optimized, &entry, &args) {
+                config,
+            } => match config.validate().and_then(|_| {
+                Program::load_for(
+                    &language,
+                    &source,
+                    optimized,
+                    &entry,
+                    &args,
+                    config.features,
+                )
+            }) {
                 Ok(p) => {
                     program = p;
-                    match Debugger::new(&program) {
+                    match Debugger::configured(&program, config) {
                         Ok(d) => {
                             let data = revision.change(|| Ok(d.state())).map(|state| {
                                 current_id = format!("{server_id:032x}-{}", revision.0);
@@ -232,7 +250,15 @@ fn dispatch(
         } => {
             revision.check(&id, current_id, expected.as_deref())?;
             ensure!(!d.edited(), "Cannot verify edited session; reset first");
-            Ok(verify(d.program))
+            Ok(verify_configured(d.program, d.settings()))
+        }
+        Action::Control {
+            id,
+            revision: expected,
+            command,
+        } => {
+            revision.check(&id, current_id, Some(&expected))?;
+            revision.change(|| d.control(command))
         }
         Action::Edit { access, value } => {
             revision.check(&access.id, current_id, Some(&access.revision))?;

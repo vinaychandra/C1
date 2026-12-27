@@ -154,9 +154,48 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
 #hint .bits, #hint .effect { color: var(--blue); font: 12px/1.5 var(--mono); white-space: pre-wrap; }
 #hint .effect { background: var(--well); padding: 5px 8px; border-radius: 4px; }
 #hint .context { border-top: 1px solid #405259; padding-top: 7px; color: #c3d4d5; font: 12px/1.5 var(--mono); white-space: pre-wrap; }
+.machine-controls { border-color: #675d85; }
+.machine-controls .kicker, .irq-card h2 { color: #d4bafa; }
+#timer { width: 10ch; }
+.context-banner { padding: 8px 12px; margin-bottom: 12px; border-left: 3px solid var(--signal); background: var(--surface); font-size: 12px; color: var(--muted); }
+.context-banner.irq-active { border-color: #d4bafa; color: #e6d6ff; background: #292336; }
+.code-row[data-kind='irq'].current { background: #392d49; }
+.code-row[data-kind='irq'] .address { color: #d4bafa; }
+.machine-deck { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin-top: 12px; }
+.jump { color: var(--blue); font-size: 12px; text-underline-offset: 3px; }
+@media (min-width: 931px) {
+  .code { height: clamp(218px, calc(100vh - 690px), 440px); }
+}
+.machine-card { min-width: 0; border: 1px solid var(--line); border-radius: 8px; padding: 12px; background: var(--surface); }
+.machine-card h2 { font-size: 13px; margin-bottom: 4px; }
+.call-card { border-top: 3px solid var(--blue); }
+.call-card h2 { color: var(--blue); }
+.irq-card { border-top: 3px solid #d4bafa; background: #211e2a; }
+.card-body { max-height: 180px; overflow: auto; margin: 9px 0 0; padding: 0; font: 12px/1.7 var(--mono); overflow-wrap: anywhere; }
+.frame-row { padding: 5px 7px; margin-top: 4px; background: var(--well); border-left: 2px solid var(--line); }
+.frame-row.active-frame { border-color: var(--signal); }
+.timeline { list-style: none; }
+.timeline li { padding: 3px 0; border-bottom: 1px solid var(--line); }
+#hotspots { margin-top: 10px; overflow-wrap: anywhere; }
+.inspector { border-top: 3px solid var(--signal); }
+.operand-heading { color: var(--signal); font-size: 13px; margin-bottom: 5px; }
+.operand-limits { margin-bottom: 8px; }
+.slots .frame-start { border-top: 1px solid var(--signal); }
+.slots .frame-start dt::after { content: ' ▸ FP'; color: var(--signal); }
+.memory-text { font: 13px/1.85 var(--mono); font-variant-ligatures: none; white-space: pre; }
+.ascii { color: var(--blue); border-left: 1px solid var(--line); padding-left: 12px; margin-left: 8px; }
+.fault-tools { margin-top: 12px; }
+.fault-tools summary { cursor: pointer; padding: 10px 12px; color: var(--muted); }
+#page-number { width: 10ch; }
+#page-state { padding: 0 12px 12px; max-height: 130px; overflow: auto; overflow-wrap: anywhere; }
+#config-panel { border-top: 1px solid var(--line); }
+#config-panel summary { cursor: pointer; padding: 8px 12px; font-size: 12px; color: var(--muted); }
+#config-panel input[type='number'] { width: 12ch; }
+#config-panel .tag { padding: 0 12px 10px; display: block; }
 @media (max-width: 930px) { .pane-note { display: none; } #activity { width: 100%; } }
 @media (max-width: 740px) {
   .workbench { grid-template-columns: minmax(0, 1fr); }
+  .machine-deck { grid-template-columns: minmax(0, 1fr); }
   .pane + .pane { border-left: 0; border-top: 1px solid var(--line); }
   .pane-note { display: block; }
   .code { height: clamp(220px, 38vh, 360px); }
@@ -189,17 +228,46 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
       <label class="field"><input id="optimized" type="checkbox"> Optimize</label>
       <button type="submit" class="primary" id="compile">Compile</button>
     </form>
+    <details id="config-panel"><summary>Compile configuration · features &amp; machine limits</summary>
+      <div class="bar">
+        <label class="field"><input id="feature-div" type="checkbox" checked> DIV</label>
+        <label class="field"><input id="feature-fp" type="checkbox" checked> FP</label>
+        <label class="field"><input id="feature-bulk" type="checkbox" checked> BULK</label>
+        <label class="field">Operand bytes <input id="operand-bytes" type="number" min="8" max="8388608" step="8" value="1048576" required></label>
+        <label class="field">Control bytes <input id="control-bytes" type="number" min="8" max="8388608" step="8" value="24576" required></label>
+        <label class="field">Memory page limit <input id="memory-pages" type="number" min="0" max="1024" step="1" value="1024" required></label>
+      </div>
+      <p class="tag">Applies on Compile. Stack limits are multiples of 8 bytes. Memory is an aggregate allocation cap, not a module-size override. The visible timer period below is also used for compilation; Reset preserves the compiled configuration.</p>
+    </details>
     <div class="bar">
       <div class="group" aria-label="Execution">
         <button type="button" id="run">Run</button>
         <button type="button" id="reset" data-step="reset">Reset</button>
+        <button type="button" id="back">← Step back</button>
+        <span id="replay-limit" class="tag" hidden>History full · reset to record again</span>
         <button type="button" id="verify">Verify</button>
       </div>
+      <a class="jump" id="jump-stacks" href="#machine-deck" hidden>Stacks &amp; events ↓</a>
+      <a class="jump" href="#inspector-heading">Inspect data ↓</a>
       <span class="tag" id="guide">Hover an instruction or value to inspect it</span>
-      <span id="modified" role="status" hidden>Data modified · Reset to verify the original</span>
+      <span id="modified" role="status" hidden>Machine modified · Reset to verify the original</span>
       <span class="spacer"></span><span id="activity">Compile to begin</span>
     </div>
   </section>
+  <section class="controls machine-controls" aria-label="Interrupt controller">
+    <div class="bar">
+      <span class="kicker">Interrupts</span>
+      <label class="field">Source <select id="irq-source"><option value="0">0 · Timer</option><option value="1">1 · External</option><option value="2">2 · External</option><option value="3">3 · External</option></select></label>
+      <button type="button" id="inject">Inject IRQ</button>
+      <form id="timer-form" class="group">
+        <label class="field">Timer <input id="timer" type="number" min="0" max="1000000" step="1" value="64" required aria-describedby="timer-help"></label>
+        <button type="submit" id="timer-apply">Apply timer</button>
+      </form>
+      <span id="timer-help" class="tag">Worker steps / tick period · 0 = off</span>
+    </div>
+    <div class="bar"><span id="machine-status" class="tag">Compile to connect the machine · default timer every 64 worker steps</span></div>
+  </section>
+  <p id="context-note" class="context-banner" role="status">Worker context · Source, Wasm and registers follow the worker.</p>
   <section id="error" role="alert" hidden><pre id="error-text"></pre></section>
   <section class="workbench" aria-label="Synchronized code views">
     <section class="pane" aria-labelledby="source-heading">
@@ -216,10 +284,15 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
       <div id="wasm-scroll" class="code code-list" tabindex="0" aria-label="Wasm disassembly"><div class="list-body" id="wasm-code"></div></div>
     </section>
     <section class="pane" aria-labelledby="isa-heading">
-      <header class="pane-head"><h2 id="isa-heading"><span class="ordinal">03</span> C1 native</h2><span class="pane-note" id="isa-note">byte PCs</span></header>
+      <header class="pane-head"><h2 id="isa-heading"><span class="ordinal">03</span> <span id="isa-title">C1 native</span></h2><span class="pane-note" id="isa-note">byte PCs</span></header>
       <div class="steps" data-level="isa" role="group" aria-label="C1 stepping"></div>
       <div id="isa-scroll" class="code code-list" tabindex="0" aria-label="C1 disassembly"><div class="list-body" id="isa-code"></div></div>
     </section>
+  </section>
+  <section id="machine-deck" class="machine-deck" aria-label="Protected machine state" hidden>
+    <section class="machine-card call-card"><h2>Worker · stack &amp; calls</h2><p class="tag">Top four slots · inspect the full stack below</p><div id="worker-frames" class="card-body"></div></section>
+    <section class="machine-card irq-card"><h2>IRQ · private stacks</h2><p class="tag">Separate native context · read-only</p><div id="irq-stacks" class="card-body"></div></section>
+    <section class="machine-card"><h2>Context timeline</h2><p class="tag">Recent events · deterministic worker ticks</p><ol id="timeline" class="card-body timeline"></ol><div id="hotspots" class="tag"></div></section>
   </section>
   <section class="inspector" aria-labelledby="inspector-heading">
     <dl class="regs">
@@ -244,7 +317,18 @@ footer { display: flex; flex-wrap: wrap; gap: 8px 20px; padding-top: 11px; }
     </form>
     <div id="details" tabindex="0" role="region" aria-label="Stack inspector"></div>
   </section>
-  <footer class="legend"><span><span class="active-dot">▸</span> Highlight marks the next instruction or fault</span><span><span class="bp-dot"></span> Click a mapped gutter to toggle a breakpoint</span></footer>
+  <details class="controls fault-tools"><summary>Development faults &amp; page permissions</summary>
+    <div class="bar"><button type="button" id="fault-next">Fail next worker fetch</button><span class="tag">Paused worker only · manipulation disables verification until reset</span></div>
+    <form id="page-form" class="bar">
+      <label class="field">Memory <select id="page-bank" required></select></label>
+      <label class="field">Page number <input id="page-number" type="number" min="0" step="1" value="0" required></label>
+      <label class="field">Access <select id="page-rights"><option value="3">Read / write</option><option value="1">Read-only</option><option value="0">Denied</option></select></label>
+      <button type="submit" id="page-apply">Apply page rights</button>
+      <span class="tag">Page numbers, not byte offsets · 64 KiB per page</span>
+    </form>
+    <p id="page-state" class="tag">No page overrides.</p>
+  </details>
+  <footer class="legend"><span><span class="active-dot">▸</span> Highlight marks the next instruction or fault</span><span><span class="bp-dot"></span> Click a mapped gutter to toggle a breakpoint</span><span id="comparison-scope">Verify compares fresh runs without interrupts or injected faults. Results / traps only, not all memory effects or platform equivalence. Reset clears edits and injections.</span></footer>
 </main>
 <aside id="hint" role="tooltip" hidden></aside>
 <dialog id="edit-dialog" aria-labelledby="edit-title">
@@ -323,6 +407,19 @@ pub fn run(n: i32) -> i32 {
 ` },
   wasm: { language: 'wasm', args: '', source: '' }
 };
+
+function compileConfig(config) {
+  for (const [key, min, max, multiple] of [
+    ['features', 0, 14, 2], ['operandBytes', 8, 8388608, 8],
+    ['controlBytes', 8, 8388608, 8], ['memoryPages', 0, 1024, 1], ['timer', 0, 1000000, 1]
+  ]) {
+    const value = config[key];
+    if (!Number.isSafeInteger(value) || value < min || value > max || value % multiple !== 0) {
+      throw new Error(`${key}: enter a multiple of ${multiple} between ${min} and ${max}.`);
+    }
+  }
+  return { ...config };
+}
 
 function compileInput(language, source, optimized, entry, rawArgs) {
   const args = rawArgs.trim() ? rawArgs.split(',').map(arg => arg.trim()) : [];
@@ -449,7 +546,7 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     } catch (error) {
       if (submitted === revision) {
         // A lost mutation reply leaves us unable to identify the actual paused state.
-        if (error.stale || payload.action === 'step' || (payload.action === 'edit' && !error.rejected)) clearSession();
+        if (error.stale || payload.action === 'step' || (['edit', 'control'].includes(payload.action) && !error.rejected)) clearSession();
         view.running = false;
         view.error = error.message || String(error);
       }
@@ -480,7 +577,7 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
   // An edit invalidates both the cached page and the comparison against an unmodified Wasm
   // instance.
   async function edit({ target, index, offset }, value) {
-    if (!view.state?.revision || !canAdvance(view) || view.pending || view.running) return;
+    if (!view.state?.revision || !canAdvance(view) || view.state.machine?.active === 'irq' || view.pending || view.running) return;
     const page = view.page;
     const ok = await request({ action: 'edit', id: view.program.id, revision: view.state.revision, target, index, offset, value }, data => {
       Object.assign(view, { state: data, verification: null, page: null });
@@ -540,7 +637,18 @@ function createDebugger(send, render, schedule = fn => setTimeout(fn, 25)) {
     view.breakpoints = next;
     emit();
   }
-  return { view, invalidate, compile, step, run, pause, verify, toggleBreakpoint, inspect, edit };
+  async function control(command, fields = {}) {
+    if (!view.state?.revision || !view.state.machine || view.pending || view.running) return;
+    if (command === 'back' ? !view.state.machine.back : !canAdvance(view)) return;
+    if (['page', 'fault'].includes(command) && view.state.machine.active === 'irq') return;
+    const page = view.page;
+    const ok = await request({ action: 'control', id: view.program.id, revision: view.state.revision, command, ...fields }, data => {
+      Object.assign(view, { state: data, verification: null, page: null, stopMode: command });
+    });
+    if (ok) await refresh(page);
+    return ok;
+  }
+  return { view, invalidate, compile, step, run, pause, verify, toggleBreakpoint, inspect, edit, control };
 }
 
 async function post(payload) {
@@ -574,7 +682,7 @@ function mount() {
   const stepButtons = [...document.querySelectorAll('[data-step]')];
   const inspectButtons = [...document.querySelectorAll('[data-inspect]')];
   const regions = { stack: 'Stack', memory: 'Memory', globals: 'Globals', result: 'Results and fault', verify: 'Verification' };
-  const stopNames = { ready: 'Ready', step: 'Stepped', budget: 'Budget reached', breakpoint: 'Breakpoint', done: 'Completed', fault: 'Fault' };
+  const stopNames = { interrupt: 'IRQ accepted', return: 'IRQ returned', ready: 'Ready', step: 'Stepped', budget: 'Budget reached', breakpoint: 'Breakpoint', done: 'Completed', fault: 'Fault' };
   const labels = { rust: 'Rust source', wat: 'WAT source', wasm: 'Wasm hex' };
   const source = $('source');
   const gutter = $('gutter-lines');
@@ -675,7 +783,7 @@ function mount() {
       }
       const { key, pc, label, address, word } = describe(item, index);
       const row = node('div', 'code-row');
-      row.dataset.kind = kind;
+      row.dataset.kind = kind === 'isa' && model.view.state?.machine?.active === 'irq' ? 'irq' : kind;
       row.dataset.index = index;
       // Executable rows already have a keyboard stop in the gutter.
       row.tabIndex = pc == null ? 0 : -1;
@@ -707,7 +815,7 @@ function mount() {
       syncEditor();
     }
     for (const [kind, key] of [['wasm', state.op], ['isa', state.pc]]) {
-      const row = rows[kind].get(key);
+      const row = rows[kind].get(kind === 'isa' && state.machine?.active === 'irq' ? state.machine.irq.pc : key);
       if (!row) continue;
       markers.push(row);
       row.setAttribute('aria-current', 'location');
@@ -738,6 +846,7 @@ function mount() {
       const row = node('div');
       row.tabIndex = 0;
       row.dataset.slot = base + index;
+      if (inspector === 'stack' && (base + index) * 8 === model.view.state?.fp) row.classList.add('frame-start');
       row.append(node('dt', '', offset(index)), node('dd', '', value));
       list.append(row);
     });
@@ -785,6 +894,11 @@ function mount() {
         cell.tabIndex = bytes.length === 1 ? 0 : -1;
         pre.append(cell, ' ');
       }
+      pre.append('   '.repeat(16 - values.length));
+      pre.append(node('span', 'ascii', values.map(v => {
+        const b = parseInt(v, 16);
+        return b >= 32 && b < 127 ? String.fromCharCode(b) : '.';
+      }).join('')));
     }
   }
   const targets = { stack: 'stack', globals: 'global', memory: 'memory' };
@@ -817,7 +931,7 @@ function mount() {
     $('next').disabled = start + 256 >= total;
     for (const el of $('browse').querySelectorAll('label,button')) el.hidden = !showPages || !total;
     $('extent').textContent = showPages && total ? `${start}–${Math.min(start+256,total)-1} of ${total}` : '';
-    $('edit-tip').hidden = !total || !canAdvance(view);
+    $('edit-tip').hidden = !total || !canAdvance(view) || state.machine?.active === 'irq';
   }
   function browse(at) {
     const { state } = model.view;
@@ -858,11 +972,13 @@ function mount() {
     if (!state) { message('No machine state. Compile a program to inspect it.'); return; }
     switch (inspector) {
       case 'stack':
+        details.replaceChildren(node('h2', 'operand-heading', 'Worker · Operand stack'),
+          node('p', 'tag operand-limits', `FP ${hex(state.fp)} → SP ${hex(state.sp)} (first free byte) · ${state.sp} / ${state.machine?.operandBytes ?? '—'} B · parameters, locals & operands; not call records`));
         if (stack.length) {
           const base = page?.index ?? state.stackBase ?? 0;
-          details.replaceChildren(slots(stack, index => hex((base + index) * 8, 4), base));
+          details.append(slots(stack, index => hex((base + index) * 8, 4), base));
         }
-        else message('Stack is empty.');
+        else details.append(node('p', 'tag', 'Stack is empty.'));
         break;
       case 'globals':
         if (globals.length) details.replaceChildren(slots(globals, index => `#${(page?.index ?? 0) + index}`, page?.index));
@@ -885,6 +1001,53 @@ function mount() {
         break;
     }
   }
+  function drawMachine({ state }) {
+    const m = state?.machine, irq = m?.active === 'irq';
+    $('machine-deck').hidden = !m;
+    $('jump-stacks').hidden = !m;
+    $('isa-title').textContent = irq ? 'C1 · IRQ handler' : 'C1 native';
+    $('context-note').classList.toggle('irq-active', irq);
+    $('context-note').textContent = irq
+      ? `IRQ ${m.source ?? '—'} active · Worker suspended: Source, Wasm and registers retain its position. C1 shows the live handler; Step into follows IRQ boundaries. Higher-level steps resume the worker.`
+      : 'Worker context · Source, Wasm, C1 and registers follow the worker. IRQ stacks remain separate.';
+    $('source-note').textContent = irq ? 'worker suspended' : $('language').value === 'wasm' ? 'paste hex bytes' : 'editable';
+    $('wasm-note').textContent = irq ? 'worker suspended' : model.view.program ? `${model.view.program.wasm.length} ops · offsets` : 'byte offsets';
+    const bank = $('page-bank').value;
+    $('page-bank').replaceChildren(...(state?.memorySizes || []).map((size, i) => new Option(`${i} · ${size} B`, String(i))));
+    if ([...$('page-bank').options].some(o => o.value === bank)) $('page-bank').value = bank;
+    pageLimit();
+    $('page-state').textContent = m?.pages?.length ? m.pages.map(p => `Memory ${p.index} · page ${p.page}: ${{0: 'denied', 1: 'read-only', 3: 'read / write'}[p.rights] ?? 'unknown'}`).join(' / ') : 'No page overrides.';
+    if (!m) {
+      $('machine-status').textContent = state ? 'Machine controls unavailable on this server · rebuild and restart to enable' : 'Compile to connect the machine · default timer every 64 worker steps';
+      return;
+    }
+    $('timer').value = m.timer;
+    const active = state.fault ? 'Faulted' : state.results ? 'Finished' : irq ? 'IRQ active' : 'Worker active';
+    $('machine-status').textContent = `${active} · IE ${m.ie ? 'on' : 'off'} / IA ${m.ia ? 'on' : 'off'} · pending [${m.pending.join(', ') || 'none'}] · timer ${m.timer ? `every ${m.timer}` : 'off'} · tick ${m.ticks} · next ${m.nextTimer ?? '—'} · accepted ${m.accepted} / returned ${m.returned} · IRQ steps ${m.irqSteps}`;
+    const frame = (text, current = false) => node('div', 'frame-row' + (current ? ' active-frame' : ''), text);
+    const top = state.stack.slice(-4);
+    $('worker-frames').replaceChildren(
+      node('p', 'tag', `PC ${hex(state.pc)} · SP ${hex(state.sp)} · FP ${hex(state.fp)} · CSP ${hex(state.csp)} / ${m.controlBytes} B`),
+      node('p', 'details-title', 'Operand values · bottom → top'),
+      ...top.map((v, i) => frame(`${hex(state.sp - (top.length - i) * 8, 4)}  ${v.replace(/^0x/, '')}`)),
+      ...(!top.length ? [node('p', 'tag', 'Empty operand stack')] : []),
+      node('p', 'details-title', `Protected call frames · ${state.depth} saved`),
+      frame(`▸ ${irq ? 'Suspended' : 'Current'} · ${signature(state.function)}`, true),
+      ...m.frames.slice().reverse().map((f, i) => frame(`Caller ${state.depth - i - 1} · ${signature(f.function)} · return ${hex(f.pc)} · FP ${hex(f.fp)}`)));
+    const h = m.irq;
+    $('irq-stacks').replaceChildren(
+      node('p', 'tag', `PC ${hex(h.pc)} · SP ${hex(h.sp)} · FP ${hex(h.fp)} · CSP ${hex(h.csp)} · depth ${h.depth}`),
+      node('p', 'details-title', 'Operand values · bottom → top'),
+      ...h.stack.map((v, i) => frame(`${hex((h.sp / 8 - h.stack.length + i) * 8, 4)}  ${v}`)),
+      ...(!h.stack.length ? [node('p', 'tag', 'Empty operand stack')] : []),
+      node('p', 'details-title', 'Protected call frames'),
+      ...h.frames.map(f => frame(`Return ${hex(f.pc)} · FP ${hex(f.fp)}`)),
+      ...(!h.frames.length ? [node('p', 'tag', 'No saved callers')] : []));
+    $('timeline').replaceChildren(...m.events.slice().reverse().map(e => node('li', '', `t${e.tick} · ${e.kind} · IRQ ${e.source ?? '—'} · PC ${hex(e.pc)}`)));
+    $('timeline').scrollTop = 0;
+    if (!m.events.length) $('timeline').append(node('li', 'tag', 'No context events yet. Inject an IRQ or step to the next timer tick.'));
+    $('hotspots').textContent = 'Worker hotspots · ' + (m.hot.map(h => `${hex(h.pc)} × ${h.count}`).join(' / ') || 'no executed PCs');
+  }
   function render(view) {
     hideHint();
     const { program, state } = view;
@@ -895,19 +1058,27 @@ function mount() {
       drawSource();
       drawList('wasm', program?.wasm || [], (op, index) => ({ key: index, pc: links.wasm.get(index),
         label: `Wasm offset ${hex(op.offset, 4)}`, address: hex(op.offset, 4) }));
-      drawList('isa', program?.isa || [], op => ({ key: op.pc, pc: op.pc, label: 'C1 byte PC',
-        address: hex(op.pc, 4), word: op.word }));
       $('wasm-note').textContent = program ? `${program.wasm.length} ops · offsets` : 'byte offsets';
       $('isa-note').textContent = program ? `${program.isa.length} words · PCs` : 'byte PCs';
     }
+    const irq = state?.machine?.active === 'irq';
+    if (rebuilt || irq !== (lastState?.machine?.active === 'irq')) {
+      // Handler PCs belong to another image; never attach worker breakpoints or mappings.
+      drawList('isa', (irq ? state.machine.irq.code : program?.isa) || [], op => ({ key: op.pc,
+        pc: irq ? null : op.pc, label: 'C1 byte PC', address: hex(op.pc, 4), word: op.word }));
+      for (const [pc, buttons] of bpButtons) bpButtons.set(pc, buttons.filter(b => b.isConnected));
+      $('isa-note').textContent = irq ? 'IRQ handler · byte PCs' : program ? `${program.isa.length} words · PCs` : 'byte PCs';
+      markBreakpoints(view);
+    }
+    if (rebuilt || state !== lastState) drawMachine(view);
     if (rebuilt || view.breakpoints !== lastBreakpoints || (!!view.pending || view.running) !== lastLock) markBreakpoints(view);
     if (rebuilt || state !== lastState) drawPosition(state);
-    if (state !== lastState && view.stopMode === 'reset' && ['verify', 'result'].includes(inspector)) inspector = 'stack';
+    if (state !== lastState && ['reset', 'back'].includes(view.stopMode) && ['verify', 'result'].includes(inspector)) inspector = 'stack';
     if (state !== lastState && state && (state.stop === 'done' || state.stop === 'fault')) inspector = 'result';
     if (state !== lastState || view.verification !== lastVerification || inspector !== lastInspector || view.page !== lastPage) drawInspector(view);
     lastPage = view.page;
     $('browse').inert = !!view.pending || view.running;
-    $('details').classList.toggle('editable', !!state?.revision && canAdvance(view) && !view.pending && !view.running && !!targets[inspector]);
+    $('details').classList.toggle('editable', !!state?.revision && canAdvance(view) && !irq && !view.pending && !view.running && !!targets[inspector]);
     $('modified').hidden = !state?.edited;
     $('guide').hidden = !!state?.edited;
     for (const reg of ['pc', 'sp', 'fp', 'csp', 'depth', 'function', 'steps']) {
@@ -928,6 +1099,13 @@ function mount() {
     $('activity').textContent = count ? `${count} breakpoint${count === 1 ? '' : 's'}` : state ? 'No breakpoints' : 'Compile to begin';
     $('optimized').disabled = $('language').value !== 'rust';
     $('compile').disabled = !!view.pending || view.running;
+    const machineLocked = !state?.machine || !!view.pending || view.running;
+    $('back').disabled = machineLocked || !state?.machine?.back;
+    $('replay-limit').hidden = !state?.machine?.replayLimit;
+    for (const id of ['inject', 'irq-source', 'timer-apply']) $(id).disabled = machineLocked || !canAdvance(view);
+    for (const id of ['fault-next', 'page-apply']) $(id).disabled = machineLocked || !canAdvance(view) || irq;
+    $('page-apply').disabled ||= !(state?.memorySizes?.[Number($('page-bank').value)] > 0);
+    $('page-form').inert = machineLocked || !canAdvance(view) || irq;
     $('run').textContent = view.running ? 'Pause' : 'Run';
     $('run').disabled = !view.running && (!!view.pending || !canAdvance(view));
     $('verify').disabled = !program || !!view.pending || view.running || !!state?.edited;
@@ -937,7 +1115,8 @@ function mount() {
       const mode = button.dataset.step;
       button.hidden = mode.startsWith('source') && noLines;
       button.disabled = button.hidden || !program || !!view.pending || view.running ||
-        (mode !== 'reset' && !canAdvance(view)) || (mode.endsWith('_out') && !state?.depth);
+        (mode !== 'reset' && !canAdvance(view)) ||
+        (mode.endsWith('_out') && !state?.depth && !(irq && mode === 'isa_out'));
     }
     lastProgram = program; lastState = state; lastBreakpoints = view.breakpoints;
     lastVerification = view.verification; lastInspector = inspector;
@@ -961,7 +1140,9 @@ function mount() {
   }
   function linkOp(index) {
     relate(rows.wasm.get(index));
-    for (const pc of links.words.get(index) || []) relate(rows.isa.get(pc));
+    if (model.view.state?.machine?.active !== 'irq') {
+      for (const pc of links.words.get(index) || []) relate(rows.isa.get(pc));
+    }
   }
   function detail(text, cls = '') {
     if (text) hint.append(node(cls === 'title' ? 'strong' : 'p', cls, text));
@@ -995,6 +1176,16 @@ function mount() {
   function instructionInfo(row) {
     const { program, state } = model.view;
     const { kind, index } = row.dataset;
+    if (kind === 'irq') {
+      const item = state.machine.irq.code[index];
+      detail(item.text, 'title');
+      detail(item.help?.summary);
+      detail(item.help?.stack, 'effect');
+      detail(item.help?.note);
+      detail('IRQ handler · the worker is suspended. C1 Step out returns to its saved PC.');
+      detail(`Handler PC ${hex(item.pc, 4)} · word ${item.word}`, 'context');
+      return;
+    }
     const item = program[kind][index];
     const native = kind === 'isa';
     const op = native ? item.op : Number(index);
@@ -1059,7 +1250,13 @@ function mount() {
     compile: 'Build a new C1 image, reset the CPU and clear breakpoints.',
     run: 'Execute until a breakpoint, fault or return. Pause takes effect after the current batch.',
     reset: 'Start again with the original arguments and memory. Keep breakpoints.',
-    verify: 'Compare a fresh C1 run with Node WebAssembly without moving this CPU. Checks results or traps, not memory or interrupts.',
+    verify: 'Compare fresh C1 and Node WebAssembly runs without moving this machine, without interrupts or injected faults. Checks results or traps, not memory or platform behavior.',
+    back: 'Restore the previous execution boundary with bounded deterministic replay, including IRQ transitions. Reset clears history.',
+    inject: 'Pend the selected interrupt source. Delivery occurs at a machine boundary; during a handler it remains pending.',
+    timer: 'Periodic source 0 interrupt after this many worker execution steps. Handler steps do not advance virtual time. Zero disables the timer.',
+    'timer-apply': 'Apply the period to this paused machine. It may be changed during an IRQ; no instructions execute just by applying it.',
+    'fault-next': 'Inject a one-shot bus failure on the next worker instruction fetch. Does not advance execution. Reset restores verification.',
+    'page-apply': 'Set access rights for one 64 KiB worker memory page. Protected control and handler state cannot be edited.',
     stack: 'Parameters, locals and operands. Addresses are in bytes. Click a slot to edit its 64 bits.',
     memory: 'Go to a byte address. Click to change hex bytes or a little-endian number.',
     globals: 'Instance globals by index. Click a slot to edit its raw bits.',
@@ -1279,12 +1476,15 @@ function mount() {
   });
   source.addEventListener('input', () => { $('examples').value = ''; changed(); });
   source.addEventListener('scroll', syncEditor, { passive: true });
-  for (const id of ['entry', 'args', 'optimized']) $(id).addEventListener('input', changed);
+  for (const id of ['entry', 'args', 'optimized', 'feature-div', 'feature-fp', 'feature-bulk', 'operand-bytes', 'control-bytes', 'memory-pages']) $(id).addEventListener('input', changed);
   $('build').addEventListener('submit', event => {
     event.preventDefault();
     if (model.view.pending || model.view.running) return;
     try {
       const input = compileInput($('language').value, source.value, $('optimized').checked, $('entry').value, $('args').value);
+      input.config = compileConfig({ features: ($('feature-div').checked ? 2 : 0) | ($('feature-fp').checked ? 4 : 0) | ($('feature-bulk').checked ? 8 : 0),
+        operandBytes: $('operand-bytes').valueAsNumber, controlBytes: $('control-bytes').valueAsNumber,
+        memoryPages: $('memory-pages').valueAsNumber, timer: $('timer').valueAsNumber });
       localError = '';
       inspector = 'stack';
       void model.compile(input);
@@ -1292,6 +1492,26 @@ function mount() {
       localError = error.message;
       render(model.view);
     }
+  });
+  function pageLimit() {
+    const size = model.view.state?.memorySizes?.[Number($('page-bank').value)] || 0;
+    $('page-number').max = Math.max(0, Math.ceil(size / 65536) - 1);
+    const view = model.view;
+    $('page-apply').disabled = !size || !view.state?.machine || !canAdvance(view) || view.state.machine.active === 'irq' || !!view.pending || view.running;
+  }
+  $('page-bank').addEventListener('change', () => { $('page-number').value = '0'; pageLimit(); });
+  $('page-form').addEventListener('submit', event => {
+    event.preventDefault();
+    if ($('page-form').checkValidity()) void model.control('page', {
+      index: Number($('page-bank').value), offset: $('page-number').valueAsNumber, value: Number($('page-rights').value)
+    });
+  });
+  $('fault-next').addEventListener('click', () => { void model.control('fault', { value: 1 }); });
+  $('inject').addEventListener('click', () => { void model.control('inject', { value: Number($('irq-source').value) }); });
+  $('back').addEventListener('click', () => { void model.control('back'); });
+  $('timer-form').addEventListener('submit', event => {
+    event.preventDefault();
+    if ($('timer').checkValidity()) void model.control('timer', { value: Number($('timer').value) });
   });
   $('run').addEventListener('click', () => model.view.running ? model.pause() : model.run());
   $('verify').addEventListener('click', () => { inspector = 'verify'; void model.verify(); });

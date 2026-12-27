@@ -31,7 +31,61 @@ pub struct GrowthTicket {
     old: u64,
 }
 
+/// Owned reserved storage bound to one authoritative descriptor and growth lease.
+/// It cannot be cloned, redirected, or reused after successful installation.
+#[derive(Debug)]
+pub struct TableBackingPlan {
+    ticket: GrowthTicket,
+    expected: u64,
+    entries: Option<Vec<u64>>,
+}
+
 impl GrowthTicket {
+    pub(super) fn reserve_backing(
+        &self,
+        expected: u64,
+        capacity: usize,
+    ) -> Result<TableBackingPlan, String> {
+        let state = self.table.lock()?;
+        self.checked(&state)?;
+        if expected != state.entries.len() as u64
+            || capacity < state.entries.len()
+            || capacity > 1_000_000
+            || state.maximum.is_some_and(|max| capacity as u64 > max)
+        {
+            return Err("invalid backed table capacity".into());
+        }
+        let mut entries = Vec::new();
+        entries
+            .try_reserve_exact(capacity)
+            .map_err(|_| "table allocation failed")?;
+        entries.resize(capacity, 0);
+        Ok(TableBackingPlan {
+            ticket: self.clone(),
+            expected,
+            entries: Some(entries),
+        })
+    }
+
+    pub(super) fn commit_backing(&self, plan: &mut TableBackingPlan) -> Result<(), String> {
+        let mut state = self.table.lock()?;
+        self.checked(&state)?;
+        if !Arc::ptr_eq(&self.identity, &plan.ticket.identity)
+            || !Arc::ptr_eq(&self.table.0, &plan.ticket.table.0)
+            || plan.expected != state.entries.len() as u64
+        {
+            return Err("stale or foreign table backing plan".into());
+        }
+        let reserved = plan.entries.as_mut().ok_or("consumed table backing plan")?;
+        if reserved.len() < state.entries.len() {
+            return Err("shrinking table backing".into());
+        }
+        // Preserve writes made since reservation, including unpublished initialization.
+        reserved[..state.entries.len()].copy_from_slice(&state.entries);
+        state.entries = plan.entries.take().unwrap();
+        Ok(())
+    }
+
     pub fn old_size(&self) -> u64 {
         self.old
     }
@@ -203,5 +257,67 @@ impl TableHandle {
             return Err("incompatible shared table layout".into());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod backing_tests {
+    use super::*;
+
+    #[test]
+    fn reserved_plans_serialize_and_reject_terminated_grower() {
+        let table = TableHandle::new(&Table {
+            min: 1,
+            max: Some(6),
+            ..Default::default()
+        })
+        .unwrap();
+        let grower = table.begin_growth(2).unwrap();
+        assert!(grower.reserve_backing(1, 7).is_err());
+        assert!(grower.reserve_backing(1, 0).is_err());
+        let a = grower.reserve_backing(1, 3).unwrap();
+        let b = grower.reserve_backing(1, 4).unwrap();
+        let results = std::thread::scope(|scope| {
+            let run = |mut plan| grower.commit_backing(&mut plan).is_ok();
+            let one = scope.spawn(move || run(a));
+            let two = scope.spawn(move || run(b));
+            [one.join().unwrap(), two.join().unwrap()]
+        });
+        assert_eq!(results.into_iter().filter(|ok| *ok).count(), 1);
+        let capacity = table.lock().unwrap().entries.len();
+        let mut stale = grower.reserve_backing(capacity as u64, 5).unwrap();
+        grower.confirm_terminated().unwrap();
+        let successor = table.begin_growth(2).unwrap();
+        assert!(grower.commit_backing(&mut stale).is_err());
+        assert!(successor.commit_backing(&mut stale).is_err());
+        assert_eq!(table.lock().unwrap().entries.len(), capacity);
+        assert_eq!(table.lock().unwrap().size, 1);
+    }
+
+    #[test]
+    fn reserved_backing_compares_capacity_without_publishing_size() {
+        let table = TableHandle::new(&Table {
+            min: 2,
+            max: Some(6),
+            elements: vec![(0, vec![11, 22])],
+            ..Default::default()
+        })
+        .unwrap();
+        let grower = table.begin_growth(2).unwrap();
+        let mut plan = grower.reserve_backing(2, 4).unwrap();
+        let mut stale = grower.reserve_backing(2, 5).unwrap();
+        table.lock().unwrap().entries[0] = 99;
+        grower.commit_backing(&mut plan).unwrap();
+        assert!(grower.commit_backing(&mut stale).is_err());
+        assert!(grower.commit_backing(&mut plan).is_err());
+        let state = table.lock().unwrap();
+        assert_eq!(state.size, 2);
+        assert_eq!(state.entries, [99, 22, 0, 0]);
+        drop(state);
+        grower.initialize(2, 33).unwrap();
+        assert!(grower.publish(4).is_err());
+        grower.initialize(3, 44).unwrap();
+        grower.publish(4).unwrap();
+        assert_eq!(table.lock().unwrap().size, 4);
     }
 }

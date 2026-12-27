@@ -11,9 +11,62 @@ function loadCore() {
   const ctx = vm.createContext({ AbortSignal, setTimeout, clearTimeout });
   // Do not mount the DOM in the test runner. Parse the entire inline script.
   vm.runInContext(script, ctx);
-  return vm.runInContext('({ examples, createDebugger, breakpointMap, compileInput, bitViews, localValue, describeFunction, memoryByte, liveInputs, editValue })', ctx);
+  return vm.runInContext('({ examples, createDebugger, breakpointMap, compileInput, compileConfig, bitViews, localValue, describeFunction, memoryByte, liveInputs, editValue })', ctx);
 }
 const plain = value => JSON.parse(JSON.stringify(value));
+
+test('compile config validates exact resource limits and timer values', () => {
+  const { compileConfig } = loadCore();
+  const defaults = { features: 14, operandBytes: 1048576, controlBytes: 24576, memoryPages: 1024, timer: 64 };
+  assert.deepEqual(plain(compileConfig(defaults)), defaults);
+  assert.deepEqual(plain(compileConfig({ ...defaults, features: 0, memoryPages: 0, timer: 0 })), { ...defaults, features: 0, memoryPages: 0, timer: 0 });
+  for (const [key, value] of [['features', 1], ['features', 16], ['operandBytes', 7], ['controlBytes', 8388616], ['memoryPages', 1025], ['timer', 1000001], ['timer', 1.5], ['timer', NaN]]) {
+    assert.throws(() => compileConfig({ ...defaults, [key]: value }), undefined, key + ' invalid');
+  }
+});
+
+test('machine controls serialize revisions, guard IRQ edits and retain back at terminal state', async () => {
+  const { model, requests } = harness(loadCore().createDebugger);
+  const compile = model.compile(input);
+  const ready = { ...state('step'), revision: '1', machine: { active: 'worker', back: true } };
+  requests[0].resolve({ id: 'machine', state: ready });
+  await compile;
+  assert.equal(typeof model.control, 'function', 'machine control API');
+  const inject = model.control('inject', { value: 2 });
+  assert.deepEqual(plain(requests[1].payload), { action: 'control', id: 'machine', revision: '1', command: 'inject', value: 2 });
+  await model.control('timer', { value: 64 });
+  assert.equal(requests.length, 2, 'controls do not overlap');
+  requests[1].resolve({ ...ready, revision: '2', machine: { active: 'irq', back: true } });
+  await inject;
+  await model.edit({ target: 'stack', index: 0, offset: 0 }, '7');
+  await model.control('page', { index: 0, offset: 0, value: 0 });
+  await model.control('fault', { value: 1 });
+  assert.equal(requests.length, 2, 'no data mutation in handler');
+  const timer = model.control('timer', { value: 0 });
+  requests[2].resolve({ ...ready, revision: '3', stop: 'fault', edited: true });
+  await timer;
+  await model.control('inject', { value: 1 });
+  assert.equal(requests.length, 3, 'terminal cannot inject');
+  const back = model.control('back');
+  assert.deepEqual(plain(requests[3].payload), { action: 'control', id: 'machine', revision: '3', command: 'back' });
+  requests[3].resolve(ready);
+  await back;
+  assert.equal(model.view.state.stop, 'step');
+  assert.equal(model.view.verification, null);
+});
+
+test('uncertain control responses clear the session; rejected controls preserve it', async () => {
+  for (const mode of ['rejected', 'lost', 'stale']) {
+    const { model, requests } = harness(loadCore().createDebugger);
+    const compile = model.compile(input);
+    requests[0].resolve({ id: 'm', state: { ...state('step'), revision: '1', machine: { active: 'worker' } } });
+    await compile;
+    const control = model.control('inject', { value: 0 });
+    requests[1].reject(Object.assign(new Error(mode), { rejected: mode !== 'lost', stale: mode === 'stale' }));
+    await control;
+    assert.equal(!!model.view.state, mode === 'rejected');
+  }
+});
 
 test('the indirect-call example matches the CPU and oracle fixture', () => {
   const sample = loadCore().examples.watIndirect;

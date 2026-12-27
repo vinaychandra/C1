@@ -39,6 +39,9 @@ pub enum Power {
     Release,
     Routes,
     InterruptEnable,
+    Images,
+    Devices,
+    Tables,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
@@ -332,6 +335,16 @@ impl Contexts {
         let w = self.contexts.get(&c.current?)?;
         (w.state == State::Running && !self.domains.get(&w.domain)?.dead).then_some(w.domain)
     }
+    /// Revalidate the exact domain lifetime and scoped authority at commitment.
+    pub(crate) fn permits(&self, actor: DomainId, power: Power, scope: Scope) -> bool {
+        if let Scope::Domain(target) = scope
+            && !self.domain_live(target)
+        {
+            return false;
+        }
+        self.has(actor, power, scope)
+    }
+
     fn has(&self, actor: DomainId, power: Power, scope: Scope) -> bool {
         self.domains.get(&actor).is_some_and(|d| {
             !d.dead && Self::covers(&d.authority, &d.dropped, Permission { power, scope })

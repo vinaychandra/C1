@@ -60,6 +60,9 @@ fn main() -> Result<()> {
         _ => {
             let mut d = Debugger::new(&p)?;
             d.execute(Mode::Run, &[], 10_000_000);
+            if let Some(error) = &d.error {
+                bail!("{error}")
+            }
             if let Some(fault) = d.fault {
                 bail!("{fault}")
             }

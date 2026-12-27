@@ -56,23 +56,31 @@ The model serializes protected updates and remote-core steps. Host-provisioned a
 
 Use `--run --require-complete` for current counts. The gate fails on an open row, a missing or renamed witness, or a test failure. It checks the recorded evidence, not whether a reviewer has interpreted every requirement correctly.
 
+## Additional checked-request and differential tests
+
+Run `cargo test --workspace --locked` and repeat with `--release`. These campaigns are separate from the named §10 gate above.
+
+All 26 proposed [§6.3](../DRAFT2-ISA.md#63-protected-operation-abi--proposed-packing) `E0 30` forms execute through [`Machine::system`](../crates/platform/src/machine.rs). The [independent request manifest](../crates/platform/tests/request_boundaries.rs) checks exact stack effects, every input shortfall, fetch failure, and IRQ entry before and after refusal at root and in a callee. Null or unresolvable inputs alone do not test revoked authority.
+
+The [native IRQ probe](../crates/platform/tests/support/irq.rs) completes a real source and resumes the original continuation on either side of a request. Positive cases use actual resources and check their subsequent use. The following targets live in `crates/platform/tests/`:
+
+| Requests exercised | Integration tests | Distinguishing observation |
+| --- | --- | --- |
+| Domain creation/retirement, routing, context creation/release | `request_boundaries/effects`, `machine_images`, `machine_domains`, `machine_creation`, `machine_lifecycle` | A new root runs, YIELD takes the bound route, and a released identity does not revive. |
+| Seal, bind, replace, retire | `machine_images` | An outstanding native return uses the old version and blocks premature retirement. |
+| Grant/drop authority, publish memory, surrender, reacquire, remap | `machine_management` | Authority is rechecked at issue; versioned backing plans cannot be retargeted or replayed. |
+| Grant issue, delegation, mapping, release and revocation | `machine_grants` | A native load sees shared data before revocation and faults through the derived alias afterward. |
+| Accept/resolve a fault, extend stacks | `accept_irq`, `machine_stacks` | Repair and retry approval are separate; duplicate acceptance fails. |
+| Back a table; assign or withdraw a device | `machine_tables`, `machine_banks` | More capacity does not publish entries. A withdrawn bank rejects stale access; an uncertain write prevents clean reuse. |
+
+Three independent comparisons test different claims:
+
+- [Seeded Wasm](../crates/lab/tests/seeded.rs) compares actual base and extension CPUs with Node for portable values, traps and selected whole-memory snapshots.
+- [IRQ traces](../crates/platform/tests/reference_irq.rs) model delivery, masks, arbitration, saved state, completion, return and a repaired fetch without using the production transition functions to predict the result.
+- [Ownership traces](../crates/platform/tests/reference_ownership.rs) compare native alias accesses and wait outcomes against a separate logical model. Management inputs are serialized host operations; native request tests cover their instruction boundary.
+
 ## Remaining validation boundaries
 
-Passing a row demonstrates its stated observation, not every instruction used to set it up. For example, a test can provision a device bank through trusted Rust code and exercise a native access without executing `DEVICE.ASSIGN`.
-
-1. **Review C1 as a unit** ([§14a](../DRAFT2.md), [§10.3](../DRAFT2-ISA.md#103-reproduction-and-remaining-gates)). Reconcile the proposed request contracts with the provisioner, then exercise each through the checked boundary. A host method alone does not establish native support.
-2. **Test each protected update at its commit point.** Cover success, denial, stale identities, interruption immediately before and after commitment, and applicable physical failures. Check both the caller's continuation and what the next user of the resource can observe.
-3. **Replay independently.** Compare base and extension translations on identical portable inputs. Use a separate C1 execution model for platform traces: Node can check Wasm results and traps, but cannot verify C1 interrupt delivery, ownership or recovery.
-
-### Native request coverage to close
-
-These [§6.3](../DRAFT2-ISA.md#63-protected-operation-abi--proposed-packing) forms have no `E0 30` dispatch path in [`Machine::system`](../crates/platform/src/machine.rs). They currently fault as illegal rather than returning a checked result.
-
-| Area | Requests | First test to add |
-| --- | --- | --- |
-| Admission and lifetime | `DOMAIN.CREATE`, `IMAGE.SEAL`, `INSTANCE.BIND`, `BIND.REPLACE`, `OBJECT.RETIRE` | Replace a provider with a return pending; reject premature retirement. |
-| Recovery and routing | `STACK.EXTEND`, `ROUTE.BIND` | Reject a stale route target. If stack expansion is supported, keep backing repair separate from retry approval. |
-| Table capacity | `TABLE.BACK` | Install backing without exposing uninitialized entries through `SIZE`. |
-| Device lifetime | `DEVICE.ASSIGN`, `DEVICE.WITHDRAW` | Withdraw with a write outstanding; prevent reassignment until cleanup is confirmed. |
+The [§14a review](../DRAFT2.md) and [§10.3 gates](../DRAFT2-ISA.md#103-reproduction-and-remaining-gates) remain distinct from simulator coverage. These are bounded traces, not exhaustive stale-handle, physical-failure or concurrent interleaving proofs. The platform models do not constitute a second complete CPU, hardware isolation or an ABI freeze.
 
 The [Wasm translation profile](../crates/translate/README.md#explicit-limits) is a separate scope decision. General imports and complete software FP arithmetic are not implied by the linked-provider and numeric examples.

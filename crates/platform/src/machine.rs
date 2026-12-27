@@ -8,14 +8,24 @@ use crate::{
 use c1_cpu::{Config, Cpu, PhysicalFailure, PhysicalSource};
 use c1_isa::Image;
 use std::collections::{BTreeMap, BTreeSet};
+#[path = "machine/banks.rs"]
+mod banks;
 #[path = "machine/creation.rs"]
 mod creation;
+#[path = "machine/domains.rs"]
+mod domains;
 #[path = "machine/grants.rs"]
 mod grants;
+#[path = "machine/images.rs"]
+mod images;
 #[path = "machine/lifecycle.rs"]
 mod lifecycle;
 #[path = "machine/management.rs"]
 mod management;
+#[path = "machine/stacks.rs"]
+mod stacks;
+#[path = "machine/tables.rs"]
+mod tables;
 pub use management::Allocation;
 #[path = "machine/memory.rs"]
 mod memory;
@@ -85,6 +95,11 @@ pub struct Machine<'a> {
     ownership: Ownership,
     management: management::Management,
     creation: creation::Plans<'a>,
+    banks: banks::Plans,
+    domains: domains::Plans<'a>,
+    images: images::Plans,
+    stacks: stacks::Plans,
+    tables: tables::Plans,
     waits: BTreeMap<ContextId, (ownership::WaitId, u32)>,
     memory_domains: BTreeMap<DomainId, ownership::DomainId>,
     grant_routes: BTreeMap<(DomainId, u64), (DomainId, ownership::Rights)>,
@@ -102,6 +117,11 @@ impl<'a> Machine<'a> {
             ownership: Ownership::new(page_budget),
             management: management::Management::default(),
             creation: creation::Plans::default(),
+            banks: banks::Plans::default(),
+            domains: domains::Plans::default(),
+            images: images::Plans::default(),
+            stacks: stacks::Plans::default(),
+            tables: tables::Plans::default(),
             waits: BTreeMap::new(),
             memory_domains: BTreeMap::new(),
             grant_routes: BTreeMap::new(),
@@ -241,6 +261,35 @@ impl<'a> Machine<'a> {
     pub fn cpu(&self, id: ContextId) -> Option<&Cpu<'a>> {
         self.residents.get(&id).map(|r| &r.cpu)
     }
+    /// Only private workers have debugger-writable data. Never lend out a resident CPU.
+    fn debug_cpu_mut(&mut self, id: ContextId) -> Option<&mut Cpu<'a>> {
+        if self.contexts.current(0) != Some(id) || self.waits.contains_key(&id) {
+            return None;
+        }
+        let r = self.residents.get_mut(&id)?;
+        (r.role == Role::Worker && r.memory.is_none() && !self.tables.attached.contains(&id))
+            .then_some(&mut r.cpu)
+    }
+    pub fn debug_stack(&mut self, id: ContextId) -> Option<&mut [u64]> {
+        Some(&mut self.debug_cpu_mut(id)?.stack)
+    }
+    pub fn debug_globals(&mut self, id: ContextId) -> Option<&mut [u64]> {
+        Some(&mut self.debug_cpu_mut(id)?.globals)
+    }
+    pub fn debug_memory(&mut self, id: ContextId, bank: usize) -> Option<&mut [u8]> {
+        Some(self.debug_cpu_mut(id)?.memories.get_mut(bank)?)
+    }
+    pub fn debug_page(
+        &mut self,
+        id: ContextId,
+        bank: usize,
+        page: u64,
+        rights: u8,
+    ) -> Result<(), &'static str> {
+        self.debug_cpu_mut(id)
+            .ok_or("Worker is not active")?
+            .debug_page(bank, page, rights)
+    }
     fn resident_id(&self, raw: u64) -> Option<ContextId> {
         self.residents.keys().copied().find(|id| id.raw() == raw)
     }
@@ -344,7 +393,9 @@ impl<'a> Machine<'a> {
         // Capture before switching to recovery. Only linear-memory events retain
         // this association; an instance identity does not confer retry permission.
         let instance = self.residents[&id].instance;
-        let report = Fault::implementation(cause, info0, info1, Some(instance.0), false);
+        let retryable =
+            cause == 0x30 && self.residents[&id].cpu.entry_stack_deficit() == Some((info0, info1));
+        let report = Fault::implementation(cause, info0, info1, Some(instance.0), retryable);
         let transition = self.contexts.raise_fault(0, report);
         self.sync();
         Step::Fault {
@@ -475,12 +526,15 @@ impl<'a> Machine<'a> {
             }
             0x31 if low == 1 => (0, 0),
             0x31 if low <= 4 => (0, 1),
-            0x30 if matches!(low, 0x04 | 0x21 | 0x44 | 0x50) => (1, 1),
+            0x30 if low == 1 => (1, 2),
+            0x30 if low == 0x10 => (2, 2),
+            0x30 if matches!(low, 0x11 | 0x60) => (3, 2),
+            0x30 if matches!(low, 0x04 | 0x13 | 0x21 | 0x44 | 0x50 | 0x61) => (1, 1),
             0x30 if matches!(low, 0x20 | 0x40 | 0x41) => (5, 2),
             0x30 if low == 0x42 => (6, 1),
             0x30 if low == 0x30 => (4, 1),
-            0x30 if matches!(low, 2 | 0x33 | 0x34 | 0x43) => (3, 1),
-            0x30 if matches!(low, 3 | 0x32 | 0x51) => (2, 1),
+            0x30 if matches!(low, 2 | 0x12 | 0x23 | 0x31 | 0x33 | 0x34 | 0x43) => (3, 1),
+            0x30 if matches!(low, 3 | 0x22 | 0x32 | 0x51) => (2, 1),
             _ => return Ok(self.fault(id, 0, word.into(), 0)),
         };
         let r = &self.residents[&id];
@@ -510,13 +564,6 @@ impl<'a> Machine<'a> {
                 self.commit(id, 0, &[]);
                 return Ok(Step::Wait { context: id, ready });
             }
-            0x30 if low == 0x20 => {
-                let values = match self.create_request(&args) {
-                    Ok(target) => [target.raw(), Status::Success as u64],
-                    Err(_) => [0, Status::Unavailable as u64],
-                };
-                self.commit(id, inputs, &values);
-            }
             0x30 if matches!(low, 2 | 3 | 0x30 | 0x32..=0x34) => {
                 let denied = self.management_request(id, low, &args).is_err();
                 self.commit(id, inputs, &[u64::from(denied)]);
@@ -528,8 +575,19 @@ impl<'a> Machine<'a> {
                 }
                 self.sync();
             }
-            0x30 if matches!(low, 0x40..=0x44) => {
-                let result = self.grant_request(id, low, &args);
+            0x30 if !matches!(low, 0x50 | 0x51) => {
+                let result = match low {
+                    1 | 0x23 => self.domains_request(id, low, &args),
+                    0x10..=0x13 => self.images_request(id, low, &args),
+                    0x20 => self.create_request(&args).map(|id| id.raw()),
+                    0x22 => self.stacks_request(id, low, &args),
+                    0x31 => self.tables_request(id, low, &args),
+                    0x40..=0x44 => self
+                        .grant_request(id, low, &args)
+                        .map_err(|_| Status::Unavailable),
+                    0x60 | 0x61 => self.banks_request(id, low, &args),
+                    _ => return Ok(self.fault(id, 0, word.into(), 0)),
+                };
                 let values = match result {
                     Ok(handle) => [handle, Status::Success as u64],
                     Err(_) => [0, Status::Unavailable as u64],
@@ -545,7 +603,9 @@ impl<'a> Machine<'a> {
                 self.commit(id, inputs, &[status as u64]);
             }
             0x30 if low == 0x51 => {
-                let repair = if self.repairs.get(&args[0]).is_some_and(|read| read.repaired) {
+                let repair = if self.repairs.get(&args[0]).is_some_and(|read| read.repaired)
+                    || self.stack_repaired(args[0])
+                {
                     Repair::Complete
                 } else {
                     Repair::Pending
@@ -562,6 +622,7 @@ impl<'a> Machine<'a> {
                 };
                 if status == Status::Success {
                     self.repairs.remove(&args[0]);
+                    self.clear_stack_repair(args[0]);
                 }
                 if self.contexts.fatal_reason(0).is_none() {
                     self.commit(id, inputs, &[status as u64]);

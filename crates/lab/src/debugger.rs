@@ -1,12 +1,16 @@
 use crate::{Program, program::display};
-use anyhow::{Result, anyhow};
+use anyhow::{Result, ensure};
 use c1_cpu::Cpu;
 use c1_isa::Fault;
+use c1_platform::machine::Step;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::fmt::Write;
 
+mod controls;
+pub use controls::{Control, Settings};
 mod data;
+mod rig;
 use data::{PAGE_SIZE, format_slot};
 
 /// Plain `isa`, `wasm`, and `source` step into calls. The suffixed modes
@@ -29,21 +33,53 @@ pub enum Mode {
     Reset,
 }
 
+/// Read-only view of the original worker, even while the handler owns the core.
+pub struct Worker<'p>(rig::Rig<'p>);
+
+impl<'p> std::ops::Deref for Worker<'p> {
+    type Target = Cpu<'p>;
+    fn deref(&self) -> &Self::Target {
+        self.0
+            .machine
+            .cpu(self.0.worker)
+            .expect("retained lab worker")
+    }
+}
+
 pub struct Debugger<'p> {
-    pub cpu: Cpu<'p>,
+    pub cpu: Worker<'p>,
     pub program: &'p Program,
     pub steps: u64,
     pub fault: Option<Fault>,
     stop: &'static str,
     edited: bool,
+    settings: Settings,
+    trace: controls::Trace,
+    pub error: Option<String>,
 }
 
 impl<'p> Debugger<'p> {
     pub fn new(program: &'p Program) -> Result<Self> {
-        let cpu =
-            Cpu::new(&program.image, &program.entry, &program.args).map_err(|e| anyhow!("{e}"))?;
+        Self::configured(program, Settings::default())
+    }
+
+    pub fn configured(program: &'p Program, settings: Settings) -> Result<Self> {
+        settings.validate()?;
+        let pages = program
+            .image
+            .memories
+            .iter()
+            .try_fold(0u64, |total, m| total.checked_add(m.min));
+        ensure!(
+            pages.is_some_and(|n| n <= settings.memory_pages),
+            "Module exceeds the configured memory budget"
+        );
+        let cpu = Worker(rig::Rig::new(program, settings.cpu(), settings.timer)?);
         Ok(Self {
             cpu,
+            settings,
+            trace: controls::Trace::default(),
+            error: None,
             program,
             steps: 0,
             fault: None,
@@ -64,13 +100,17 @@ impl<'p> Debugger<'p> {
     }
 
     pub fn finished(&self) -> bool {
-        self.fault.is_some() || self.cpu.result.is_some()
+        self.error.is_some() || self.fault.is_some() || self.cpu.result.is_some()
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings
     }
 
     /// Bound even a single source step: a one-line loop may never change lines.
     pub fn advance(&mut self, mode: Mode, breakpoints: &[u64]) -> Result<Value> {
         if mode == Mode::Reset {
-            *self = Self::new(self.program)?;
+            *self = Self::configured(self.program, self.settings)?;
         } else if !self.finished() {
             self.execute(mode, breakpoints, 25_000);
         }
@@ -85,7 +125,12 @@ impl<'p> Debugger<'p> {
         }
         // Only Run honors a fresh stop here. Resume must execute the stopped word
         // once; the post-step check below still catches a branch back to itself.
-        if mode == Mode::Run && self.stop != "breakpoint" && breakpoints.contains(&self.cpu.pc) {
+        let started_in_irq = self.cpu.0.active_irq();
+        if mode == Mode::Run
+            && !started_in_irq
+            && self.stop != "breakpoint"
+            && breakpoints.contains(&self.cpu.pc)
+        {
             self.stop = "breakpoint";
             return;
         }
@@ -97,12 +142,50 @@ impl<'p> Debugger<'p> {
         self.stop = "budget";
         for _ in 0..budget {
             let prev_pc = self.cpu.pc;
-            if let Err(fault) = self.cpu.step() {
-                self.fault = Some(fault);
-                self.stop = "fault";
-                return;
+            let in_irq = self.cpu.0.active_irq();
+            self.trace.boundaries += 1;
+            let event = self.cpu.0.tick();
+            match event {
+                Ok(Step::Fault { fault, .. }) => {
+                    self.fault = Some(fault);
+                    self.stop = "fault";
+                    return;
+                }
+                Ok(Step::Interrupt { .. }) => {
+                    if mode == Mode::Isa {
+                        self.stop = "interrupt";
+                        return;
+                    }
+                    continue;
+                }
+                Ok(Step::Instruction { .. } | Step::Transition(_)) if in_irq => {
+                    let returned = !self.cpu.0.active_irq();
+                    // A Run started in the handler has not tested the worker PC yet.
+                    if returned
+                        && started_in_irq
+                        && mode == Mode::Run
+                        && breakpoints.contains(&self.cpu.pc)
+                    {
+                        self.stop = "breakpoint";
+                        return;
+                    }
+                    if mode == Mode::Isa
+                        || (returned && matches!(mode, Mode::IsaOver | Mode::IsaOut))
+                    {
+                        self.stop = if returned { "return" } else { "step" };
+                        return;
+                    }
+                    continue;
+                }
+                Ok(Step::Instruction { .. } | Step::Transition(_)) => {}
+                other => {
+                    self.error = Some(format!("Lab machine stopped: {other:?}"));
+                    self.stop = "fault";
+                    return;
+                }
             }
             self.steps += 1;
+            *self.trace.counts.entry(prev_pc).or_default() += 1;
             if self.cpu.result.is_some() {
                 self.stop = "done";
                 return;
@@ -204,6 +287,7 @@ impl<'p> Debugger<'p> {
         json!({"pc":c.pc,"sp":8*c.stack.len(),"fp":8*c.fp,"csp":24*c.depth,"depth":c.depth,"function":c.function,"steps":self.steps,"op":op,"line":line,
         "stack":slots(&c.stack[base..]),"stackBase":base,"globals":slots(&c.globals[..c.globals.len().min(PAGE_SIZE)]),"memory":memory,
         "edited":self.edited,"globalCount":c.globals.len(),"memorySizes":c.memories.iter().map(Vec::len).collect::<Vec<_>>(),
-        "results":results,"fault":self.fault.as_ref().map(ToString::to_string),"stop":self.stop})
+        "machine":self.machine_state(),"results":results,
+        "fault":self.fault.as_ref().map(ToString::to_string).or_else(||self.error.clone()),"stop":self.stop})
     }
 }

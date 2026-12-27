@@ -1,6 +1,8 @@
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
+#[path = "support/irq.rs"]
+mod irq;
 
 fn image(words: &[u32], params: usize) -> Image {
     let mut i = Image {
@@ -310,7 +312,12 @@ fn release_refuses_live_or_unauthorized_targets() {
 #[test]
 fn release_discards_retired_cpu_and_stale_handles() {
     let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
-    let target = c.provision_domain([]).unwrap();
+    let target = c
+        .provision_domain([Permission {
+            power: Power::InterruptEnable,
+            scope: Scope::Core(0),
+        }])
+        .unwrap();
     let manager = c
         .provision_domain([
             permission(Power::Release, target),
@@ -333,9 +340,10 @@ fn release_discards_retired_cpu_and_stale_handles() {
         .provision_route(Route::Scheduler(victim), caller)
         .unwrap();
     m.contexts.bootstrap(0, victim).unwrap();
+    let irq = irq::Probe::install(&mut m, manager);
     m.step().unwrap();
     assert_eq!(m.contexts.state(victim), Some(State::Terminated));
-    m.step().unwrap();
+    irq.around(&mut m);
     assert_eq!(
         m.cpu(caller).unwrap().stack,
         [victim.raw(), victim.raw(), 0]

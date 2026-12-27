@@ -128,6 +128,140 @@ fn loopback_api_accepts_each_step_mode() {
 }
 
 #[test]
+fn run_from_handler_honors_worker_breakpoint_once_before_fetch() {
+    let (_server, url) = start_server();
+    let send = |req| post_api(&url, req, &url);
+    let p = send(json!({"action":"compile", "language":"wat", "source":
+        "(module (func (export \"run\") (result i32) i32.const 9))"}));
+    let id = &p["id"];
+    let pc = &p["state"]["pc"];
+    send(json!({"action":"control", "command":"inject", "value":1,
+        "id":id, "revision":p["state"]["revision"]}));
+    let handler = send(json!({"action":"step", "mode":"isa", "id":id}));
+    assert_eq!(handler["stop"], "interrupt");
+    let run = json!({"action":"step", "mode":"run", "breakpoints":[pc], "id":id});
+    let resumed = send(run.clone());
+    assert_eq!(resumed["stop"], "breakpoint");
+    assert_eq!(resumed["machine"]["returned"], 1);
+    assert_eq!(resumed["steps"], 0);
+    assert_eq!(send(run)["results"], json!(["9"]));
+}
+
+#[test]
+fn interrupt_workbench_steps_both_contexts_and_rewinds_without_losing_data() {
+    let (_server, url) = start_server();
+    let send = |req| post_api(&url, req, &url);
+    let p = send(json!({"action":"compile", "language":"wat", "source":
+        "(module (memory 1) (func (result i32) i32.const 0 i32.load) (func (export \"run\") (result i32) call 0))",
+        "config":{"timer":2, "features":0}}));
+    let mut state = p["state"].clone();
+    assert_eq!(state["machine"]["timer"], 2, "{state}");
+    assert_eq!(state["machine"]["features"], 0);
+    let act = |s: &Value, mut req: Value| {
+        req["id"] = p["id"].clone();
+        req["revision"] = s["revision"].clone();
+        send(req)
+    };
+    let step = json!({"action":"step", "mode":"isa"});
+    let back = json!({"action":"control", "command":"back"});
+    state = act(&state, step.clone());
+    let caller = p["state"]["pc"].as_u64().unwrap();
+    assert_eq!(state["machine"]["frames"][0]["pc"], caller + 4);
+    assert_eq!(
+        state["machine"]["frames"][0]["function"],
+        p["state"]["function"]
+    );
+    state = act(
+        &state,
+        json!({"action":"edit","target":"memory","index":0,"offset":0,"value":"2a"}),
+    );
+    state = act(
+        &state,
+        json!({"action":"control","command":"inject","value":2}),
+    );
+    let interrupted = act(&state, step.clone());
+    assert_eq!(interrupted["machine"]["source"], 2, "{interrupted}");
+    assert_eq!(interrupted["machine"]["active"], "irq");
+    for row in interrupted["machine"]["irq"]["code"].as_array().unwrap() {
+        assert!(row["help"]["stack"].is_string(), "{row}");
+    }
+    assert_eq!(interrupted["steps"], 1);
+    assert_eq!(interrupted["pc"], state["pc"]);
+    assert!(
+        act(
+            &interrupted,
+            json!({"action":"edit","target":"memory","index":0,"offset":0,"value":"ff"})
+        )["error"]
+            .is_string()
+    );
+    state = act(&interrupted, step.clone());
+    assert_ne!(
+        state["machine"]["irq"]["pc"],
+        interrupted["machine"]["irq"]["pc"]
+    );
+    state = act(&state, back.clone());
+    assert_eq!(state["machine"], interrupted["machine"]);
+    state = act(&state, json!({"action":"step","mode":"isa_out"}));
+    assert_eq!(state["stop"], "return");
+    assert_eq!(state["pc"], interrupted["pc"]);
+    state = act(&state, json!({"action":"step","mode":"run"}));
+    assert_eq!(state["results"], json!(["42"]), "{state}");
+    assert!(state["machine"]["returned"].as_u64().unwrap() >= 2);
+    state = act(&state, back);
+    // Timer 0 fired after the callee returned, just before the root return.
+    assert_eq!(state["stop"], "return");
+    assert_eq!(state["pc"], caller + 4);
+    assert_eq!(state["machine"]["active"], "worker");
+    assert_eq!(state["edited"], true);
+    assert_eq!(
+        state["stack"].as_array().unwrap().last().unwrap(),
+        "0x000000000000002A"
+    );
+    state = act(&state, json!({"action":"step","mode":"reset"}));
+    assert_eq!(state["machine"], p["state"]["machine"]);
+}
+
+#[test]
+fn machine_permissions_injected_faults_and_profile_limits_are_checked() {
+    let (_server, url) = start_server();
+    let send = |req| post_api(&url, req, &url);
+    let mut compile = json!({"action":"compile","language":"wat", "source":
+        "(module (memory 1) (func (export \"run\") i32.const 8 i32.const 3 i32.store))"});
+    for config in [
+        json!({"features":1}),
+        json!({"operandBytes":9}),
+        json!({"memoryPages":0}),
+        json!({"timer":1000001}),
+    ] {
+        compile["config"] = config;
+        assert!(send(compile.clone())["error"].is_string());
+    }
+    compile["config"] = json!({"timer":0});
+    let p = send(compile);
+    let run = |s: &Value, mode: &str| {
+        send(json!({"action":"step","mode":mode,"id":p["id"],"revision":s["revision"]}))
+    };
+    let control = |s: &Value, cmd: &str, v: u32| {
+        send(
+            json!({"action":"control","command":cmd,"index":0,"offset":0,"value":v,"id":p["id"],"revision":s["revision"]}),
+        )
+    };
+    let s = &p["state"];
+    assert!(control(s, "page", 7)["error"].is_string());
+    let denied = control(s, "page", 1);
+    assert_eq!(denied["machine"]["pages"][0]["rights"], 1);
+    assert!(control(s, "inject", 1)["error"].is_string());
+    let fault = run(&denied, "run");
+    assert_eq!(fault["stop"], "fault");
+    let reset = run(&fault, "reset");
+    let armed = control(&reset, "fault", 1);
+    let failure = run(&armed, "isa");
+    assert_eq!(failure["stop"], "fault");
+    assert_eq!(failure["steps"], 0);
+    assert_eq!(run(&run(&failure, "reset"), "run")["stop"], "done");
+}
+
+#[test]
 fn stale_clients_cannot_edit_another_server_or_advance_unseen_state() {
     let (_first, a) = start_server();
     let (_second, b) = start_server();

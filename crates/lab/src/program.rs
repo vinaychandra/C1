@@ -86,21 +86,50 @@ impl Program {
         entry: &str,
         args: &[String],
     ) -> Result<Self> {
+        Self::load_for(
+            language,
+            source,
+            optimized,
+            entry,
+            args,
+            c1_isa::DEFAULT_FEATURES,
+        )
+    }
+
+    /// Lower for the selected CPU rather than disabling extensions after code generation.
+    pub fn load_for(
+        language: &str,
+        source: &str,
+        optimized: bool,
+        entry: &str,
+        args: &[String],
+        features: u64,
+    ) -> Result<Self> {
         let bytes = match language {
             "rust" => c1_frontend::compile(source, optimized)?,
             "wat" => wat::parse_str(source)?,
             "wasm" => unhex(source)?,
             _ => bail!("Expected rust, wat or wasm"),
         };
-        Self::from_bytes(bytes, language == "rust", entry, args)
+        Self::translate(bytes, language == "rust", entry, args, features)
     }
 
     pub fn from_bytes(bytes: Vec<u8>, rust: bool, entry: &str, args: &[String]) -> Result<Self> {
+        Self::translate(bytes, rust, entry, args, c1_isa::DEFAULT_FEATURES)
+    }
+
+    fn translate(
+        bytes: Vec<u8>,
+        rust: bool,
+        entry: &str,
+        args: &[String],
+        features: u64,
+    ) -> Result<Self> {
         ensure!(
             bytes.len() <= 16 << 20,
             "Wasm module exceeds the 16 MiB lab limit"
         );
-        let mut image = c1_translate::translate(&bytes)?;
+        let mut image = c1_translate::translate_with_features(&bytes, features)?;
         ensure!(
             image.words.len() <= 250_000,
             "Image exceeds the interactive instruction budget"

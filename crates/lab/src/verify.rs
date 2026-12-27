@@ -1,4 +1,4 @@
-use crate::{Debugger, Mode, Program, program::hex};
+use crate::{Debugger, Mode, Program, Settings, program::hex};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use std::io::{Read, Seek};
@@ -7,17 +7,27 @@ use std::time::{Duration, Instant};
 
 /// Compare fresh instances, never mutate the user's debugger session.
 pub fn verify(program: &Program) -> Value {
-    compare(program).unwrap_or_else(|e| json!({"status":"unavailable","detail":format!("{e:#}")}))
+    verify_configured(program, Settings::default())
 }
 
-fn compare(p: &Program) -> Result<Value> {
-    let mut native = Debugger::new(p)?;
+/// The oracle has no host IRQs. Keep the selected CPU limits and translation profile.
+pub fn verify_configured(program: &Program, mut settings: Settings) -> Value {
+    settings.timer = 0;
+    compare(program, settings)
+        .unwrap_or_else(|e| json!({"status":"unavailable","detail":format!("{e:#}")}))
+}
+
+fn compare(p: &Program, settings: Settings) -> Result<Value> {
+    let mut native = Debugger::configured(p, settings)?;
     native.execute(Mode::Run, &[], 2_000_000);
+    if let Some(error) = &native.error {
+        bail!("{error}");
+    }
     ensure!(native.finished(), "C1 instruction budget exhausted");
     let actual = if let Some(f) = native.fault {
         json!({"trap":f.cause})
     } else {
-        json!({"values":native.cpu.result.unwrap().iter().map(u64::to_string).collect::<Vec<_>>()})
+        json!({"values":native.cpu.result.as_ref().unwrap().iter().map(u64::to_string).collect::<Vec<_>>()})
     };
     let sig = p.signature();
     let payload = json!({"wasm":hex(&p.bytes), "entry":p.entry,"params":sig.params,"results":sig.results,"args":p.args.iter().map(u64::to_string).collect::<Vec<_>>()});

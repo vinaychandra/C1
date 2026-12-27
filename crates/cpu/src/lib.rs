@@ -4,11 +4,12 @@ use c1_isa::{Fault, Image};
 mod bulk;
 #[cfg(test)]
 mod control_tests;
+mod extension;
 mod memory;
 mod physical;
 pub use physical::{PhysicalFailure, PhysicalSource};
 mod resources;
-pub use resources::SharedBindings;
+pub use resources::{SharedBindings, TableBackingPlan};
 
 /// Trusted platform data port. Implementations check the complete access before
 /// committing effects and return architectural diagnostics at the supplied PC.
@@ -151,6 +152,29 @@ pub struct Cpu<'a> {
     pub result: Option<Vec<u64>>,
 }
 impl<'a> Cpu<'a> {
+    /// Development-only caller records: return PC, caller FP in bytes and caller function.
+    pub fn debug_frames(&self) -> impl DoubleEndedIterator<Item = (u64, usize, usize)> + '_ {
+        self.frames
+            .iter()
+            .map(|&(pc, fp, function)| (pc, fp * 8, function))
+    }
+
+    /// Change a private RAM page's permissions without remapping or replacing its bytes.
+    pub fn debug_page(&mut self, bank: usize, page: u64, rights: u8) -> Result<(), &'static str> {
+        let memory = self.memories.get(bank).ok_or("unknown private memory")?;
+        if page >= (memory.len() / 65536) as u64 || !matches!(rights, 0 | 1 | 3) {
+            return Err("invalid page or rights");
+        }
+        let policies = &mut self.config.memory_policy;
+        if policies.len() <= bank {
+            policies.resize_with(bank + 1, MemoryPolicy::default);
+        }
+        policies[bank]
+            .pages
+            .insert(page, PageState::Accessible { rights });
+        Ok(())
+    }
+
     /// Trusted resident teardown: release outstanding bulk scratch references.
     pub fn abandon_bulk(&mut self, memory: &mut dyn MemoryAccess) {
         if let Some(state) = self.bulk_continuation.take() {

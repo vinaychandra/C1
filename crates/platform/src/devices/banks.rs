@@ -92,6 +92,7 @@ struct Assignment {
 #[derive(Debug)]
 pub(super) struct Banks {
     owners: [Option<u64>; 3],
+    unresolved: [bool; 3],
     assignments: BTreeMap<u64, Assignment>,
     next_id: u64,
     counter: u64,
@@ -104,6 +105,7 @@ impl Default for Banks {
     fn default() -> Self {
         Self {
             owners: [None; 3],
+            unresolved: [false; 3],
             assignments: BTreeMap::new(),
             next_id: 1,
             counter: 0,
@@ -132,7 +134,7 @@ impl Devices {
 
     /// Provision an exclusive bank assignment from trusted platform state. Domain IDs must be
     /// lifetime identities, not reusable indices. Extent and access offsets are bank-relative.
-    /// No live cross-owner transfer: this model has no independent bank-sanitization procedure.
+    /// Cross-owner transfer requires successful withdrawal and bank sanitization first.
     pub fn assign_bank(
         &mut self,
         bank: Bank,
@@ -141,6 +143,7 @@ impl Devices {
         rights: BankRights,
     ) -> Option<u64> {
         if self.stop().is_some()
+            || self.banks.unresolved[bank as usize]
             || extent.start >= extent.end
             || extent.end > self.bank_extent(bank)
         {
@@ -164,6 +167,58 @@ impl Devices {
             },
         );
         Some(id)
+    }
+
+    /// Close one reference. The last reference releases ownership only after synchronous
+    /// cleanup; uncertain writes and active controller episodes cannot be declared clean.
+    pub fn withdraw_assignment(&mut self, assignment: u64) -> bool {
+        let Some(a) = self.banks.assignments.get(&assignment) else {
+            return false;
+        };
+        let bank = a.bank;
+        if self.stop().is_some()
+            || self.banks.unresolved[bank as usize]
+            || (bank == Bank::Controller
+                && (self.ia() || self.controller.sources.iter().any(|s| s.servicing)))
+        {
+            return false;
+        }
+        self.banks.assignments.remove(&assignment);
+        if !self.banks.assignments.values().any(|a| a.bank == bank) {
+            match bank {
+                Bank::Controller => {
+                    for s in &mut self.controller.sources {
+                        *s = Source::new(s.wiring, s.high);
+                    }
+                    self.controller.errors = 0;
+                    self.controller.next.fill(0);
+                }
+                Bank::Timer => {
+                    self.banks.compare = u64::MAX;
+                    self.sample_timer();
+                }
+                // Reset reports are platform-wide; there is no private writable state.
+                Bank::Control => {}
+            }
+            self.banks.owners[bank as usize] = None;
+        }
+        true
+    }
+
+    /// Retire every reference of an owner, including boot-provisioned references.
+    /// Failed cleanup still closes access and leaves bank ownership quarantined.
+    pub(crate) fn withdraw_owner(&mut self, owner: u64) {
+        let assignments: Vec<_> = self
+            .banks
+            .assignments
+            .iter()
+            .filter_map(|(&id, a)| (a.owner == owner).then_some(id))
+            .collect();
+        for id in assignments {
+            if !self.withdraw_assignment(id) {
+                self.revoke_assignment(id);
+            }
+        }
     }
 
     /// Invalidate the reference synchronously; ownership persists until system reset.
@@ -269,7 +324,8 @@ impl Devices {
     ) -> Result<WriteOutcome, AccessError> {
         let a = self.authorize(owner, assignment, offset, bytes, true)?;
         let lose_confirmation = a.write_timeout_offset == Some(offset);
-        match a.bank {
+        let bank = a.bank;
+        match bank {
             Bank::Controller => self.controller.write(offset, value as u32)?,
             Bank::Timer => match offset {
                 0 | 16 => return Err(PhysicalReason::UnsupportedOperation.into()),
@@ -291,6 +347,7 @@ impl Devices {
             }
         }
         if lose_confirmation {
+            self.banks.unresolved[bank as usize] = true;
             self.banks
                 .assignments
                 .get_mut(&assignment)
@@ -373,6 +430,7 @@ impl Devices {
         self.banks.compare = u64::MAX;
         self.banks.last_reset = (cause, reason);
         self.banks.owners.fill(None);
+        self.banks.unresolved.fill(false);
         self.sample_timer();
         self.reset_core_state();
     }
@@ -380,4 +438,95 @@ impl Devices {
 
 pub(super) fn controller_extent(max_id: u32) -> u64 {
     PAGE * (1 + (u64::from(max_id) + 1).div_ceil(4096))
+}
+
+#[cfg(test)]
+mod cleanup_tests {
+    use super::*;
+
+    #[test]
+    fn clean_withdrawal_sanitizes_timer_before_new_owner() {
+        let mut devices = Devices::new(2, 0).unwrap();
+        let old = devices
+            .assign_bank(Bank::Timer, 1, 0..24, BankRights::READ_WRITE)
+            .unwrap();
+        devices.write(1, old, 8, 8, 42).unwrap();
+        assert!(devices.withdraw_assignment(old));
+        let new = devices
+            .assign_bank(Bank::Timer, 2, 0..24, BankRights::READ_WRITE)
+            .unwrap();
+        assert_ne!(old, new);
+        assert_eq!(devices.read(1, old, 8, 8), Err(AccessError::Denied));
+        assert_eq!(devices.read(2, new, 8, 8), Ok(u64::MAX));
+    }
+
+    #[test]
+    fn controller_cleanup_refuses_service_then_clears_old_configuration() {
+        let mut devices = Devices::new(2, 0).unwrap();
+        let old = devices
+            .assign_bank(Bank::Controller, 1, 0..0x20000, BankRights::READ_WRITE)
+            .unwrap();
+        devices.write(1, old, 0x10018, 4, 3).unwrap();
+        devices.exchange_ie(true, 1);
+        assert_eq!(devices.claim(true).unwrap().source(), 1);
+        assert!(!devices.withdraw_assignment(old));
+        assert!(devices.complete(1));
+        assert!(!devices.withdraw_assignment(old)); // accepted episode still active
+        devices.commit_ordinary_dispatch();
+        assert!(devices.withdraw_assignment(old));
+        let new = devices
+            .assign_bank(Bank::Controller, 2, 0..0x20000, BankRights::READ_WRITE)
+            .unwrap();
+        assert_eq!(devices.read(2, new, 0x10014, 4), Ok(0));
+        assert!(!devices.wait_ready());
+    }
+
+    #[test]
+    fn sibling_assignment_keeps_bank_exclusive_until_last_withdrawal() {
+        let mut devices = Devices::new(2, 0).unwrap();
+        let first = devices
+            .assign_bank(Bank::Control, 1, 16..32, BankRights::READ)
+            .unwrap();
+        let second = devices
+            .assign_bank(Bank::Control, 1, 16..32, BankRights::READ)
+            .unwrap();
+        assert!(devices.withdraw_assignment(first));
+        assert!(
+            devices
+                .assign_bank(Bank::Control, 2, 16..32, BankRights::READ)
+                .is_none()
+        );
+        assert_eq!(devices.read(1, second, 16, 8), Ok(1));
+        assert!(devices.withdraw_assignment(second));
+        assert!(
+            devices
+                .assign_bank(Bank::Control, 2, 16..32, BankRights::READ)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn unconfirmed_write_quarantines_bank_even_after_forced_revocation() {
+        let mut devices = Devices::new(2, 0).unwrap();
+        let old = devices
+            .assign_bank(Bank::Timer, 1, 0..24, BankRights::READ_WRITE)
+            .unwrap();
+        assert!(devices.inject_write_timeout_once(old, 8));
+        assert_eq!(
+            devices.write(1, old, 8, 8, 42),
+            Err(AccessError::Physical(PhysicalReason::Timeout))
+        );
+        assert!(!devices.withdraw_assignment(old));
+        assert!(devices.revoke_assignment(old));
+        assert!(
+            devices
+                .assign_bank(Bank::Timer, 2, 0..24, BankRights::READ_WRITE)
+                .is_none()
+        );
+        assert!(
+            devices
+                .assign_bank(Bank::Timer, 1, 0..24, BankRights::READ_WRITE)
+                .is_none()
+        );
+    }
 }

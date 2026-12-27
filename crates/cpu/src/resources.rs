@@ -3,6 +3,7 @@ use c1_isa::Fault;
 mod shared;
 mod tables;
 pub use shared::SharedBindings;
+pub use tables::TableBackingPlan;
 impl Cpu<'_> {
     /// Trusted instantiation: native global/table operations use these objects.
     pub fn attach_shared_resources(&mut self, bindings: SharedBindings) -> Result<(), String> {
@@ -36,6 +37,43 @@ impl Cpu<'_> {
             .and_then(|s| s.growers.get(&index))
             .ok_or("no grower authority")?
             .install_backing(capacity)
+    }
+
+    /// Reserve an exact owned extent without changing capacity or visible SIZE.
+    pub fn reserve_table_backing(
+        &self,
+        index: usize,
+        expected: u64,
+        capacity: usize,
+    ) -> Result<TableBackingPlan, String> {
+        self.shared
+            .as_ref()
+            .and_then(|s| s.growers.get(&index))
+            .ok_or("no grower authority")?
+            .reserve_backing(expected, capacity)
+    }
+
+    /// Compare and install under the authoritative descriptor lock.
+    pub fn commit_table_backing(
+        &self,
+        index: usize,
+        plan: &mut TableBackingPlan,
+    ) -> Result<(), String> {
+        self.shared
+            .as_ref()
+            .and_then(|s| s.growers.get(&index))
+            .ok_or("no grower authority")?
+            .commit_backing(plan)
+    }
+
+    /// Trusted teardown after irreversible termination. Never cancel a suspended grower.
+    pub fn abandon_table_growth(&mut self) {
+        if let Some(shared) = &mut self.shared {
+            for ticket in std::mem::take(&mut shared.growers).into_values() {
+                // A stale ticket cannot affect a replacement or a retired table.
+                let _ = ticket.confirm_terminated();
+            }
+        }
     }
 
     pub fn finish_table_growth(&mut self, index: usize) -> Result<(), String> {
