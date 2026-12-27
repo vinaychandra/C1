@@ -1,4 +1,28 @@
-//! Validate portable Wasm before publishing an owned C1 image.
+//! Turn a binary WebAssembly module into C1 instructions and their debug map.
+//!
+//! [`translate`] targets the default CPU. Use [`translate_with_features`] to select
+//! a different set of extensions. The translator validates the module before emitting
+//! code and checks the finished [`Image`] before returning it. It never runs the guest.
+//!
+//! For example, integer division can use a `DIV` instruction or call a private
+//! function that uses shifts and subtraction. Both point back to the same Wasm
+//! operation. Only the second needs an extra call frame, and the debugger can step
+//! through every instruction in that frame.
+//!
+//! ```
+//! use c1_translate::{translate, translate_with_features};
+//!
+//! let wasm = wat::parse_str(r#"(module
+//!     (func (export "run") (param i32) (result i32)
+//!         local.get 0 i32.const 2 i32.div_s))"#)?;
+//! let native = translate(&wasm)?;
+//! let base = translate_with_features(&wasm, 0)?;
+//! assert_ne!(native.required & c1_isa::DIV, 0);
+//! assert_eq!(base.required, 0);
+//! assert!(base.functions.len() > native.functions.len()); // The division helper.
+//! # Ok::<(), anyhow::Error>(())
+//! ```
+
 mod bulk;
 mod control;
 mod division;
@@ -9,6 +33,7 @@ use anyhow::{Result, bail, ensure};
 use c1_isa::{Function, Image, Signature, Ty, WasmOp};
 use wasmparser::{Operator, Parser, Payload, ValType, ValidPayload, Validator};
 
+/// Map supported scalar and nullable reference types to C1 signature slots.
 fn ty(t: ValType) -> Result<Ty> {
     Ok(match t {
         ValType::I32 => Ty::I32,
@@ -21,7 +46,9 @@ fn ty(t: ValType) -> Result<Ty> {
     })
 }
 
+/// Derive a readable Wasm mnemonic from wasmparser's visitor name.
 fn mnemonic(op: &Operator<'_>) -> String {
+    /// Match every known operator without retaining its immediate operands.
     macro_rules! names {
         ($( @$proposal:ident $name:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
             match op { $(Operator::$name $( { $($arg: _),* } )? => stringify!($visit),)* _ => "visit_unknown" }
@@ -44,6 +71,7 @@ fn mnemonic(op: &Operator<'_>) -> String {
     }
     name
 }
+/// Render debug text, retaining indices, memory immediates and NaN payload bits.
 fn text(op: &Operator<'_>) -> String {
     let name = mnemonic(op);
     if let Some(m) = resources::memarg(op)
@@ -133,14 +161,20 @@ fn text(op: &Operator<'_>) -> String {
     }
 }
 
+/// Accumulate native words and defer aligned literal placement until publication.
 #[derive(Default)]
 struct Emitter {
+    /// Owned code, instance declarations and source mappings under construction.
     image: Image,
+    /// Instruction word indices paired with their pending 64-bit record slots.
     records: Vec<(usize, Vec<u64>)>,
+    /// Wasm operation index assigned to each newly emitted word, if any.
     origin: Option<usize>,
+    /// Suppress code and records for a validated but unreachable operation.
     dead: bool,
 }
 impl Emitter {
+    /// Append a word and its origin, returning the word index even when suppressed.
     fn emit(&mut self, word: u32) -> usize {
         let pc = self.image.words.len();
         if self.dead {
@@ -150,6 +184,7 @@ impl Emitter {
         self.image.origins.push(self.origin);
         pc
     }
+    /// Emit an opcode with a deferred PC-relative record, unless code is dead.
     fn record(&mut self, opcode: u32, values: &[u64]) {
         if self.dead {
             return;
@@ -157,6 +192,7 @@ impl Emitter {
         let pc = self.emit(opcode << 24);
         self.records.push((pc, values.to_vec()));
     }
+    /// Choose a 24-bit inline index or the corresponding extended-record form.
     fn index(&mut self, opcode: u32, extended: u32, index: u64) {
         if index <= 0xffffff {
             self.emit(opcode << 24 | index as u32);
@@ -164,6 +200,7 @@ impl Emitter {
             self.record(extended, &[index]);
         }
     }
+    /// Encode a signed 24-bit constant when possible, otherwise preserve its bits in a record.
     fn constant(&mut self, value: u64, narrow: bool) {
         let signed = if narrow {
             value as u32 as i32 as i64
@@ -176,6 +213,8 @@ impl Emitter {
             self.record(6, &[value]);
         }
     }
+    /// Place 8-byte-aligned records and reject invalid encodings before returning the image.
+    /// Reserve-only locals are forbidden because this producer has no initialization proof.
     fn finish(mut self) -> Result<Image> {
         ensure!(
             self.image.words.len() <= 4_000_000,
@@ -214,18 +253,24 @@ impl Emitter {
     }
 }
 
-/// Reject invalid or unsupported modules before returning any executable image.
+/// Validate a binary Wasm module and emit an [`Image`] for the default C1 feature set.
+/// Unsupported operations fail before any image reaches the caller.
 pub fn translate(bytes: &[u8]) -> Result<Image> {
     translate_with_features(bytes, c1_isa::DEFAULT_FEATURES)
 }
 
-/// Select optional native capabilities explicitly. Without DIV, integer division
-/// and remainder use local C1 helpers. Without BULK, fill and copy use local C1
-/// helpers for private memories only. Instantiate those memories as stable,
-/// owned, non-aliasing RAM (including within each binding); see the crate README.
-/// Without FP, sign operations, comparisons, min/max, integral rounding and
-/// float-to-integer conversions use base C1 helpers; other FP arithmetic and
-/// conversions still require FP. Helpers consume ordinary call/frame capacity.
+/// Translate for an explicit native capability mask, rejecting unmet requirements.
+///
+/// The translator emits private functions for operations the target lacks:
+///
+/// - Without `DIV`, helpers implement integer division and remainder.
+/// - Without `BULK`, helpers implement fill and copy on private memory. The host
+///   must provide stable RAM with no aliases, even within a single memory.
+/// - Without `FP`, helpers implement sign operations, comparisons, min/max,
+///   integral rounding and float-to-integer conversions. Other arithmetic and
+///   conversions still require `FP`.
+///
+/// Each helper call needs space on both the operand and control stacks.
 pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     ensure!(
         target & !c1_isa::DEFAULT_FEATURES == 0,
@@ -512,10 +557,12 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
     e.finish()
 }
 
+/// Publication checks reject malformed records and unproved local allocation.
 #[cfg(test)]
 mod publication {
     use super::Emitter;
 
+    /// Extended records must include every slot and keep reserved padding zero.
     #[test]
     fn d2_rejects_nonzero_record_padding_before_publication() {
         for (padding, valid) in [(0, true), (1 << 32, false), (1 << 63, false)] {
@@ -528,6 +575,7 @@ mod publication {
         assert!(truncated.finish().is_err());
     }
 
+    /// Only zero-initialized local allocation can pass this producer's publication gate.
     #[test]
     fn s2_rejects_unproved_local_read_before_publication() {
         for (allocation, valid) in [(0x3c000000, true), (0x3d000001, false)] {

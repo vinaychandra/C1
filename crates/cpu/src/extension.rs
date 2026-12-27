@@ -2,6 +2,7 @@
 use super::*;
 
 impl Cpu<'_> {
+    /// Return published operand and control capacities, both measured in bytes.
     pub fn stack_limits(&self) -> (usize, usize) {
         (self.operand_limit * 8, self.control_limit)
     }
@@ -83,11 +84,13 @@ impl Cpu<'_> {
     }
 }
 
+/// Entry-fault recovery must preserve arguments and the checked tail-call identity.
 #[cfg(test)]
 mod tests {
     use super::*;
     use c1_isa::{Function, Signature, Ty};
 
+    /// All entry forms retry after sufficient backing without consuming their call operands.
     #[test]
     fn local_extended_and_stack_entries_preserve_operands_and_tail_identity() {
         for (word, pair, tail) in [

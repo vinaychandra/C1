@@ -1,3 +1,6 @@
+//! Native grant requests and the mappings they authorize. A mapped mailbox carries
+//! handle values between domains; only the protected grant operations confer access.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Memory, Ty};
 use c1_platform::ownership::{AddressWidth, Rights, Width};
@@ -12,6 +15,7 @@ const MAP: u32 = 0xe0300042;
 const RELEASE: u32 = 0xe0300043;
 const REVOKE: u32 = 0xe0300044;
 
+/// Wraps raw request words in a `run` entry with 64-bit input slots and one declared memory.
 fn image(words: &[u32], params: usize) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -31,6 +35,7 @@ fn image(words: &[u32], params: usize) -> Image {
     image
 }
 
+/// Null handles return the prescribed result shape, preserve the stack prefix and advance the PC.
 #[test]
 fn null_objects_refuse_without_fault_or_disclosure() {
     for (word, inputs, expected) in [
@@ -64,6 +69,7 @@ fn null_objects_refuse_without_fault_or_disclosure() {
     }
 }
 
+/// Advances through operand setup, requiring every step to execute the expected context's next PC.
 fn instructions(m: &mut Machine<'_>, who: ContextId, count: usize) {
     for _ in 0..count {
         let pc = m.cpu(who).unwrap().pc;
@@ -71,6 +77,7 @@ fn instructions(m: &mut Machine<'_>, who: ContextId, count: usize) {
     }
 }
 
+/// Enables core-zero interrupt control only for the interrupted variant of a scenario.
 fn irq_permissions(enabled: bool) -> Vec<Permission> {
     if enabled {
         vec![Permission {
@@ -82,6 +89,7 @@ fn irq_permissions(enabled: bool) -> Vec<Permission> {
     }
 }
 
+/// Runs a request at the recorded PC, optionally checking a full IRQ round trip on either side.
 fn checked_commit(m: &mut Machine<'_>, who: ContextId, irq: Option<&irq::Probe>) {
     let pc = m.cpu(who).unwrap().pc;
     let step = match irq {
@@ -91,6 +99,7 @@ fn checked_commit(m: &mut Machine<'_>, who: ContextId, irq: Option<&irq::Probe>)
     assert_eq!(step, Step::Instruction { context: who, pc });
 }
 
+/// Requires the next native handoff to transfer to the named context, not merely return success.
 fn handoff(m: &mut Machine<'_>, from: ContextId, to: ContextId) {
     assert_eq!(
         m.step().unwrap(),
@@ -98,6 +107,7 @@ fn handoff(m: &mut Machine<'_>, from: ContextId, to: ContextId) {
     );
 }
 
+/// Missing policy, excess rights or an overflowing extent returns a null grant without pinning any pages.
 #[test]
 fn issue_requires_current_recipient_policy_and_does_not_truncate_rights() {
     for (authorize, bits, count) in [
@@ -138,16 +148,19 @@ fn issue_requires_current_recipient_policy_and_does_not_truncate_rights() {
     }
 }
 
+/// Revoking one grant does not let a different grant release the mapping slot associated with it.
 #[test]
 fn release_requires_the_exact_grant_even_after_revocation() {
     release_after_revocation(false);
 }
 
+/// The revoked mapping can still be released by exact handle with IRQ returns before and after the request.
 #[test]
 fn release_commit_survives_two_sided_irqs_after_revocation() {
     release_after_revocation(true);
 }
 
+/// Leaves a revoked mapping in place, then compares release using the replacement and original grant IDs.
 fn release_after_revocation(with_irq: bool) {
     let code = image(&[RELEASE, 0x02000001, RELEASE], 6);
     let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
@@ -193,16 +206,19 @@ fn release_after_revocation(with_irq: bool) {
         .unwrap();
 }
 
+/// The receiver reads through the delegated mapping until the sender revokes the original grant.
 #[test]
 fn native_grants_pass_through_a_mailbox_and_revoke_the_derived_mapping() {
     mailbox_grants(false);
 }
 
+/// IRQ round trips leave the mailbox chain intact, including the receiver's precise post-revoke load fault.
 #[test]
 fn issue_delegate_map_and_revoke_commits_survive_two_sided_irqs() {
     mailbox_grants(true);
 }
 
+/// Runs a native sender, relay and receiver through a shared mailbox and a separately granted payload page.
 fn mailbox_grants(with_irq: bool) {
     const YIELD: u32 = 0xe0310000;
     const DROP: u32 = 0x02000001;

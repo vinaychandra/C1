@@ -6,6 +6,7 @@
 use super::Cpu;
 use c1_isa::Fault;
 
+/// Simulator transfer boundaries at which a host can inject a one-shot failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum PhysicalSource {
@@ -25,10 +26,14 @@ pub enum PhysicalSource {
     OperandRecord = 0x12,
 }
 
+/// A pending failure recipe, either pre-issue or an unconfirmed local RAM write.
 #[derive(Clone, Copy, Debug)]
 pub struct PhysicalFailure {
+    /// Transfer class that consumes this recipe.
     source: PhysicalSource,
+    /// Architectural physical-failure reason code, validated when armed.
     reason: u8,
+    /// Report after RAM changes and permanently prevent replay.
     after_issue: bool,
 }
 impl PhysicalFailure {
@@ -72,6 +77,8 @@ impl Cpu<'_> {
         Ok(())
     }
 
+    /// Consume a matching pre-issue failure and report suppressed-address diagnostics.
+    /// Nonmatching transfers leave the armed failure available for a later boundary.
     pub(super) fn physical_before(
         &self,
         source: PhysicalSource,
@@ -97,6 +104,8 @@ impl Cpu<'_> {
         Ok(())
     }
 
+    /// Latch an unconfirmed-write fault after bytes change but before stack/PC commit.
+    /// Every subsequent step returns that same fault rather than repeating the write.
     pub(super) fn physical_after_ram_write(
         &mut self,
         flags: u64,

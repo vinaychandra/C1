@@ -1,7 +1,10 @@
+//! Native and base-profile integer division, checked against Rust arithmetic and Wasm trap rules.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{DIV, Fault, Image};
 use c1_translate::{translate, translate_with_features};
 
+/// Return the first result or a fault whose unchanged PC maps to the original divide or remainder.
 fn execute(image: &Image, features: u64, args: &[u64]) -> Result<u64, Fault> {
     let mut cpu = Cpu::with_config(
         image,
@@ -30,6 +33,7 @@ fn execute(image: &Image, features: u64, args: &[u64]) -> Result<u64, Fault> {
     panic!("division did not terminate");
 }
 
+/// Compare native and base quotients around bit 63 without allowing DIV words in the base image.
 #[test]
 fn unsigned_high_bits_execute_on_a_core_without_div() {
     let bytes = wat::parse_str(
@@ -51,6 +55,7 @@ fn unsigned_high_bits_execute_on_a_core_without_div() {
     }
 }
 
+/// Check all eight forms, distinguishing divide by zero, signed overflow, and nontrapping remainder.
 #[test]
 fn all_integer_division_forms_match_wasm_results_and_traps() {
     let edges = [

@@ -1,8 +1,14 @@
-# M14 checked-request boundary campaign
+# Checked-request boundary tests
 
-Entry point: `crates/platform/tests/request_boundaries.rs`.
-The literal 26-entry manifest is transcribed from DRAFT2-ISA §6.3, not from
-Machine dispatch or the ISA decoder. `effects.rs` contains valid-plan controls.
+Start in [`request_boundaries.rs`](../request_boundaries.rs). Its 26-entry
+manifest comes from DRAFT2-ISA §6.3, not from machine dispatch or the ISA
+decoder. Follow [`effects.rs`](effects.rs) for valid-plan controls that would
+fail if every request simply refused.
+
+A fault leaves the request's PC and operand stack intact. A refusal retires
+the instruction: it consumes the request operands, writes the generic refusal
+result, and advances the PC. An IRQ before issue sees the inputs; an IRQ after
+commit sees the result. Neither observes a partially applied stack effect.
 
 ## Every manifest form
 
@@ -32,7 +38,7 @@ Machine dispatch or the ISA decoder. `effects.rs` contains valid-plan controls.
   one-shot launch, proving the failed attempt did not consume it.
 - DEVICE.ASSIGN: sealed exact bank approval; IRQ before/after commitment;
   real timer frequency read; DEVICE.WITHDRAW closes access; spent approval
-  cannot assign again.
+  refuses on replay.
 - DEVICE.WITHDRAW: old assignment is actually retired and replaced via native
   requests. IRQs surround stale withdrawal; old access stays denied and the
   new assignment stays usable.
@@ -48,19 +54,20 @@ Machine dispatch or the ISA decoder. `effects.rs` contains valid-plan controls.
 
 ## Explicit limits
 
-This is not a full success × stale × authority × failure Cartesian product.
-All-ones/high-bit inputs are **unresolvable**, not proof of a previously live
-same-kind stale lifetime. Generic fetch/underflow tests assert architectural
-state; the valid-launch recovery controls additionally prove nonconsumption.
+The manifest covers common boundaries, not every combination of success,
+stale handles, authority and faults. All-ones and high-bit inputs are
+**unresolvable**; only a handle that was live and then retired tests a stale
+lifetime. Generic fetch and underflow cases check architectural state. The
+valid-launch recovery cases also show that a fault leaves the approval usable.
 
 The generic suite reuses no production dispatch table. The [family suites](../../../../docs/conformance.md#additional-checked-request-and-differential-tests)
 add real two-sided IRQs to successful operations, including those that need
 an accepted fault, outstanding image lease or aliased table backing.
 
-IRQ injection is deterministic serialized Machine execution at instruction
-boundaries, not multicore interleaving, mid-service preemption, DMA, or an
-uncertain physical write failure. Host provisioning/inspection is trusted;
-guest requests and IRQ handlers execute real native instructions.
+IRQ injection is deterministic and serialized at instruction boundaries. It
+does not test multicore interleaving, mid-service preemption, DMA, or physical
+write failures. Host provisioning and inspection are trusted; guest requests
+and IRQ handlers execute native instructions.
 
 ## Verification
 

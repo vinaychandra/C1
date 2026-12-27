@@ -1,5 +1,9 @@
+//! Native bulk-memory execution: chunk progress, overlap, and segment endpoints.
+
 use c1_cpu::Cpu;
 use c1_isa::{Function, Image, Memory};
+
+/// Places a bulk instruction at `run` with two linear-memory pages.
 fn image(w: u32) -> Image {
     let mut i = Image {
         words: vec![w],
@@ -16,6 +20,8 @@ fn image(w: u32) -> Image {
     });
     i
 }
+
+/// A fill stops at the page edge, then advances by up to 256 bytes without retiring early.
 #[test]
 fn fill_exposes_progress_and_page_boundary() {
     let i = image(0xc1000000);
@@ -30,6 +36,8 @@ fn fill_exposes_progress_and_page_boundary() {
     assert!(c.stack.is_empty());
     assert_eq!(c.pc, 4);
 }
+
+/// Copying into a higher overlapping range preserves the original source across chunks.
 #[test]
 fn overlapping_copy_is_backward_and_preserves_original() {
     let i = image(0xc2000000);
@@ -45,6 +53,8 @@ fn overlapping_copy_is_backward_and_preserves_original() {
     c.step().unwrap();
     assert_eq!(&c.memories[0][100..600], original.as_slice());
 }
+
+/// Empty transfers accept exact endpoints, but a past-end segment offset still faults.
 #[test]
 fn init_and_zero_length_endpoints() {
     let mut i = image(0xc3000000);

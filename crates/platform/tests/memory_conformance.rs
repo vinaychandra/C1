@@ -1,3 +1,8 @@
+//! Native memory accesses across ownership, backing and mapping transitions.
+//!
+//! Guest loads and stores probe host-published changes such as revocation and
+//! remapping. Distinct byte patterns expose stale translations and replay.
+
 use c1_cpu::Config;
 use c1_isa::{DEFAULT_FEATURES, Function, Image, Memory, Ty};
 use c1_platform::{
@@ -29,6 +34,7 @@ const SCHEDULE: Permission = Permission {
     scope: Scope::AllDomains,
 };
 
+/// Builds `run` with I64 arguments and one memory declaration per entry in `pages`.
 fn image(words: &[u32], params: usize, pages: &[u64]) -> Image {
     let mut f = Function {
         peak: 16,
@@ -50,10 +56,12 @@ fn image(words: &[u32], params: usize, pages: &[u64]) -> Image {
     }
 }
 
+/// Creates a machine with a fixed backing frame budget, measured in pages.
 fn machine<'a>(c: Contexts, budget: usize) -> Machine<'a> {
     Machine::with_memory(c, Devices::new(1, 0).unwrap(), budget)
 }
 
+/// Installs a worker with optional bindings to authoritative memory or windows.
 fn worker<'a>(
     m: &mut Machine<'a>,
     domain: DomainId,
@@ -71,11 +79,13 @@ fn worker<'a>(
     .unwrap()
 }
 
+/// Requires the next step to execute at the named worker's current byte PC.
 fn instruction(m: &mut Machine<'_>, w: ContextId) {
     let pc = m.cpu(w).unwrap().pc;
     assert_eq!(m.step().unwrap(), Step::Instruction { context: w, pc });
 }
 
+/// Checks the exact fault address and metadata without allowing PC or stack progress.
 fn fault(m: &mut Machine<'_>, w: ContextId, cause: u16, address: u64, info: u64) {
     let pc = m.cpu(w).unwrap().pc;
     let stack = m.cpu(w).unwrap().stack.clone();
@@ -91,6 +101,7 @@ fn fault(m: &mut Machine<'_>, w: ContextId, cause: u16, address: u64, info: u64)
     assert_eq!(m.cpu(w).unwrap().stack, stack);
 }
 
+/// Moves residency through the dispatcher without executing a guest instruction.
 fn switch(m: &mut Machine<'_>, core: usize, from: ContextId, to: ContextId) {
     assert_eq!(
         m.contexts.switch(core, to),
@@ -98,12 +109,14 @@ fn switch(m: &mut Machine<'_>, core: usize, from: ContextId, to: ContextId) {
     );
 }
 
+/// Installs a worker's scheduler route for subsequent yield or fault dispatch.
 fn route(m: &mut Machine<'_>, from: ContextId, to: ContextId) {
     m.contexts
         .provision_route(Route::Scheduler(from), to)
         .unwrap();
 }
 
+/// Split stores report the first revoked byte without a partial write; atomic alignment wins first.
 #[test]
 fn m1_split_eight_byte_store_and_atomic_alignment() {
     const AT: u64 = 0xfffc;
@@ -148,6 +161,7 @@ fn m1_split_eight_byte_store_and_atomic_alignment() {
     }
 }
 
+/// Distinct page patterns expose alias corruption; a sentinel in the prefix detects replay after revocation.
 #[test]
 fn m3_two_windows_reverse_duplicate_and_withdraw_after_progress() {
     // Source window [P,Q]; destination is [Q,P] or [P,P]. Distinct grants for
@@ -266,6 +280,7 @@ fn m3_two_windows_reverse_duplicate_and_withdraw_after_progress() {
     }
 }
 
+/// A staged copy faults on its revoked destination and cannot write into the reused frame.
 #[test]
 fn m4_hostile_remap_and_retirement_cannot_retarget_staged_copy() {
     let write = image(&[STORE32], 2, &[1]);
@@ -364,6 +379,7 @@ fn m4_hostile_remap_and_retirement_cannot_retarget_staged_copy() {
     assert_eq!(m.cpu(observer).unwrap().stack, [0]); // stale copy did not reach reuse
 }
 
+/// Reacquiring backing does not authorize retry; a fresh load still sees the zeroed page.
 #[test]
 fn m6_reacquire_before_handler_does_not_replay_native_store() {
     let store = image(&[STORE32], 2, &[1]);
@@ -435,6 +451,7 @@ fn m6_reacquire_before_handler_does_not_replay_native_store() {
     assert_eq!(m.cpu(fresh).unwrap().stack, [0]);
 }
 
+/// The migrated reader sees the new mapping's value, not the sentinel in the old frame.
 #[test]
 fn m6_published_remap_is_seen_after_dispatch_migration_round_trip() {
     let read = image(&[LOAD32, ZERO, LOAD32], 1, &[1]);
@@ -493,6 +510,8 @@ fn m6_published_remap_is_seen_after_dispatch_migration_round_trip() {
     );
 }
 
+/// Relay death leaves both grants live, selective revocation cuts the derived path,
+/// and owner death cuts the independent path too.
 #[test]
 fn g1_two_grants_intermediary_death_selective_revoke_and_owner_death() {
     let terminate = image(&[TERMINATE, DROP, TERMINATE], 2, &[]);

@@ -1,4 +1,8 @@
+//! End-to-end lowering of actual rustc Wasm, independent of hand-written WAT fixtures.
+
 mod support;
+
+/// Require a loop and a native call at both optimization levels, with distinct zero-input behavior.
 #[test]
 fn actual_rustc_no_std_debug_and_optimized_loops() {
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

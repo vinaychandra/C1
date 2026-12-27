@@ -1,10 +1,17 @@
 //! Integer-only IEEE bit operations, emitted as private base-C1 functions.
+//!
+//! `Helpers::lower` handles sign operations, comparisons, min/max, integral
+//! rounding and float-to-integer conversions when FP is unavailable. Each call
+//! gets a separate body so traps and stepping retain its Wasm origin. General
+//! arithmetic and the remaining conversions still require the native FP feature.
 use super::{Emitter, Function, Result, Signature, Ty, ensure};
 
+/// Pending software-FP calls whose function indices are assigned after other helpers.
 #[derive(Default)]
-pub(super) struct Helpers(Vec<(usize, u8)>);
+pub(super) struct Helpers(/** Call word index and Wasm selector for each site. */ Vec<(usize, u8)>);
 
 impl Helpers {
+    /// Recognize supported bitwise FP forms and reserve a call only for reachable code.
     pub(super) fn lower(&mut self, e: &mut Emitter, selector: u8) -> bool {
         if !matches!(selector, 0..=7 | 0x5b..=0x66 | 0x8b..=0x90 | 0x96..=0x9e | 0xa4..=0xa6 | 0xa8..=0xab | 0xae..=0xb1)
         {
@@ -83,33 +90,44 @@ impl Helpers {
     }
 }
 
+/// Integer instruction builder specialized to the source float's IEEE width.
 struct Body<'a> {
+    /// Shared image destination carrying the original operation's debug origin.
     e: &'a mut Emitter,
+    /// Interpret input bits as binary32 rather than binary64.
     narrow: bool,
 }
 
 impl Body<'_> {
+    /// Push an input bit pattern or intermediate local.
     fn get(&mut self, slot: u64) {
         self.e.index(0x20, 0x30, slot);
     }
+    /// Save an intermediate integer bit pattern in a local.
     fn set(&mut self, slot: u64) {
         self.e.index(0x21, 0x31, slot);
     }
+    /// Resolve a forward branch at the current helper position.
     fn here(&mut self, jump: usize) -> Result<()> {
         self.e.patch_jump(jump, self.e.image.words.len())
     }
+    /// Push a full-width mask, threshold or result bit pattern.
     fn constant(&mut self, value: u64) {
         self.e.constant(value, false);
     }
+    /// Emit a base integer operation without requiring native FP or DIV.
     fn int(&mut self, selector: u8) {
         self.e.emit(0x08000000 | u32::from(selector) << 16);
     }
+    /// Return the sign-bit mask for the source float width.
     fn sign(&self) -> u64 {
         1 << if self.narrow { 31 } else { 63 }
     }
+    /// Return the exponent-and-fraction mask, excluding the sign bit.
     fn mask(&self) -> u64 {
         self.sign() - 1
     }
+    /// Return positive infinity's encoding, also the magnitude threshold below all NaNs.
     fn infinity(&self) -> u64 {
         if self.narrow {
             0x7f800000
@@ -117,6 +135,7 @@ impl Body<'_> {
             0x7ff0000000000000
         }
     }
+    /// Push a float's sign-cleared encoding without altering its local slot.
     fn magnitude(&mut self, slot: u64) {
         self.get(slot);
         self.constant(self.mask());
@@ -141,6 +160,7 @@ impl Body<'_> {
         self.set(slot + 2);
         self.here(done)
     }
+    /// Emit comparison forms 0..=5 or min/max forms 6..=7 with NaN and signed-zero handling.
     fn compare(&mut self, form: u8) -> Result<()> {
         self.e.emit(0x3c000001); // two key locals
         for slot in 0..2 {
@@ -186,23 +206,28 @@ impl Body<'_> {
         self.ret();
         Ok(())
     }
+    /// Return one slot, clearing upper bits for a binary32-width helper.
     fn ret(&mut self) {
         if self.narrow {
             self.int(0xa7);
         }
         self.e.emit(0x16000001);
     }
+    /// Return an integer conversion result normalized to its destination width.
     fn int_ret(&mut self, narrow: bool) {
         if narrow {
             self.int(0xa7);
         }
         self.e.emit(0x16000001);
     }
+    /// Emit conversion cause 0x12 with the native FP word and zero secondary info.
     fn conversion_trap(&mut self, selector: u8) {
         self.constant(0x09000000 | (u64::from(selector) << 16));
         self.constant(0);
         self.e.emit(0x1f000012);
     }
+    /// Extract an integer magnitude and enforce destination bounds after truncation.
+    /// Selectors 0..=7 saturate; other selectors trap on NaN or out-of-range results.
     fn truncate(&mut self, selector: u8, form: u8) -> Result<()> {
         // Work in u64 throughout, even for f32 -> i32. Local 1 holds the
         // unbiased exponent; local 2 holds the truncated unsigned magnitude.
@@ -317,6 +342,8 @@ impl Body<'_> {
         }
         Ok(())
     }
+    /// Emit ceil, floor, trunc or ties-to-even nearest for forms 0 through 3.
+    /// Preserve signed zeros and canonicalize NaNs without host floating-point arithmetic.
     fn round(&mut self, form: u8) -> Result<()> {
         let fraction = if self.narrow { 23 } else { 52 };
         let bias = if self.narrow { 127 } else { 1023 };
@@ -439,6 +466,7 @@ impl Body<'_> {
         self.ret();
         Ok(())
     }
+    /// Emit abs, neg or copysign while preserving every non-sign payload bit.
     fn bits(&mut self, selector: u8) {
         self.get(0);
         if matches!(selector, 0x8c | 0x9a) {

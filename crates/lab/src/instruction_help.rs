@@ -1,15 +1,23 @@
 //! Beginner reference for the text emitted by the Wasm and C1 renderers.
+//! [`explain`] selects numeric, memory, shared, or engine-specific explanations
+//! and annotates extended operands. The resulting [`Help`] values are deduplicated
+//! by the program listing rather than repeated for every instruction row.
 mod memory;
 mod numeric;
 mod system;
 
+/// One instruction's meaning, operand-stack effect, and important execution caveats.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
 pub struct Help {
+    /// Short action-oriented explanation shown beside the instruction.
     pub summary: String,
+    /// Before/after operand-stack description, explicitly ordered bottom to top.
     pub stack: String,
+    /// Operand interpretation, fault behavior, or other details that prevent common mistakes.
     pub note: String,
 }
 
+/// Build a help entry with a consistent bottom-to-top stack orientation label.
 fn help(summary: impl Into<String>, stack: impl Into<String>, note: impl Into<String>) -> Help {
     Help {
         summary: summary.into(),
@@ -65,6 +73,7 @@ pub fn explain(native: bool, text: &str) -> Option<Help> {
     Some(result)
 }
 
+/// Accept extended-record forms only for recognized memory operations and explicit native forms.
 fn extended_name(name: &str) -> bool {
     memory::known(name)
         || matches!(
@@ -98,6 +107,7 @@ fn extended_name(name: &str) -> bool {
         )
 }
 
+/// Explain shared mnemonics while preserving Wasm/native differences in operands and faults.
 fn common(name: &str, operands: &str, native: bool) -> Option<Help> {
     let (summary, stack, note) = match name {
         "nop" => (
@@ -220,6 +230,7 @@ fn common(name: &str, operands: &str, native: bool) -> Option<Help> {
     Some(h)
 }
 
+/// Explain Wasm-only structure, calls, references, and operations erased or expanded by lowering.
 fn wasm_help(name: &str) -> Option<Help> {
     let (summary, stack, note) = match name {
         "block" => (
@@ -320,6 +331,7 @@ fn wasm_help(name: &str) -> Option<Help> {
     Some(help(summary, stack, note))
 }
 
+/// Explain an allowed explicit trap cause and the diagnostic slots supplied by its caller.
 fn trap(operand: &str) -> Option<Help> {
     let cause = u16::from_str_radix(operand.strip_prefix("0x")?, 16).ok()?;
     let (name, diagnostic) = match cause {
@@ -398,6 +410,7 @@ fn trap(operand: &str) -> Option<Help> {
     ))
 }
 
+/// Explain native control flow, frame layout, bindings, and other non-system C1 operations.
 fn native_help(name: &str, operands: &str) -> Option<Help> {
     let (summary, stack, note) = match name {
         "const" => (

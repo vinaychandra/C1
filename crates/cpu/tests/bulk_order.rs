@@ -1,5 +1,9 @@
+//! Fault priority for a bulk copy between two memory bindings.
+
 use c1_cpu::{Config, Cpu, MemoryPolicy, PageState};
 use c1_isa::{Function, Image, Memory};
+
+/// A denied destination write wins over an unmapped source page without consuming operands.
 #[test]
 fn bulk_checks_both_bindings_before_source_pages() {
     let mut i = Image {

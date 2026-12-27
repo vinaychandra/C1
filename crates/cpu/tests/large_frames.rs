@@ -1,5 +1,9 @@
+//! Large native frames: bounded argument moves and independent operand/control capacity checks.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{Function, Image, Signature, Ty};
+
+/// Three moves shift 70 distinct arguments downward over junk slots without changing their order.
 #[test]
 fn seventy_argument_tail_placement_uses_bounded_moves() {
     let mut i = Image {
@@ -47,6 +51,8 @@ fn seventy_argument_tail_placement_uses_bounded_moves() {
     assert_eq!(c.result, Some((0..70).collect()));
     assert_eq!(c.depth, 0);
 }
+
+/// One rejected call reports both byte shortages without modifying either frame state or PC.
 #[test]
 fn preflight_reports_simultaneous_byte_deficits() {
     let mut i = Image {

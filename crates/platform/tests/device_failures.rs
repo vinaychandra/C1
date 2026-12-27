@@ -1,3 +1,8 @@
+//! Native controller access failures and wakeups while interrupts are masked.
+//!
+//! Compare a completion that takes effect before timing out with writes that
+//! never issue, using source state and a duplicate completion as controls.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{contexts::*, devices::*, machine::*};
@@ -18,6 +23,7 @@ const ERRORS: u64 = 12;
 const SOURCE_1_STATUS: u64 = 0x10014;
 const SOURCE_1_SET: u64 = 0x10018;
 
+/// Builds a raw `run` program with I64 parameters for device or context handles.
 fn image(params: usize, words: &[u32]) -> Image {
     let mut function = Function {
         peak: 16,
@@ -32,6 +38,7 @@ fn image(params: usize, words: &[u32]) -> Image {
     }
 }
 
+/// Creates a one-core machine with two interrupt sources and a privileged test domain.
 fn machine<'a>() -> (Machine<'a>, DomainId) {
     let mut contexts = Contexts::new([c1_isa::DEFAULT_FEATURES]);
     let domain = contexts
@@ -49,6 +56,7 @@ fn machine<'a>() -> (Machine<'a>, DomainId) {
     (Machine::new(contexts, Devices::new(2, 0).unwrap()), domain)
 }
 
+/// Installs a native resident with the requested role and its own stacks.
 fn provision<'a>(
     m: &mut Machine<'a>,
     domain: DomainId,
@@ -68,12 +76,14 @@ fn provision<'a>(
     .unwrap()
 }
 
+/// Assigns the full controller register range with the requested rights.
 fn controller(m: &mut Machine<'_>, owner: DomainId, rights: BankRights) -> u64 {
     m.devices
         .assign_bank(Bank::Controller, owner.raw(), 0..0x20000, rights)
         .unwrap()
 }
 
+/// Advances native instructions while excluding faults and context transfers.
 fn run_instructions(m: &mut Machine<'_>, context: ContextId, count: usize) {
     for _ in 0..count {
         assert!(
@@ -82,6 +92,7 @@ fn run_instructions(m: &mut Machine<'_>, context: ContextId, count: usize) {
     }
 }
 
+/// A timed-out completion clears service once; only a fresh write sets the duplicate error.
 #[test]
 fn uncertain_native_completion_is_reported_and_cannot_replay() {
     // IRQ completion is not idempotent: any replay would set BAD_STATE in ERRORS.
@@ -174,6 +185,7 @@ fn uncertain_native_completion_is_reported_and_cannot_replay() {
     assert_eq!(m.devices.read(owner.raw(), ctl, ERRORS, 4), Ok(2));
 }
 
+/// Only the following valid-width store consumes the timeout and changes the register.
 #[test]
 fn invalid_width_is_preissue_and_does_not_consume_the_armed_write() {
     let bad = image(1, &[ASSIGNMENT, SOURCE_1_SET_IMM, PUSH_ONE, DEVICE_WRITE_8]);
@@ -220,6 +232,7 @@ fn invalid_width_is_preissue_and_does_not_consume_the_armed_write() {
     assert_eq!(m.devices.read(owner.raw(), ctl, SOURCE_1_STATUS, 4), Ok(1));
 }
 
+/// Denied handles return status without changing the source seen through a live assignment.
 #[test]
 fn invalid_assignments_deny_without_touching_the_bank() {
     let write = image(1, &[ASSIGNMENT, SOURCE_1_SET_IMM, PUSH_ONE, DEVICE_WRITE_4]);
@@ -277,6 +290,7 @@ fn invalid_assignments_deny_without_touching_the_bank() {
     }
 }
 
+/// A masked wait sees new work, but after IRQ completion it needs a fresh arrival.
 #[test]
 fn wait_rechecks_work_when_an_irq_consumed_the_previous_wake() {
     let idle = image(

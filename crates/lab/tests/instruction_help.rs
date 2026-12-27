@@ -1,12 +1,17 @@
+//! Tests [`c1_lab::instruction_help::explain`] on text from the Wasm renderer and C1 disassembler.
+//! Coverage scans are paired with checks for precise stack effects and rejection of unknown forms.
+
 use c1_lab::instruction_help::explain;
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Requires a summary, a note and an explicit bottom-to-top stack description for a rendered row.
 fn documented(native: bool, text: &str) {
     let h = explain(native, text).unwrap_or_else(|| panic!("missing help: {native}: {text}"));
     assert!(!h.summary.is_empty() && !h.note.is_empty(), "{text}");
     assert!(h.stack.starts_with("Bottom → top:"), "{text}: {}", h.stack);
 }
 
+/// Sweeps encoded words and operand records so recognized rows get help and raw `.word` fallbacks do not.
 #[test]
 fn every_native_primary_selector_and_extended_variant_is_documented() {
     let mut names = BTreeSet::new();
@@ -52,6 +57,7 @@ fn every_native_primary_selector_and_extended_variant_is_documented() {
     assert!(names.len() > 500);
 }
 
+/// Translates generated numeric, scalar memory and atomic fixtures to exercise real row spellings in both panes.
 #[test]
 fn translate_all_numeric_and_memory_operators_through_real_renderer() {
     let mut cases = BTreeMap::new();
@@ -107,6 +113,7 @@ fn translate_all_numeric_and_memory_operators_through_real_renderer() {
     }
 }
 
+/// Checks help for rendered control, reference and bulk forms, including markers absent from native code.
 #[test]
 fn rendered_non_numeric_wasm_forms_and_erased_markers_are_documented() {
     let bodies = [
@@ -163,6 +170,7 @@ fn rendered_non_numeric_wasm_forms_and_erased_markers_are_documented() {
     }
 }
 
+/// Rejects plausible-looking near misses instead of inheriting help from a valid prefix.
 #[test]
 fn unknown_forms_do_not_acquire_plausible_docs() {
     for (native, text) in [
@@ -181,6 +189,7 @@ fn unknown_forms_do_not_acquire_plausible_docs() {
     }
 }
 
+/// Pins width and rounding details, operand order for system calls, and missing-record diagnostics.
 #[test]
 fn precise_gotchas_and_native_system_signatures() {
     assert!(
@@ -271,6 +280,7 @@ fn precise_gotchas_and_native_system_signatures() {
     );
 }
 
+/// Requires both stack order and wraparound in the `i32.add` explanation.
 #[test]
 fn add_explains_operand_order_and_wraparound() {
     let help = explain(false, "i32.add").expect("known instruction");

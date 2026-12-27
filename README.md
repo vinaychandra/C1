@@ -1,88 +1,112 @@
 # C1 Lab
 
-Compile a Rust snippet, inspect the resulting WebAssembly and step a software CPU through the actual 32-bit words of [Draft 2 candidate C1](DRAFT2-ISA.md). This is an instruction-level development model, not a timing model, a production security boundary or a frozen ABI.
+Step through a Rust function and watch what happens to its values on a C1 processor.
+The middle pane shows the WebAssembly (Wasm) that Rust produced. The right pane shows
+the instructions the simulator actually runs.
 
-## Try it
+C1 is the current [Draft 2 instruction set](DRAFT2-ISA.md). The lab models instruction
+behavior, not hardware timing.
 
-From the repository root with Rust 1.88+ and rustup:
+## Run the lab
+
+Use Rust 1.88 or later. On macOS, install the Wasm target for Rust snippets:
 
 ```sh
 rustup target add wasm32-unknown-unknown
 cargo run --locked -p c1-lab -- serve
 ```
 
-Open **http://127.0.0.1:7321/** and choose **Compile**. With the default sum and argument `8`, **Run** returns `36`. Click a gutter to break before a native instruction. **Reset** starts a new instance. The local server holds one active program; compiling in another tab replaces it.
+Open [127.0.0.1:7321](http://127.0.0.1:7321/), choose **Compile**, then **Run**.
+The default example sums the integers from 1 through 8. You should see `36`.
 
-### Stepping and inspection
+Rust snippets need the [macOS compiler sandbox](crates/frontend/README.md).
+On other systems, start the server with the same Cargo command and select a
+**WAT** example. WAT is the text form of WebAssembly. You can also paste Wasm
+bytes as hex. Only Rust has source line information.
 
-Each pane has **Step into**, **Step over** and **Step out**. All three drive one CPU: choose a pane for the next mapped Rust line, Wasm operation or native C1 step. **Over** runs nested calls without stopping inside them unless a breakpoint, fault or execution limit intervenes. **Out** returns to the caller and is disabled at the root.
+To try your own Rust code, paste a top-level `pub fn run` and enter its arguments
+in order, separated by commas. The lab supplies `no_std` and a panic handler.
 
-Try **Rust · function call**. Compile, then use Source **Step into** to enter `double`. Use **Step out** to return. Reset and try Source **Step over** to reach the same line without entering the helper.
+Keep the server local. It holds one program at a time, so compiling in another
+tab replaces your session.
 
-Try **WAT · indirect call** with `6, 0` or `6, 1`: the same table lookup selects `double` or `square`, then adds one. Indices `2`, `3` and `4` exercise a null entry, a signature mismatch and an out-of-bounds index. If Node reports the same trap message for two cases, **Verify** reports that distinction as unavailable rather than guessing.
+## Follow a call
 
-Hover or focus a Wasm or C1 row for its meaning, stack effect and corresponding code. Function headings show signatures; calls identify their targets. Hover registers, stack slots, globals and memory bytes for details. The integer and float readings interpret the same bits, not inferred Rust types. Arrow keys move between memory bytes. **Esc** dismisses help.
+Select **Rust · function call** and compile without optimization. Use **Step into**
+in the Source pane to enter `double`. Notice the new return address under
+**Worker · stack & calls**. **Step out** takes you back to the caller. Reset and
+try **Step over** to see where the same call ends without visiting its body.
 
-- Paste a `pub fn run` with scalar arguments. The frontend supplies `no_std`, export naming and a panic handler. No Cargo dependencies or OS imports. See [compiler setup and limits](crates/frontend/README.md). Rust compilation requires macOS `sandbox-exec`; the lab is for local, single-user development only.
-- WAT and hexadecimal Wasm inputs bypass rustc. Provide the function export name and comma-separated arguments. Raw Wasm and WAT have no Rust source locations.
-- The highlight is the **next** instruction, or the faulting instruction. A Wasm step groups native words by bytecode origin. A source step follows executable DWARF lines, not every syntactic statement. Compiler-generated words can have no source location, and optimized builds can combine or eliminate lines.
-- **Verify** compares a fresh native run to an independent Node.js WebAssembly instance. Node is optional for normal execution. This compares returned scalar bits or recognized trap classes, not all side effects, platform behavior or interrupt correctness. Node's floating-point boundary can change NaN payloads.
+Each pane controls the same machine. Pick the detail you want:
 
-**Edit a paused run.** Click a stack slot, global or memory byte (or press Enter on it). Enter an integer or `0x` bits for a slot. In Memory, select a bank and jump to a decimal or hex address. Write hex bytes in address order or choose a little-endian integer or float. Check the preview and select **Apply change**, then step in any pane.
-
-An edit changes existing data only, without running an instruction. **Reset** restores the original instance and re-enables **Verify**: the independent Wasm engine cannot reproduce mid-run changes. Instructions, control frames and registers are not editable.
-
-### Watch an interrupt
-
-1. Compile **Rust · function call** and choose Source **Step into**. The worker now has a saved caller. Open **Memory** to see raw bytes and ASCII alongside the stack summaries.
-2. Choose **2 · External**, click **Inject IRQ**, then C1 **Step into**. Injection sets a pending bit. Acceptance switches the C1 pane to the real handler without executing a worker instruction. Source, Wasm and the register strip stay on the suspended worker.
-3. Step through `event.read`, controller completion and `irq.return`, or choose C1 **Step out** to return directly to the saved worker PC. Source and Wasm steps run through the handler. The timeline shows the order of events; the two stack cards distinguish live operands from saved return records.
-
-The browser starts a periodic timer on source **0** every **64 worker steps**. Pausing and executing handler code do not advance it. **Apply timer** reschedules from the current tick; `0` disables future deadlines without cancelling pending events. **Reset** restores the timer and limits used at compile time.
-
-**Step back** replays to the preceding machine boundary, including IRQ entry and return. Edits and injections made before that boundary are retained; later changes are discarded. Beyond 100,000 boundaries or 1,024 changes, forward execution still works but history requires a reset.
-
-**Compile configuration** selects CPU extensions, operand/control stack sizes and the initial memory budget. **Development faults & page permissions** can deny access to a page or fail the next worker fetch. These changes disable Verify, as do data edits. Verification always runs afresh without interrupts; it checks portable Wasm behavior, not the handler.
-
-## Headless use
-
-```sh
-cargo run -p c1-lab -- run examples/factorial.rs run 6
-cargo run -p c1-lab -- disasm examples/branch.wat run 1
-cargo run -p c1-lab -- verify examples/steps.rs run 6
-```
-
-`examples/branch.wat` is a useful stepping case. With argument `1`, one `br_if` executes a conditional jump, stack move, counted drop and jump, preserving `7`. With `0`, it falls through and returns `12`. The CLI also accepts `.wasm` files.
-
-## Components
-
-| Package | Responsibility |
+| Pane | Where Step into stops |
 | --- | --- |
-| `c1-isa` | Image types, word validation, disassembly and scalar arithmetic |
-| `c1-translate` | Wasm validation, C1 code and operand records, stack peaks and debug origins |
-| `c1-cpu` | Native fetch and execution, frames, linear memory and faults |
-| `c1-platform` | Deterministic protected service and device models |
-| `c1-frontend` | Restricted rustc invocation and line mapping |
-| `c1-lab` and `web/` | CLI, local JSON debugger, user interface and independent comparison |
+| Source | A change of source line or function, or a jump back through a loop. |
+| Wasm | A new Wasm operation or a backward jump. A single operation can span several C1 words. |
+| C1 | One machine step. A long memory copy can make progress without changing the program counter. |
 
-The CPU consumes native words and metadata, never Wasm bytecode. The debugger is a development observer outside the simulated program. Its inspection facilities do not give a guest or scheduler access to protected frames. [Integration contracts](docs/contracts.md) describe the internal interfaces. The decision log is [DRAFT2.md](DRAFT2.md).
+The highlight marks the next instruction, or the instruction that faulted.
+A loop can stop on the same line twice. Optimization can also merge or remove lines.
+Click the gutter to stop **before** a word runs. Hover or focus an instruction
+to see what it does to the stack. Press Esc to close the explanation.
 
-## Coverage
+## Change a value
 
-The web debugger runs one translated worker, including local `call_indirect`, with a separate native IRQ handler and an idle context. [Native platform tests](crates/platform/src/machine/README.md) exercise all proposed checked requests. [Admission](crates/platform/src/admission/README.md) models trusted offline publication. The [scenario ledger](docs/conformance.md) maps Draft 2 §10 to tests and limitations; the [translator profile](crates/translate/README.md) lists supported Wasm features.
+Compile **Rust · wrapping sum** again. Before the first step, click the argument
+`8` in **Stack**, enter `3`, and select **Apply change**. Run now returns `6`.
+**Reset** restores the compiled argument, so the next run returns `36`.
 
-## Checks
+You can also edit globals and raw memory. In **Memory**, select a bank and enter
+a decimal or hex address. Writing `1234` as a 32-bit integer puts `D2 04 00 00`
+in consecutive bytes. The preview shows the exact write before you apply it.
+Instructions, registers and saved return records stay read-only.
+
+## Interrupt a running program
+
+1. Pause inside `double`. Select **2 · External** and click **Inject IRQ**.
+   The interrupt is pending. The worker hasn't moved.
+2. Choose C1 **Step into**. The C1 pane switches to the interrupt handler.
+   Compare its private stack with the suspended worker's stack.
+3. Step through the handler or use C1 **Step out**. The worker resumes at its
+   saved program counter. **Step back** lets you examine the return again.
+
+Source 0 is a timer. By default it fires every 64 worker steps. Time stands still
+while you inspect the machine or step through the handler. Set the period to `0`
+and choose **Apply timer** to disable future deadlines. This leaves pending
+interrupts alone. **Reset** restores the period you chose at compile time.
+
+Use **Compile configuration** to change CPU extensions, stack sizes or the memory
+budget. To see a fault, deny access to a page or fail the next worker fetch under
+**Development faults & page permissions**.
+
+## Check a result
+
+**Verify** compares a fresh C1 run with Node's WebAssembly engine. It checks
+returned values or recognized traps, not interrupts or every memory write.
+Reset after editing data or injecting a fault to compare the original program.
+Node is optional for stepping.
+
+The command line uses the same translator and simulator:
 
 ```sh
-cargo test --workspace --locked
-python3 -B checks/conformance.py --run --require-complete
-node crates/lab/tests/oracle.mjs
-node --test web/client.test.cjs
-swift web/browser.test.swift  # macOS WebKit, mocked API
-python3 -B checks/verify_isa.py
-python3 -B checks/transition_cases.py
-python3 -B checks/alias_copy.py
-node checks/numeric.mjs
+cargo run --locked -p c1-lab -- disasm examples/branch.wat run 1
+cargo run --locked -p c1-lab -- run examples/factorial.rs run 6
+cargo run --locked -p c1-lab -- verify examples/steps.rs run 6
 ```
 
-Use Node.js 22 for the comparison tests. The original `checks/` scripts are independent probes, not CPU conformance results. Features not yet lowered must be rejected rather than emulated with unrestricted host calls. Test results for individual components do not establish full-system C1 conformance.
+## Read the implementation
+
+```sh
+cargo doc --workspace --locked --no-deps --document-private-items
+```
+
+Start at `target/doc/c1_lab/index.html`. The first example follows one Wasm
+branch through four C1 instructions. The second interrupts a worker before
+its first instruction. Keep the whole `target/doc/` directory together when
+publishing so links between crates work.
+
+- [How the parts fit together and how to build the docs](docs/README.md)
+- [Debugger HTTP API](docs/contracts.md)
+- [Supported Wasm instructions and limits](crates/translate/README.md)
+- [What the tests cover](docs/conformance.md) and [what the audit found](docs/c1-audit.md)
+- [Architecture decisions](DRAFT2.md) and [the C1 specification](DRAFT2-ISA.md)

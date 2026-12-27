@@ -1,44 +1,120 @@
 # C1 translator
 
-`translate(&wasm)` validates with a fixed wasmparser feature allowlist, then returns the owned C1 `Image` from `docs/contracts.md`. `translate_with_features(&wasm, mask)` additionally rejects any emitted optional instruction unavailable on that target. Default capabilities are DIV, FP and BULK. No guest Wasm is executed during translation and no execution decision uses debug metadata. The image is ready for trusted publication; this crate does not implement a platform sealing service.
+Turn validated Wasm into an owned C1 `Image`, without executing guest code.
+`translate(&wasm)` enables the default DIV, FP and BULK capabilities;
+`translate_with_features(&wasm, mask)` selects a target and rejects requirements
+it cannot satisfy. The host decides whether to seal and run the resulting image.
 
-Before publishing, the emitter checks the final words against the image feature mask, including extended-record addresses, presence and padding. It emits zeroed locals and rejects `locals.reserve` because it has no definite-initialization proof for reserve-only slots.
+## Follow a translation
 
-## Implemented
+1. `lib.rs` validates the entire module with a fixed wasmparser feature allowlist.
+   `resources.rs` collects bounded memories, tables, globals and initializers.
+2. `control.rs` turns structured labels into jumps and places carried values only
+   on taken edges. Ordinary calls, recursion, direct tail calls and multi-value
+   results retain their Wasm stack behavior.
+3. `indirect.rs` lowers `call_indirect` to one table lookup followed by compatible
+   local-function comparisons and direct calls. `division.rs`, `bulk.rs` and
+   `soft_float.rs` supply portable helpers when their native features are absent.
+4. The emitter places aligned literal records and validates every final encoding,
+   including record presence, padding and feature requirements. Locals are zeroed;
+   reserve-only allocation is rejected because this producer has no initialization
+   proof for it.
 
-- Scalar integer/FP/conversion instructions, bit-preserving constants and erased reinterpretations; inline and separate aligned literal records.
-- With `DIV` disabled, `translate_with_features` lowers signed and unsigned i32/i64 division and remainder to private C1 functions. The helpers preserve the source operation's debug origin and raise the same arithmetic traps as native execution.
-- With `FP` disabled, 46 scalar FP operation forms lower to private base-C1 functions: f32/f64 `abs`, `neg`, `copysign`; `eq`, `ne`, `lt`, `gt`, `le`, `ge`; `min`, `max`; `ceil`, `floor`, `trunc`, `nearest`; and all 16 signed/unsigned, i32/i64, f32/f64 trapping and saturating float-to-integer conversions. No host execution, new opcode, or FP/DIV instruction implements these helpers. Constants, loads/stores, and reinterpretations already need no FP extension.
-- Direct calls, recursion, direct tail preflight/placement, zeroed locals, globals, multi-value returns and blocks/loops/ifs. Taken branch cleanup preserves ordered label values; `br_table` evaluates its selector once in a private scratch local. Moves are bounded to 32 slots, including extended depths.
-- Ordinary `call_indirect` on defined Table32/64 `funcref` tables lowers to base C1. The code executes one `TABLE.GET`, then compares the captured reference against structurally compatible local functions and uses a sealed direct call. A later invocation observes `table.set` updates; no entry is reread during dispatch. Preserve the caller prefix and multi-value results. Faults `0040` (bounds), `0041` (null), and `0042` (signature mismatch) report the attempted unsigned element index and local table index, never a raw reference or signature. Each site's words map to its own Wasm origin, rendered as `call_indirect table=N type=M` with decimal indices.
-- Memory32/64, multiple memories, scalar accesses, all 63 atomic data variants and fence, native fill/copy/init, active data and passive data storage. Table32/64 declarations, active/passive elements, basic references and table get/set/size. Start index and function exports.
-- Without `BULK`, reachable `memory.fill` and `memory.copy` lower to private C1 functions using `memory.size`, base integer/branch instructions and checked byte accesses. Both logical ranges are checked before the first data access (source first for copy), with checked unsigned ends. Empty ranges permit one-past-end and make no data or permission access. Copy runs backward on rightward overlap in the same memory; nonempty identical ranges still load and store. Each byte store retires separately, and the call and helper words retain the original Wasm origin.
-- Function names, absolute original Wasm byte offsets, readable WAT operators including structured/erased/dead instructions, and one origin per native word. Synthetic local initialization has no origin. L includes scratch locals; T is a conservative validated operand peak including lowering temporaries.
+Source mappings retain function names, original byte offsets and readable Wasm
+operators, including erased and dead operations. Each emitted word has an origin
+or is marked synthetic. Frame metadata includes private scratch locals and
+conservative operand peaks. Debug metadata never controls execution.
+
+## Native and portable paths
+
+The native path covers scalar integers, FP and conversions; Memory32/64 and
+multiple memories; scalar accesses, all 63 atomic data variants and fence;
+fill/copy/init; Table32/64 declarations, references and table get/set/size;
+active and passive segments, function exports and a start function index.
+Constants retain their bits and reinterpretations need no instruction.
+
+| Missing feature | Portable lowering |
+| --- | --- |
+| DIV | All signed/unsigned i32/i64 division and remainder forms, with native arithmetic trap diagnostics. |
+| FP | f32/f64 sign operations, comparisons, min/max, integral rounding and all trapping/saturating float-to-integer conversions. |
+| BULK | `memory.fill` and `memory.copy` on private owned memories only. `memory.init` still requires BULK. |
+
+Each reachable helper site gets a private ordinary function and keeps its own
+Wasm origin, including prologue and trap words. Helpers consume call frames and
+operand capacity, remain interruptible, and can fail call admission where one
+native instruction would fit. They do not promise native PCs, instruction counts,
+stack snapshots or restart granularity. Unreachable operations add no helpers or
+feature requirements.
+
+Software FP preserves payload bits for sign operations, treats NaNs as unordered
+in comparisons, and handles signed zeros in min/max and rounding. Min/max and
+rounding canonicalize NaNs; `nearest` ties to even. Conversions check the truncated
+magnitude, accept signed minima and unsigned negative fractions above -1, and
+either trap with cause `0012` and native diagnostics or saturate, mapping NaN to
+zero. The implementation emits integer instructions rather than executing host FP.
 
 ## Explicit limits
 
-Imports, `return_call_indirect`, SIMD, GC, typed function references, exceptions, extended constant expressions, shared globals/tables, custom page sizes, atomic wait/notify, data/element drop and table bulk/growth are rejected before publishing an image. Without `FP`, reachable f32/f64 `add`, `sub`, `mul`, `div`, `sqrt`, all eight integer-to-float conversions, `f32.demote_f64`, and `f64.promote_f32` are still rejected before publication. They remain available with the FP extension; unreachable operations do not introduce helpers or requirements. `memory.init` still requires `BULK`: base C1 offers no safe access to an instance's passive segment contents and effective length. `memory.grow 0` returns current pages; every positive request returns the width-correct failure value without modifying memory, a permitted bounded-allocation policy.
+**Unsupported inputs.** Imports, indirect tail calls, SIMD, GC, typed function
+references, exceptions, extended constant expressions, shared globals/tables,
+custom page sizes, atomic wait/notify, segment drop and table bulk/growth are
+rejected. Without FP, reachable add/sub/mul/div/sqrt, integer-to-float conversions,
+demote and promote are also rejected. `memory.grow 0` returns current pages;
+positive growth always returns the width-correct failure value without mutation.
 
-**Indirect dispatch is single-instance only.** The trusted instantiator keeps references local to this image (`0` is null; a local function at index `f` is represented by `f + 1`), and must not inject raw integers or foreign references as `funcref` arguments or table contents. Dispatch has no cross-instance identity or lifetime protocol. At translation time we index functions by structural signature once; each site emits a linear search only through its compatible candidates, with seven native words per candidate in this profile and a module-wide cap of 250,000 candidate arms. The caller uses one private scratch local (shared with `br_table`) and at most two extra operand slots above the pre-call height, or one when no compatible target exists. The normal return height is included when possible; a site with no compatible target has no normal continuation.
+**Indirect dispatch is single-instance only.** The trusted instantiator must keep
+references local: zero is null and function index `f` is represented by `f + 1`.
+Do not inject raw integers or foreign references through arguments or tables.
+There is no cross-instance identity or lifetime protocol. Dispatch captures one
+`TABLE.GET` result, so later invocations see mutations without rereading an entry
+mid-dispatch. Bounds/null/signature traps (`0040`/`0041`/`0042`) report the attempted
+unsigned element index and local table index. A structural-signature index limits
+each linear search to compatible functions, with 250,000 candidate arms across
+the module. Sites use one scratch local shared with `br_table` and at most two
+extra operand slots; a site without candidates has no normal continuation.
 
-**Software bulk memory is an owned-memory subset of ISA §5.5.** Translation rejects shared or exported operands; imports are unsupported. The trusted instantiator must supply stable, private ordinary RAM, with a byte extent representable in `u64`, no hidden aliases within a memory, and disjoint backing for distinct memories. The CPU's bounded owned-memory mode supplies this layout; do not use the fallback with externally mapped, shared, or grant-backed memory. Wasm validation alone cannot prove how a platform maps RAM, and simple direction selection cannot preserve source bytes under arbitrary aliases. Logical preflight failures commit nothing. A later checked scalar access can fault after earlier byte stores have retired; such faults report the scalar access and retry there, not at the beginning of the Wasm operation. There is no promise of atomic visibility or identical native fault granularity.
+**Software bulk requires owned memory.** Shared or exported operands are rejected.
+The instantiator must supply stable private ordinary RAM with a byte extent
+representable in `u64`, no aliases within a memory and disjoint backing across
+memories. The CPU's bounded owned-memory mode supplies this layout; externally
+mapped, shared or grant-backed memory does not satisfy the fallback contract.
+Wasm validation cannot prove the backing layout.
 
-Limits: 16 MiB input; 100,000 types and functions; 1,000,000 aggregate function parameter/result slots; 100,000 additional locals per function; 1,000,000 Wasm operators; 4,000,000 native words; 100,000 explicit br_table labels; 256 memories and tables each; 4,096 aggregate initial memory pages (256 MiB); 1,000,000 aggregate initial table entries. Active segments must fit initial resources. Nonrepresentable displacements fail; the native-code cap keeps branches in S24 range. Other wasmparser validation limits also apply.
+Bulk helpers preflight logical ranges before any data access, source first for
+copy. Empty ranges allow one-past-end and perform no data or permission access.
+Rightward overlap in the same memory copies backward; nonempty identical ranges
+still load and store. A bad range leaves memory untouched. A later byte access can fault after earlier
+stores have completed. The fault points to that access, not the start of the Wasm
+operation. The helper does not make the copy atomic or guarantee a retry.
 
-## Verification
+| Resource | Translation cap |
+| --- | --- |
+| Input | 16 MiB |
+| Types / original functions | 100,000 each |
+| Aggregate function parameter/result slots | 1,000,000 |
+| Additional locals per function, including scratch | 100,000 |
+| Wasm operators / native words | 1,000,000 / 4,000,000 |
+| Explicit `br_table` labels | 100,000 |
+| Memories / tables | 256 each |
+| Aggregate initial memory | 4,096 pages of 64 KiB (256 MiB) |
+| Aggregate initial table entries | 1,000,000 |
 
-### Software FP contract
+Active segments must fit initial resources. Appended helpers count toward the
+native-word cap; nonrepresentable record or branch displacements fail. wasmparser
+validation limits also apply.
 
-Each reachable supported site gets its own typed private function, appended after original Wasm functions and the DIV/BULK helpers. Only the final helper index is patched into its ordinary CALL; all helper words, including local initialization and traps, carry that site's original Wasm origin. Original exports, function indices, and validated types remain unchanged. Helpers use at most three additional locals and three operand temporaries; caller peaks require no new temporaries. Expansion is checked against the existing four-million-word image limit, including appended bodies and record displacement checks.
+## Read and verify
 
-Sign operations preserve every payload bit (including signaling NaNs). Comparisons treat both zeros as equal and every NaN as unordered. Min/max return the appropriate signed zero and canonical positive quiet NaN. Integral rounding preserves zero signs, uses ties-to-even for `nearest`, and canonicalizes NaNs. Integer conversion extracts the significand and exponent using base integer instructions, checks the *truncated* magnitude against destination bounds, and never shifts by a wrapped/out-of-range count. Thus negative fractions between -1 and 0 convert to unsigned zero, while signed minima remain valid. Trapping conversions report cause `0012`, original native FP word in INFO0, and zero INFO1, just like the extension; saturating conversions clamp and map NaN to zero.
+```sh
+cargo doc -p c1-translate --no-deps --document-private-items --locked
+cargo test -p c1-translate --locked
+cargo clippy -p c1-translate --all-targets --locked -- -D warnings
+```
 
-These are interruptible ordinary function calls, not atomic native FP retirement. They consume a control frame and additional operand capacity, and can therefore fail call preflight where a native FP instruction would fit. A conversion fault stops inside the helper at the original operation's debug origin; there is no promise of native instruction count, PC, stack snapshot, or restart granularity. With `FP` enabled the existing native path is unchanged.
-
-### Tests
-
-Run `cargo test -p c1-translate --locked` and `cargo clippy -p c1-translate --all-targets --locked -- -D warnings`. The rustc test requires `rustc` and its `wasm32-unknown-unknown` target. It compiles a real no_std loop/call/join fixture at optimization levels 0 and 1 and executes both translations in a small independent native-word test interpreter. Control tests execute recursion, tail calls, loop parameters, branch tables, cleanup and 70-result placement with extended depths. Resource tests verify every atomic variant in inline and extended form, plus bulk/scalar encodings and initializers. Bulk tests run featureless and native images on the real C1 CPU, covering overlap, mixed widths, bounds and origins. Admission tests exercise malformed input, unsupported features, resource amplification, target masks and debug mappings. These are translator tests, not complete CPU fault/atomic-ordering conformance tests.
-
-Indirect-call tests step the actual C1 CPU through duplicate structural signatures, mutable table entries, caller stack preservation, exact-fit frame admission, and bounds/null/signature traps. Admission tests check the dispatch arm budget at and above its limit.
-
-`soft_float` executes both extension and featureless images on the actual CPU and checks independent Rust numeric/bit expectations, signed zeros, subnormals, infinities, signed/payload NaNs, deterministic random bit patterns, adjacent integer-limit encodings, and rounding ties. It checks each active frame against declared peaks. `soft_float_admission` verifies mixed DIV/BULK/FP helper indices and per-site origins, caller prefix preservation, exact-fit and one-slot-short preflight, conversion trap diagnostics, the native code expansion limit, and every remaining unsupported FP form. These tests are not exhaustive proofs over all IEEE encodings.
+The rustc fixture needs `rustc` with the `wasm32-unknown-unknown` target. Tests cover
+validation and publication, structured control, atomic/resource encodings,
+indirect dispatch, expansion budgets and debug mappings. Portable-path tests run
+native and featureless images on the actual C1 CPU, checking results, trap
+diagnostics, frame peaks, admission boundaries, overlap and numeric edge cases.
+These are not exhaustive IEEE proofs or complete CPU fault/ordering conformance
+tests.

@@ -1,28 +1,48 @@
-//! C1 §8.5 format validation. Inputs come from protected provisioning, not guest pointers.
+//! Reset descriptor and boot-information validation against protected provisioning.
+//!
+//! [`validate_descriptor`] checks the reset address before reading a snapshot,
+//! then compares registers and the initial operand slot with [`BootProvision`].
+//! [`validate_header`] checks binding-0 offsets, resource-map coverage and translated
+//! physical backing against [`BootPlacement`]. The map describes resources; it
+//! does not grant access to them. [`Devices::check_boot`] combines both checks and
+//! contains the core on failure, leaving context installation to the trusted adapter.
 
 use super::{CONTROL_BASE, Devices, banks::controller_extent};
 use std::ops::Range;
 
+/// Exclusive end of the physical RAM window; also the size of the device window.
 const RAM_END: u64 = 1 << 40;
+/// Required device-bank alignment and minimum extent, in bytes.
 const PAGE: u64 = 0x10000;
+/// Minimum supported boot-header size in bytes.
 const HEADER_SIZE: u64 = 256;
+/// Minimum resource-map entry size and stride granularity in bytes.
 const ENTRY_SIZE: u64 = 32;
+/// Reset descriptor size and required physical alignment in bytes.
 const DESCRIPTOR_SIZE: u64 = 128;
 
+/// Boot rejection stage, encoded as a fatal containment reason.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum BootError {
+    /// Descriptor address is misaligned, out of RAM or different from provisioning.
     DescriptorAddress = 0x08,
+    /// The trusted reader could not supply the full descriptor snapshot.
     DescriptorRead = 0x09,
+    /// Descriptor state, initial operand slot or boot information failed validation.
     State = 0x0a,
 }
 
 /// Trusted platform description against which the advertised banks are checked.
 #[derive(Clone, Copy, Debug)]
 pub struct BootPlacement {
+    /// Trusted physical base of the interrupt-controller bank.
     pub controller_base: u64,
+    /// Trusted physical base of the timer bank.
     pub timer_base: u64,
+    /// Controller source ID wired to the timer.
     pub timer_source: u32,
+    /// Largest source ID, used to validate the controller's complete extent.
     pub max_source_id: u32,
 }
 
@@ -31,67 +51,104 @@ pub struct BootPlacement {
 /// excludes writable aliases, and drains pre-reset CPU activity before reading boot input.
 #[derive(Clone, Debug)]
 pub struct BootProvision {
+    /// Exact physical reset-descriptor address approved by the provider.
     pub descriptor_address: u64,
+    /// Admitted physical entry instruction address.
     pub pc: u64,
+    /// Admitted physical module-context pointer.
     pub mcp: u64,
+    /// Resident half-open operand-stack byte extent.
     pub operand: Range<u64>,
+    /// Resident half-open call-stack byte extent, with room for a 24-byte frame.
     pub call: Range<u64>,
+    /// Fresh context lifetime identity supplied by the provider.
     pub context: u64,
+    /// Binding-0 byte offset expected in the initial operand slot.
     pub header_offset: u64,
 }
 
+/// Validated initial register state ready for installation by the trusted adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BootEntry {
+    /// Physical entry instruction address, aligned to four bytes.
     pub pc: u64,
+    /// Physical module-context pointer, aligned to 64 bytes.
     pub mcp: u64,
+    /// Operand-stack pointer immediately after the initial header-offset word.
     pub sp: u64,
+    /// Initial frame pointer, equal to the operand-stack base.
     pub fp: u64,
+    /// Inclusive operand-stack base address.
     pub sb: u64,
+    /// Exclusive operand-stack limit address.
     pub sl: u64,
+    /// Empty call-stack pointer, equal to its base.
     pub csp: u64,
+    /// Inclusive call-stack base address.
     pub csb: u64,
+    /// Exclusive call-stack limit address.
     pub csl: u64,
+    /// Validated context lifetime identity.
     pub context: u64,
+    /// Binding-0 byte offset read from the initial operand slot.
     pub header_offset: u64,
 }
 
 /// Map descriptions are informational only, not bank rights or RAM bindings.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ResourceRegion {
+    /// Inclusive physical start address.
     pub base: u64,
+    /// Nonzero region length in bytes.
     pub bytes: u64,
+    /// Encoded kind, usage and cacheability, retaining unknown attribute bits.
     pub attributes: u64,
 }
 
 impl ResourceRegion {
+    /// Low-byte resource classification; unknown kinds confer no boot-storage rights.
     pub fn kind(self) -> u8 {
         self.attributes as u8
     }
+    /// Usage classification from attribute bits 8 through 15.
     pub fn usage(self) -> u8 {
         (self.attributes >> 8) as u8
     }
+    /// Whether attribute bit 16 advertises cacheable storage.
     pub fn cacheable(self) -> bool {
         self.attributes & (1 << 16) != 0
     }
+    /// Accept RAM with ordinary/boot usage or ordinary ROM as boot-information backing.
     fn boot_storage(self) -> bool {
         matches!((self.kind(), self.usage()), (1, 0 | 2) | (2, 0))
     }
 }
 
+/// Borrowed, validated boot information with decoded placement and iterable map entries.
 #[derive(Debug)]
 pub struct BootHeader<'a> {
+    /// Header byte offset within read-only binding 0.
     pub offset: u64,
+    /// Compatible minor format version; the major version has been checked as two.
     pub minor: u32,
+    /// Validated physical interrupt-controller base.
     pub controller_base: u64,
+    /// Validated physical timer-bank base.
     pub timer_base: u64,
+    /// Validated timer interrupt source ID.
     pub timer_source: u32,
+    /// Complete map storage, including extension bytes in each stride.
     map: &'a [u8],
+    /// Validated map-entry spacing in bytes.
     stride: usize,
+    /// Opaque boot payload borrowed from binding 0.
     data: &'a [u8],
+    /// Physical header, map and payload extents after trusted translation.
     backing: [Range<u64>; 3],
 }
 
 impl<'a> BootHeader<'a> {
+    /// Iterate advertised physical regions, skipping any compatible entry extension bytes.
     pub fn regions(&self) -> impl ExactSizeIterator<Item = ResourceRegion> + '_ {
         self.map
             .chunks_exact(self.stride)
@@ -102,10 +159,12 @@ impl<'a> BootHeader<'a> {
             })
     }
 
+    /// Borrow the opaque boot payload without interpreting or copying it.
     pub fn data(&self) -> &'a [u8] {
         self.data
     }
 
+    /// Require gap-free coverage by allowed regions with identical defined attributes.
     fn covers(&self, extent: &Range<u64>, allowed: impl Fn(ResourceRegion) -> bool) -> bool {
         let mut cursor = extent.start;
         let mut attributes = None;
@@ -130,6 +189,7 @@ impl<'a> BootHeader<'a> {
     }
 }
 
+/// Decode a little-endian word whose full extent was checked by the caller.
 fn word(bytes: &[u8], offset: usize) -> u64 {
     u64::from_le_bytes(
         bytes[offset..offset + 8]
@@ -138,14 +198,17 @@ fn word(bytes: &[u8], offset: usize) -> u64 {
     )
 }
 
+/// Form a half-open byte extent, rejecting address overflow.
 fn range(base: u64, len: u64) -> Option<Range<u64>> {
     Some(base..base.checked_add(len)?)
 }
 
+/// Test shared bytes; empty ranges and merely adjacent extents do not overlap.
 fn overlaps(a: &Range<u64>, b: &Range<u64>) -> bool {
     !a.is_empty() && !b.is_empty() && a.start < b.end && b.start < a.end
 }
 
+/// Check every pair of extents for overlap without requiring sorted input.
 fn disjoint(ranges: &[Range<u64>]) -> bool {
     ranges
         .iter()
@@ -153,10 +216,12 @@ fn disjoint(ranges: &[Range<u64>]) -> bool {
         .all(|(i, a)| ranges[..i].iter().all(|b| !overlaps(a, b)))
 }
 
+/// Borrow a complete logical extent only when host indices and slice bounds permit it.
 fn slice<'a>(bytes: &'a [u8], r: &Range<u64>) -> Option<&'a [u8]> {
     bytes.get(usize::try_from(r.start).ok()?..usize::try_from(r.end).ok()?)
 }
 
+/// Require a checked extent to lie wholly in the RAM window or device window.
 fn physical(extent: &Range<u64>) -> bool {
     extent.end <= RAM_END || (extent.start >= CONTROL_BASE && extent.end <= CONTROL_BASE + RAM_END)
 }
@@ -174,6 +239,7 @@ pub fn validate_header(
     parse_header(info, offset, placement, backing).ok_or(BootError::State)
 }
 
+/// Validate format, placement, translated extents and map coverage before exposing views.
 fn parse_header(
     info: &[u8],
     offset: u64,

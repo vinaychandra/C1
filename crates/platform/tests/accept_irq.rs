@@ -1,3 +1,8 @@
+//! Fault acceptance when recovery yields with a live occurrence.
+//!
+//! Follow the handler through retirement of the first worker and acceptance of
+//! the second, with a real interrupt before and after each checked request.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
@@ -5,6 +10,7 @@ use c1_platform::{contexts::*, devices::Devices, machine::*};
 #[path = "support/irq.rs"]
 mod irq;
 
+/// Wraps raw words as `run`, with I64 parameters for passing context IDs.
 fn image(words: &[u32], params: usize) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -20,6 +26,7 @@ fn image(words: &[u32], params: usize) -> Image {
     image
 }
 
+/// The pending fault gets its own occurrence; duplicate acceptance leaves it latched.
 #[test]
 fn delayed_native_accept_survives_two_sided_irq_and_rejects_duplicate() {
     let worker = image(&[0xffffffff], 0);

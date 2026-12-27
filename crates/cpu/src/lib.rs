@@ -1,5 +1,23 @@
-//! Instruction-accurate C1 processor. Public inspection is a development harness,
-//! not a production protected-state interface.
+//! Instruction-accurate execution of admitted native C1 images.
+//!
+//! Start with [`Cpu::new`], call [`Cpu::step`] until [`Cpu::result`] is populated,
+//! and inspect a returned [`Fault`] before deciding whether to retry. A step fetches
+//! one four-byte word, validates its encoding and enabled features, checks operands,
+//! then commits its effects. Ordinary instructions advance the byte PC by four;
+//! calls and branches select a PC, while unfinished bulk operations keep it fixed.
+//!
+//! For example, a scalar store checks its complete byte range, alignment when
+//! atomic, binding rights and every touched page before writing RAM or consuming
+//! operands. An unmapped second page reports cause `0x22` without a partial store.
+//! By contrast, [`PhysicalFailure::after_ram_write`] leaves written bytes in place
+//! and permanently stops that CPU so an unconfirmed write cannot be replayed.
+//!
+//! [`Config`] provisions private stacks and owned memory. Platform integrations use
+//! [`Cpu::with_external_memory`] and [`MemoryAccess`] for authoritative memory,
+//! and [`SharedBindings`] for shared global/table storage. Already-fetched execution
+//! requires the caller to establish fetch authority and immutable image association.
+//! Public inspection is a development harness, not a protected guest interface;
+//! image admission, scheduling and management services belong outside this crate.
 use c1_isa::{Fault, Image};
 mod bulk;
 #[cfg(test)]
@@ -14,7 +32,9 @@ pub use resources::{SharedBindings, TableBackingPlan};
 /// Trusted platform data port. Implementations check the complete access before
 /// committing effects and return architectural diagnostics at the supplied PC.
 pub trait MemoryAccess {
-    /// Protected continuation belongs to this CPU, never to operand memory.
+    /// Advance an alias-aware copy and return `(bytes_advanced, complete)`.
+    /// Protected continuation belongs to this CPU, never to operand memory;
+    /// zero progress may retain private staging state without moving guest operands.
     fn bulk_copy(
         &mut self,
         request: BulkCopyRequest,
@@ -27,7 +47,9 @@ pub trait MemoryAccess {
             info1: 0,
         })
     }
+    /// Release a discarded CPU's opaque copy state; the default owns no resources.
     fn abandon_bulk(&mut self, _state: Box<dyn std::any::Any + Send>) {}
+    /// Check and commit one scalar or atomic transfer, returning the loaded or old value.
     fn access(&mut self, request: MemoryRequest) -> Result<u64, Fault>;
     /// Commit a page-contained native bulk quantum, or reject without effects.
     fn bulk_write(
@@ -49,51 +71,88 @@ pub trait MemoryAccess {
         None
     }
 }
+/// Remaining logical copy range passed to an alias-aware platform data port.
 #[derive(Clone, Copy, Debug)]
 pub struct BulkCopyRequest {
+    /// Native byte PC to report if the quantum faults.
     pub pc: u64,
+    /// Destination memory binding index.
     pub dst: usize,
+    /// Source memory binding index.
     pub src: usize,
+    /// First remaining destination byte offset.
     pub destination: u64,
+    /// First remaining source byte offset.
     pub source: u64,
+    /// Number of bytes still requested.
     pub len: u64,
 }
+/// Scalar or atomic transfer whose effects the port must validate before commit.
 #[derive(Clone, Copy, Debug)]
 pub struct MemoryRequest {
+    /// Native byte PC associated with diagnostics.
     pub pc: u64,
+    /// Instance memory binding index, not a physical address.
     pub index: usize,
+    /// Stack address already narrowed for a memory32 binding.
     pub address: u64,
+    /// Unsigned instruction offset, still requiring checked addition.
     pub offset: u64,
+    /// Transfer width in bytes.
     pub width: usize,
+    /// Low-order bits to store, or `None` for a load or read-modify-write.
     pub store: Option<u64>,
+    /// Require natural alignment and atomic transfer semantics.
     pub atomic: bool,
+    /// Optional operation on the old value, distinct from a plain store.
     pub rmw: Option<MemoryRmw>,
 }
+/// Atomic update applied at the request width; the access returns the old value.
 #[derive(Clone, Copy, Debug)]
 pub enum MemoryRmw {
+    /// Add the operand with width-limited wrapping.
     Add(u64),
+    /// Subtract the operand with width-limited wrapping.
     Sub(u64),
+    /// Keep bits present in both the old value and operand.
     And(u64),
+    /// Set bits present in either the old value or operand.
     Or(u64),
+    /// Toggle bits selected by the operand.
     Xor(u64),
+    /// Replace the old value unconditionally.
     Exchange(u64),
-    CompareExchange { expected: u64, replacement: u64 },
+    /// Replace only when the width-masked comparison succeeds.
+    CompareExchange {
+        /// Value compared with the old bits at the transfer width.
+        expected: u64,
+        /// New bits used on a successful comparison.
+        replacement: u64,
+    },
 }
 
 /// Trusted harness provisioning, never a guest-accessible bound setter.
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// Enabled ISA feature bits; the image's required bits must be a subset.
     pub features: u64,
+    /// Resident operand-stack capacity in bytes, aligned to eight.
     pub operand_bytes: usize,
+    /// Resident private control-stack capacity in bytes, aligned to eight.
     pub control_bytes: usize,
     /// Local function indices for the instance's protected binding table.
     pub bindings: Vec<usize>,
+    /// Optional per-binding restrictions for owned linear memory.
     pub memory_policy: Vec<MemoryPolicy>,
+    /// Indirect global binding byte offsets mapped to defining value byte offsets.
     pub global_bindings: std::collections::BTreeMap<u64, u64>,
+    /// Backed entry counts beyond each table's initially visible size.
     pub table_capacities: Vec<usize>,
+    /// Admit sealed table initialization/publication paths, not arbitrary guest growth.
     pub trusted_table_growth: bool,
 }
 impl Default for Config {
+    /// Enable default ISA features with 1 MiB of operands and 24 KiB of control backing.
     fn default() -> Self {
         Self {
             features: c1_isa::DEFAULT_FEATURES,
@@ -107,18 +166,29 @@ impl Default for Config {
         }
     }
 }
+/// Host-supplied access state for one 64 KiB owned-memory page.
 #[derive(Clone, Debug)]
 pub enum PageState {
-    Accessible { rights: u8 },
+    /// Backing exists, subject to the page's read/write mask.
+    Accessible {
+        /// Bit zero permits reads; bit one permits writes.
+        rights: u8,
+    },
+    /// Missing mapping, reported as a page fault rather than a bounds failure.
     Unmapped,
+    /// Revoked backing, reported separately from an unmapped page.
     Revoked,
 }
+/// Binding-wide rights and sparse page overrides for owned RAM.
 #[derive(Clone, Debug)]
 pub struct MemoryPolicy {
+    /// Bit zero permits reads; bit one permits writes across the binding.
     pub rights: u8,
+    /// Overrides indexed by 64 KiB page number; absent entries remain accessible.
     pub pages: std::collections::BTreeMap<u64, PageState>,
 }
 impl Default for MemoryPolicy {
+    /// Allow reads and writes with no page-specific restrictions.
     fn default() -> Self {
         Self {
             rights: 3,
@@ -126,29 +196,54 @@ impl Default for MemoryPolicy {
         }
     }
 }
+/// One native execution context borrowing an admitted, immutable image.
+/// Public mutable fields are trusted lab inspection state, not a guest ABI.
 pub struct Cpu<'a> {
+    /// One pending host-injected transfer failure, consumed at its matching boundary.
     physical_failure: std::cell::Cell<Option<PhysicalFailure>>,
+    /// Sticky failure after an issued RAM write whose completion is unconfirmed.
     physical_stop: Option<Fault>,
+    /// Port-owned copy progress inaccessible to guest operand memory.
     bulk_continuation: Option<Box<dyn std::any::Any + Send>>,
+    /// Authoritative shared global/table bindings when attached.
     shared: Option<SharedBindings>,
+    /// Route memory operations through the trusted port rather than local bytes.
     external_memory: bool,
+    /// Trusted provisioning and binding policy for this instance.
     config: Config,
+    /// Sealed code, records and layouts borrowed for the context's lifetime.
     image: &'a Image,
+    /// Private return records: byte PC, slot FP and caller function index.
     frames: Vec<(u64, usize, usize)>,
+    /// Published operand capacity in eight-byte slots.
     operand_limit: usize,
+    /// Published control capacity in bytes; each ordinary call needs 24.
     control_limit: usize,
+    /// Owned table backing, including entries not yet visible through SIZE.
     tables: Vec<Vec<u64>>,
+    /// Published entry counts for the owned tables.
     table_sizes: Vec<usize>,
+    /// Data segments whose effective length is zero for this instance.
     dropped_data: std::collections::BTreeSet<usize>,
+    /// Export and arguments deferred until the optional start function returns.
     pending_export: Option<(usize, Vec<u64>)>,
+    /// Exact function and optional binding pair approved by tail preflight.
     tail_target: Option<(usize, Option<(u64, u64)>)>,
+    /// Current native byte address, normally aligned to four.
     pub pc: u64,
+    /// Operand/local slots, each holding 64 raw bits.
     pub stack: Vec<u64>,
+    /// Current frame base measured in operand slots, not bytes.
     pub fp: usize,
+    /// Expected private call depth, checked against backing on return.
     pub depth: usize,
+    /// Current function's index in the image.
     pub function: usize,
+    /// Owned global words; shared bindings supersede these for native accesses.
     pub globals: Vec<u64>,
+    /// Dense owned linear-memory bytes; empty for external-memory contexts.
     pub memories: Vec<Vec<u8>>,
+    /// Root-return values; a completed CPU performs no further instructions.
     pub result: Option<Vec<u64>>,
 }
 impl<'a> Cpu<'a> {
@@ -181,9 +276,11 @@ impl<'a> Cpu<'a> {
             memory.abandon_bulk(state);
         }
     }
+    /// Instantiate owned resources with default limits, scheduling start before the export.
     pub fn new(image: &'a Image, export: &str, args: &[u64]) -> Result<Self, String> {
         Self::with_config(image, export, args, Config::default())
     }
+    /// Instantiate owned resources after checking features, bindings and entry capacity.
     pub fn with_config(
         image: &'a Image,
         export: &str,
@@ -208,6 +305,7 @@ impl<'a> Cpu<'a> {
         }
         Self::construct(image, export, args, config, true)
     }
+    /// Build resource backing and preflight both start and export without executing code.
     fn construct(
         image: &'a Image,
         export: &str,
@@ -328,6 +426,7 @@ impl<'a> Cpu<'a> {
         }
         Ok(cpu)
     }
+    /// Attach the current instruction's byte PC to architectural diagnostics.
     fn fault(&self, cause: u16, info0: u64, info1: u64) -> Fault {
         Fault {
             pc: self.pc,
@@ -336,6 +435,7 @@ impl<'a> Cpu<'a> {
             info1,
         }
     }
+    /// Reject operand underflow without reading below the current frame base.
     fn need(&self, n: usize) -> Result<(), Fault> {
         if self.stack.len().saturating_sub(self.fp) < n {
             Err(self.fault(0x31, 0, 0))
@@ -343,6 +443,8 @@ impl<'a> Cpu<'a> {
             Ok(())
         }
     }
+    /// Read a PC-relative eight-byte operand after checking the whole record extent.
+    /// `extra` selects a word within a multiword record; physical addresses stay suppressed.
     fn record(&self, w: u32, extra: u64) -> Result<u64, Fault> {
         let a = (self.pc & !7) as i128 + (((w << 8) as i32 >> 8) as i128) * 8 + extra as i128;
         let words = if matches!(w >> 24, 0x2e | 0x60..=0x76 | 0xbf) {
@@ -361,6 +463,7 @@ impl<'a> Cpu<'a> {
             .copied()
             .ok_or_else(|| self.fault(0x60, 0, 1 | 3 << 3 | 1 << 6 | 0x12 << 8 | 1 << 16))
     }
+    /// Copy an overlap-safe slot range using distances below the stack top.
     fn move_slots(&mut self, d: usize, s: usize, n: usize) -> Result<(), Fault> {
         self.need(d.max(s))?;
         if n > d || n > s {
@@ -370,6 +473,7 @@ impl<'a> Cpu<'a> {
         self.stack.copy_within(len - s..len - s + n, len - d);
         Ok(())
     }
+    /// Resolve a non-null handle/instance pair through protected local bindings.
     fn stack_target(&self) -> Result<usize, Fault> {
         self.need(2)?;
         let n = self.stack.len();
@@ -383,6 +487,8 @@ impl<'a> Cpu<'a> {
             .copied()
             .ok_or_else(|| self.fault(0x41, 0, 0))
     }
+    /// Report operand and control byte deficits together before changing call state.
+    /// Tail checks reuse the frame and therefore require no additional control record.
     fn preflight(&self, target: usize, base: usize, ordinary: bool) -> Result<(), Fault> {
         let f = self
             .image
@@ -403,6 +509,8 @@ impl<'a> Cpu<'a> {
             Ok(())
         }
     }
+    /// Fetch and execute one native word or one progressive bulk quantum.
+    /// Completed contexts are idle; an unconfirmed physical write remains a sticky fault.
     pub fn step(&mut self) -> Result<(), Fault> {
         if let Some(fault) = &self.physical_stop {
             return Err(fault.clone());
@@ -435,6 +543,8 @@ impl<'a> Cpu<'a> {
     ) -> Result<(), Fault> {
         self.step_word_inner(w, Some(memory))
     }
+    /// Validate before operand access, dispatch execution, then advance a fallthrough PC.
+    /// Transfers and unfinished bulk operations manage their PC without fallthrough.
     fn step_word_inner(
         &mut self,
         w: u32,

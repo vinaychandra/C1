@@ -1,3 +1,6 @@
+//! Recovery from native stack exhaustion. A valid backing plan extends the
+//! stacks, but only resolving an accepted overflow makes the failed call retryable.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
@@ -5,6 +8,7 @@ use c1_platform::{contexts::*, devices::Devices, machine::*};
 #[path = "support/irq.rs"]
 mod irq;
 
+/// Builds a native `run` entry with a specified peak in additional operand slots.
 fn image(words: &[u32], peak: u32) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -18,6 +22,7 @@ fn image(words: &[u32], peak: u32) -> Image {
     image
 }
 
+/// Installs the handler as the worker domain's fault recovery destination.
 fn fixture<'a>(
     worker: &'a Image,
     handler: &'a Image,
@@ -27,6 +32,7 @@ fn fixture<'a>(
     fixture_role(worker, handler, limits, invalid_handle, Role::Recovery)
 }
 
+/// Boots with 16 operand bytes and 24 control bytes, passing the handler a real or corrupted extension handle.
 fn fixture_role<'a>(
     worker: &'a Image,
     handler: &'a Image,
@@ -85,6 +91,7 @@ fn fixture_role<'a>(
     machine.contexts.bootstrap(0, w).unwrap();
     (machine, w, h)
 }
+/// Builds a call that leaves `42` on the worker stack when callee entry cannot reserve its peak.
 fn overflow_worker() -> Image {
     let mut worker = image(&[0x0400002a, 0x18000001, 0x16000001, 0x16000001], 1);
     worker.functions.push(Function {
@@ -98,6 +105,7 @@ fn overflow_worker() -> Image {
     });
     worker
 }
+/// A too-small plan or corrupted handle leaves the original stack limits and cannot authorize retry.
 #[test]
 fn insufficient_or_unauthenticated_backing_never_authorizes_retry() {
     for (limits, forged) in [((32, 48), false), ((40, 48), true)] {
@@ -123,6 +131,7 @@ fn insufficient_or_unauthenticated_backing_never_authorizes_retry() {
     }
 }
 
+/// A deliberate trap with the overflow cause is not an authenticated entry failure, even with a valid plan.
 #[test]
 fn forged_trap_cannot_be_extended_or_retried() {
     let worker = image(&[0x04000018, 0x04000000, 0x1f000030], 2);
@@ -146,6 +155,7 @@ fn forged_trap_cannot_be_extended_or_retried() {
     assert_eq!(m.cpu(w).unwrap().stack, [24, 0]);
 }
 
+/// An undersupplied extension faults at issue without changing either the handler's operands or the worker's limits.
 #[test]
 fn preissue_underflow_does_not_install_backing_or_consume_operands() {
     let worker = overflow_worker();
@@ -167,6 +177,7 @@ fn preissue_underflow_does_not_install_backing_or_consume_operands() {
     assert_eq!(m.cpu(w).unwrap().stack_limits(), (16, 24));
 }
 
+/// One successful extension and resolution leave both the old plan and the old occurrence unusable.
 #[test]
 fn resolved_occurrence_and_consumed_plan_are_not_reusable() {
     let worker = overflow_worker();
@@ -194,6 +205,7 @@ fn resolved_occurrence_and_consumed_plan_are_not_reusable() {
     assert_eq!(m.cpu(w).unwrap().stack, [42]);
 }
 
+/// Running extension code as an ordinary worker supplies no accepted occurrence and cannot alter the target.
 #[test]
 fn no_accepted_event_refuses_without_changing_worker() {
     let worker = overflow_worker();
@@ -211,6 +223,7 @@ fn no_accepted_event_refuses_without_changing_worker() {
     assert_eq!(m.cpu(w).unwrap().pc, 0);
 }
 
+/// Neither byte limit can shrink, break slot alignment or exceed the host budget during plan creation.
 #[test]
 fn plans_reject_shrink_misalignment_and_host_budget_overflow() {
     let worker = overflow_worker();
@@ -229,12 +242,14 @@ fn plans_reject_shrink_misalignment_and_host_budget_overflow() {
     }
 }
 
+/// Gives recovery code two 64-bit arguments for the extension handle and target worker.
 fn recovery(words: &[u32]) -> Image {
     let mut handler = image(words, 16);
     handler.functions[0].sig.params = vec![Ty::I64; 2];
     handler
 }
 
+/// An IRQ-bracketed extension preserves the outer call; only resolution lets the retried inner call return `42`.
 #[test]
 fn accepted_entry_overflow_extends_then_native_resolve_retries_preserved_call() {
     let mut worker = image(

@@ -1,3 +1,6 @@
+//! Native profile checks for decoding, operand records and optional arithmetic.
+//! Raw words isolate fault precedence; translated fixtures compare baseline helpers with extension instructions.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{BULK, DIV, FP, Function, Image, Memory};
 use c1_translate::translate_with_features;
@@ -5,6 +8,7 @@ use serde_json::{Value, json};
 use std::io::Write;
 use std::process::{Command, Stdio};
 
+/// Starts the named export with an explicit CPU feature mask and otherwise default limits.
 fn cpu<'a>(image: &'a Image, features: u64, entry: &str, args: &[u64]) -> Cpu<'a> {
     Cpu::with_config(
         image,
@@ -18,6 +22,7 @@ fn cpu<'a>(image: &'a Image, features: u64, entry: &str, args: &[u64]) -> Cpu<'a
     .unwrap()
 }
 
+/// Wraps hand-encoded words in a single exported function so tests can bypass the translator.
 fn raw(words: Vec<u32>) -> Image {
     Image {
         words,
@@ -30,6 +35,7 @@ fn raw(words: Vec<u32>) -> Image {
     }
 }
 
+/// Makes the disabled `FILL.X` fault before its missing record is read, with stack and memory untouched in both cases.
 #[test]
 fn d1_optional_primary_precedes_record_read_and_preserves_inputs() {
     // Three actual operands precede FILL.X at PC 12. P24=2 targets byte 24.
@@ -71,6 +77,7 @@ fn d1_optional_primary_precedes_record_read_and_preserves_inputs() {
     assert_eq!(&c.memories[0][3..8], &[0, 0xa5, 0xa5, 0xa5, 0]);
 }
 
+/// Checks a translated wide-offset load and uses nonzero record padding to test the disassembler's illegal annotation.
 #[test]
 fn d2_producer_emits_zero_padding_and_disassembler_flags_corruption() {
     let bytes = wat::parse_str(
@@ -107,6 +114,7 @@ fn d2_producer_emits_zero_padding_and_disassembler_flags_corruption() {
     assert!(c1_isa::disassemble(word, pc, &image.records).ends_with("; illegal"));
 }
 
+/// Checks that a reserved variant and a negative record target report illegal words without consuming the operand.
 #[test]
 fn d2_illegal_variant_and_nonrepresentable_p24_target_are_not_record_faults() {
     // The index is invalid too; the unsupported variant must win over it.
@@ -133,6 +141,7 @@ fn d2_illegal_variant_and_nonrepresentable_p24_target_are_not_record_faults() {
     assert_eq!((c.pc, c.stack.as_slice()), (4, &[7][..]));
 }
 
+/// Separates supported `CPU.INFO` queries from zero-valued unknown queries and rejection of the old trap encoding.
 #[test]
 fn d2_cpu_info_unknown_queries_return_zero_and_retired_trap_is_illegal() {
     const INFO: u32 = 0xe014_0000;
@@ -154,6 +163,7 @@ fn d2_cpu_info_unknown_queries_return_zero_and_retired_trap_is_illegal() {
     }
 }
 
+/// Sends raw integer bit patterns to the independent Wasm oracle as decimal strings.
 fn node(wasm_hex: &str, entry: &str, ty: &str, args: &[u64]) -> Value {
     let mut child = Command::new("node")
         .env_remove("NODE_OPTIONS")
@@ -182,6 +192,7 @@ fn node(wasm_hex: &str, entry: &str, ty: &str, args: &[u64]) -> Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// Returns one result or fault cause and checks that execution took the intended helper or extension path.
 fn replay(image: &Image, features: u64, entry: &str, args: &[u64]) -> Result<u64, u16> {
     let mut c = cpu(image, features, entry, args);
     let mut saw_helper = false;
@@ -222,6 +233,7 @@ fn replay(image: &Image, features: u64, entry: &str, args: &[u64]) -> Result<u64
     panic!("{entry} did not terminate in profile {features:#x}");
 }
 
+/// Checks both C1 profiles and Node against exact bits or trap causes for hand-picked integer and float edge cases.
 #[test]
 fn d3_numeric_helpers_and_native_instructions_agree_with_node() {
     for (width, sign, maximum, infinity, payload, quiet_payload) in [

@@ -1,3 +1,7 @@
+//! Native execution over authoritative mapped memory. Tests compare CPU results
+//! with backing bytes and fault diagnostics, including accesses that cross a page
+//! boundary or use a mapping changed after admission.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Memory};
 use c1_platform::{
@@ -7,6 +11,7 @@ use c1_platform::{
     ownership::{AddressWidth, Rights, Width},
 };
 
+/// Builds a native entry with one declared memory page and no data initialization.
 fn image(words: &[u32]) -> Image {
     let mut i = Image {
         words: words.to_vec(),
@@ -24,6 +29,7 @@ fn image(words: &[u32]) -> Image {
     i
 }
 
+/// Neither fetching nor supplying a load word can access memory on an external CPU without its port.
 #[test]
 fn external_cpu_requires_an_authoritative_port() {
     let mut code = image(&[0x40000000]);
@@ -42,6 +48,7 @@ fn external_cpu_requires_an_authoritative_port() {
     }
 }
 
+/// Admission checks binding count, domain, width, initialization policy and maximum extent.
 #[test]
 fn admission_rejects_foreign_width_count_initialization_and_future_extent() {
     let good = image(&[0x01000000]);
@@ -111,6 +118,7 @@ fn admission_rejects_foreign_width_count_initialization_and_future_extent() {
     );
 }
 
+/// Bounds, alignment and rights faults precede page faults; a split store never leaves a partial write.
 #[test]
 fn mapped_fault_priority_and_split_store_are_precise() {
     // bounds > alignment > binding rights > ascending page checks.
@@ -204,6 +212,7 @@ fn mapped_fault_priority_and_split_store_are_precise() {
     }
 }
 
+/// Surrender preserves logical size but leaves a hole; reacquisition returns zeros instead of the old bytes.
 #[test]
 fn surrendered_hole_is_not_revocation_and_reacquired_page_is_zero() {
     for reacquire in [false, true] {
@@ -255,6 +264,7 @@ fn surrendered_hole_is_not_revocation_and_reacquired_page_is_zero() {
     }
 }
 
+/// Native size reads the owner's new page count and the empty window's capacity, not a private RAM length.
 #[test]
 fn mapped_size_tracks_owned_growth_and_empty_window_capacity() {
     let mut code = image(&[0x2b000000, 0x2b000000, 0x3b000001]);
@@ -296,6 +306,7 @@ fn mapped_size_tracks_owned_growth_and_empty_window_capacity() {
     assert!(m.cpu(w).unwrap().memories.is_empty());
 }
 
+/// An unsupported request reports the illegal word without changing operands or authoritative backing.
 #[test]
 fn unsupported_mapped_paths_do_not_fall_back_to_local_ram() {
     let opcode = 0xe0300045;
@@ -337,7 +348,7 @@ fn unsupported_mapped_paths_do_not_fall_back_to_local_ram() {
     );
 }
 
-// A real single-word native context, used for encoding and arithmetic edges.
+/// Boots a single-word context and binds each local memory index to one observable backing page.
 fn one_word<'a>(
     code: &'a Image,
     args: &[u64],
@@ -380,6 +391,7 @@ fn one_word<'a>(
     (m, w, actor, binding)
 }
 
+/// Compact and extended forms truncate the i32 address, then apply the offset and exact scalar width.
 #[test]
 fn scalar_shapes_use_native_decode_and_extension_on_mapped_bytes() {
     let widths = [
@@ -427,6 +439,7 @@ fn scalar_shapes_use_native_decode_and_extension_on_mapped_bytes() {
     }
 }
 
+/// Each extended atomic touches only its encoded byte width and returns the original value when required.
 #[test]
 fn extended_atomics_preserve_old_values_and_narrow_writes() {
     for variant in 0..63u64 {
@@ -470,6 +483,7 @@ fn extended_atomics_preserve_old_values_and_narrow_writes() {
     }
 }
 
+/// Address addition and end overflow report distinct diagnostics, and a missing record faults before stack access.
 #[test]
 fn wide_overflow_and_record_failures_preserve_preinstruction_state() {
     for (address, offset, cause, info0, info1) in [
@@ -509,6 +523,7 @@ fn wide_overflow_and_record_failures_preserve_preinstruction_state() {
     assert_eq!(m.cpu(w).unwrap().pc, 0);
 }
 
+/// The reader and trusted backing inspection see the same native write, with no private RAM in either CPU.
 #[test]
 fn native_store_and_load_use_one_authoritative_backing() {
     let writer = image(&[0x04000000, 0x0400002a, 0x4e000000, 0xe0310000]);
@@ -563,6 +578,7 @@ fn native_store_and_load_use_one_authoritative_backing() {
     assert!(m.cpu(b).unwrap().memories.is_empty());
 }
 
+/// The borrower sees the atomic update through a late-published alias, then faults on the next load after revocation.
 #[test]
 fn native_atomic_alias_then_revocation_on_next_load() {
     let writer = image(&[0x04000000, 0x04000007, 0x90000000, 0xe0310000]);

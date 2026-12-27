@@ -1,5 +1,9 @@
+//! Indirect calls from the Wasm table index through native dispatch and back to the caller.
+//! Node checks portable outcomes; native fault records distinguish failures the oracle may merge.
+
 use c1_lab::{Debugger, Mode, Program, instruction_help, verify};
 
+/// Checks that help identifies the stack index and explains both null and signature checks.
 #[test]
 fn indirect_reference_explains_the_index_and_checks() {
     let help = instruction_help::explain(false, "call_indirect table=0 type=0").unwrap();
@@ -7,6 +11,7 @@ fn indirect_reference_explains_the_index_and_checks() {
     assert!(help.note.contains("null") && help.note.contains("signature"));
 }
 
+/// Steps over table dispatch and the callee in one Wasm step, then checks the final result against Node.
 #[test]
 fn indirect_dispatch_uses_one_wasm_boundary_and_agrees_with_node() {
     let p = Program::load(
@@ -35,6 +40,7 @@ fn indirect_dispatch_uses_one_wasm_boundary_and_agrees_with_node() {
     assert_eq!(d.advance(Mode::Run, &[]).unwrap()["results"][0], "13");
 }
 
+/// Checks that native step-out stops inside the dispatch lowering while mapped modes reach the next Wasm op.
 #[test]
 fn wasm_out_finishes_the_dispatch_but_native_out_stops_at_the_return_pc() {
     let p = Program::load(
@@ -65,6 +71,7 @@ fn wasm_out_finishes_the_dispatch_but_native_out_stops_at_the_return_pc() {
     }
 }
 
+/// Checks distinct native causes and index payloads without requiring Node to distinguish null and bad signatures.
 #[test]
 fn indirect_traps_are_distinct_even_if_node_combines_them() {
     for (index, cause) in [(2, 0x41), (3, 0x42), (4, 0x40)] {

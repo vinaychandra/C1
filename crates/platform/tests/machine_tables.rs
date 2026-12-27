@@ -1,9 +1,13 @@
+//! Native table backing and growth. Reserving capacity does not extend the
+//! readable table; only the grower can initialize and publish the hidden suffix.
+
 use c1_cpu::{Config, SharedBindings};
 use c1_isa::{Function, Image, Table, Ty};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
 #[path = "support/irq.rs"]
 mod irq;
 
+/// Builds a native entry over a two-element table with a recognizable prefix and room to grow.
 fn image(words: &[u32], params: usize) -> Image {
     let mut i = Image {
         words: words.to_vec(),
@@ -24,6 +28,7 @@ fn image(words: &[u32], params: usize) -> Image {
     i
 }
 
+/// Releasing the exited grower leaves size unchanged and lets a contender acquire the growth lease.
 #[test]
 fn releasing_an_exited_grower_frees_the_lease_without_publishing_its_suffix() {
     let exiting = image(&[0xe0310001], 0);
@@ -77,6 +82,7 @@ fn releasing_an_exited_grower_frees_the_lease_without_publishing_its_suffix() {
     assert!(m.begin_table_growth(next, 0, 1).is_ok());
 }
 
+/// A second request against old capacity refuses whether it reuses the first plan or presents a separate one.
 #[test]
 fn native_backing_refuses_stale_capacity_and_consumed_plan() {
     for replay in [false, true] {
@@ -136,6 +142,7 @@ fn native_backing_refuses_stale_capacity_and_consumed_plan() {
     }
 }
 
+/// Refusal advances the PC but, for live tables, leaves the prefix and reserved capacity unchanged.
 #[test]
 fn native_backing_refuses_revoked_authority_stale_descriptor_and_wrong_operands() {
     for case in [
@@ -227,6 +234,7 @@ fn native_backing_refuses_revoked_authority_stale_descriptor_and_wrong_operands(
     }
 }
 
+/// A native read beyond the visible prefix faults at the original index even after backing commits.
 #[test]
 fn native_get_cannot_read_unpublished_backing() {
     let grow = image(&[], 0);
@@ -277,6 +285,7 @@ fn native_get_cannot_read_unpublished_backing() {
     assert_eq!(m.cpu(r).unwrap().stack, [0, 2]);
 }
 
+/// After IRQ-bracketed reservation the reader still sees the old size; publication reveals only the initialized suffix.
 #[test]
 fn native_backing_retains_prefix_and_hides_suffix_until_grower_publication() {
     let grow = image(

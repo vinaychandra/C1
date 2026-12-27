@@ -1,6 +1,9 @@
+//! C1 encodings and image descriptors for Wasm memories, globals, tables, and atomics.
+
 use c1_isa::{BULK, Image};
 use c1_translate::translate;
 
+/// Use the same operation-and-width variant for compact atomics and extended offset records.
 #[test]
 fn every_atomic_operation_and_shape_has_c1_variant_order() {
     for (operation, name) in [
@@ -58,6 +61,8 @@ fn every_atomic_operation_and_shape_has_c1_variant_order() {
         }
     }
 }
+
+/// Translate WAT and validate every emitted word against the image's declared features.
 fn image(source: &str) -> Image {
     let image = translate(&wat::parse_str(source).unwrap()).unwrap();
     assert!(
@@ -68,6 +73,8 @@ fn image(source: &str) -> Image {
     );
     image
 }
+
+/// Put active data in the memory initializer and preserve offsets beyond 32 bits in records.
 #[test]
 fn globals_active_data_and_memory_encoding() {
     let i = image(
@@ -88,6 +95,8 @@ fn globals_active_data_and_memory_encoding() {
     assert!(i.words.iter().any(|w| w >> 24 == 0x61));
     assert!(i.records.values().any(|v| *v == 4294967296));
 }
+
+/// Keep passive segment bytes for native init and emit the expected bulk, atomic, and fence words.
 #[test]
 fn bulk_and_atomic_variants() {
     let i = image(
@@ -106,6 +115,8 @@ fn bulk_and_atomic_variants() {
     }
     assert_eq!(i.data_segments, [b"abc".to_vec()]);
 }
+
+/// Preserve the start index and biased function reference, and lower zero growth to a size query.
 #[test]
 fn tables_start_and_growth_fallback() {
     let i = image(

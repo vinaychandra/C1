@@ -1,5 +1,9 @@
+//! Cross-checks native execution against Node's independent Wasm engine through [`c1_lab::verify`].
+//! A deliberately altered native word shows that the comparison can reject a run.
+
 use c1_lab::{Program, verify};
 
+/// Checks that `verify` matches a normal result and distinguishes arithmetic, memory and explicit traps.
 #[test]
 fn reference_compares_native_results_and_trap_classes() {
     let mut failures = Vec::new();
@@ -23,6 +27,7 @@ fn reference_compares_native_results_and_trap_classes() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+/// Checks that 32- and 64-bit division and remainder agree with Node with or without `DIV`.
 #[test]
 fn node_agrees_with_both_division_paths() {
     for (width, op, a, b) in [
@@ -52,6 +57,7 @@ fn node_agrees_with_both_division_paths() {
     }
 }
 
+/// Changes only the C1 image so that an incorrect result must produce a mismatch.
 #[test]
 fn a_wrong_native_constant_is_detected() {
     let mut p = Program::load(

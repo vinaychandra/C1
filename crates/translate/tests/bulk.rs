@@ -1,7 +1,12 @@
+//! Native BULK and private-memory scalar lowering for Wasm fill and copy.
+//!
+//! Range faults precede writes, but a later page fault can leave an already committed prefix.
+
 use c1_cpu::{Config, Cpu, MemoryPolicy, PageState};
 use c1_isa::{BULK, Fault, Image, validate_word};
 use c1_translate::{translate, translate_with_features};
 
+/// Compile WAT and require both an exact feature manifest and valid words for that profile.
 fn image(source: &str, features: u64) -> Image {
     let wasm = wat::parse_str(source).unwrap();
     let image = if features == BULK {
@@ -15,6 +20,7 @@ fn image(source: &str, features: u64) -> Image {
     image
 }
 
+/// Step to completion or the first fault, with a budget to catch a stuck scalar loop.
 fn run(cpu: &mut Cpu<'_>) -> Result<(), Fault> {
     for _ in 0..30_000 {
         cpu.step()?;
@@ -25,6 +31,7 @@ fn run(cpu: &mut Cpu<'_>) -> Result<(), Fault> {
     panic!("bulk operation did not finish");
 }
 
+/// Instantiate `run` with owned memory and exactly the extensions declared by the image.
 fn cpu<'a>(image: &'a Image, args: &[u64]) -> Cpu<'a> {
     Cpu::with_config(
         image,
@@ -38,6 +45,7 @@ fn cpu<'a>(image: &'a Image, args: &[u64]) -> Cpu<'a> {
     .unwrap()
 }
 
+/// Prevent an image lowered for private backing from starting with external memory.
 #[test]
 fn software_bulk_rejects_external_memory_before_execution() {
     let source = r#"(module (memory 1) (func (export "run")
@@ -46,6 +54,7 @@ fn software_bulk_rejects_external_memory_before_execution() {
     assert!(Cpu::with_external_memory(&program, "run", &[], Config::default()).is_err());
 }
 
+/// Repeat only the low byte across a page boundary, preserving guards and a live stack value.
 #[test]
 fn fill_executes_on_a_featureless_cpu_and_leaves_the_caller_prefix_intact() {
     let source = r#"(module (memory 2)
@@ -62,6 +71,7 @@ fn fill_executes_on_a_featureless_cpu_and_leaves_the_caller_prefix_intact() {
     }
 }
 
+/// Copy as if reading the original bytes whether the destination leads, trails, or equals the source.
 #[test]
 fn copy_preserves_original_bytes_for_both_overlap_directions_and_identical_ranges() {
     let source = r#"(module (memory 2) (data (i32.const 65530) "abcdefghij")
@@ -81,6 +91,7 @@ fn copy_preserves_original_bytes_for_both_overlap_directions_and_identical_range
     }
 }
 
+/// Report copy source bounds before destination bounds and leave all memory unchanged on failure.
 #[test]
 fn bounds_faults_name_the_first_invalid_range_without_writing_a_prefix() {
     let copy = r#"(module (memory $dst 1) (memory $src 1)
@@ -127,6 +138,7 @@ fn bounds_faults_name_the_first_invalid_range_without_writing_a_prefix() {
     }
 }
 
+/// Accept empty ranges at the endpoint, but reject past-end offsets and nonempty protected ranges.
 #[test]
 fn empty_ranges_allow_the_endpoint_without_access_even_with_no_permissions() {
     for features in [0, BULK] {
@@ -169,6 +181,7 @@ fn empty_ranges_allow_the_endpoint_without_access_even_with_no_permissions() {
     }
 }
 
+/// Select the correct memory banks and ignore dirty high bits only on `i32` operands.
 #[test]
 fn copy_handles_distinct_memory32_and_memory64_bindings_in_all_width_combinations() {
     for features in [0, BULK] {
@@ -201,6 +214,7 @@ fn copy_handles_distinct_memory32_and_memory64_bindings_in_all_width_combination
     }
 }
 
+/// Preserve 64-bit fault offsets and flag inclusive-end overflow separately from ordinary bounds failures.
 #[test]
 fn memory64_preflight_detects_wrapping_ends_and_does_not_truncate_addresses() {
     let source = r#"(module (memory 0) (memory $wide i64 1)
@@ -230,6 +244,7 @@ fn memory64_preflight_detects_wrapping_ends_and_does_not_truncate_addresses() {
     }
 }
 
+/// Keep even repeated fills distinct in the source map while running every helper within its declared frame.
 #[test]
 fn bulk_and_division_helpers_keep_distinct_origins_and_fit_declared_frames() {
     let source = r#"(module (memory 1)
@@ -292,6 +307,7 @@ fn bulk_and_division_helpers_keep_distinct_origins_and_fit_declared_frames() {
     assert!(sites.windows(2).all(|pair| pair[0].0 < pair[1].0));
 }
 
+/// Preserve the first page's store and reproduce the second page's fault at the same PC and stack.
 #[test]
 fn a_later_page_fault_preserves_committed_bytes_and_retries_the_scalar_store() {
     let image = image(

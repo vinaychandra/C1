@@ -1,5 +1,9 @@
+//! Record-backed operand instructions and the path from tail preflight to placed entry.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{Function, Image};
+
+/// Creates a `run` frame with a declared peak of eight slots for record and binding probes.
 fn image(words: Vec<u32>) -> Image {
     let mut i = Image {
         words,
@@ -12,6 +16,8 @@ fn image(words: Vec<u32>) -> Image {
     i.exports.insert("run".into(), 0);
     i
 }
+
+/// PC-relative records let a local value and a zeroed slot reach the two-result return in order.
 #[test]
 fn extended_locals_moves_and_return() {
     let mut i = image(vec![
@@ -28,6 +34,8 @@ fn extended_locals_moves_and_return() {
     }
     assert_eq!(c.result, Some(vec![42, 0]));
 }
+
+/// A disabled instruction reports illegal encoding instead of touching its missing record.
 #[test]
 fn feature_gate_before_missing_record() {
     let i = image(vec![0xc4000001]);
@@ -44,6 +52,8 @@ fn feature_gate_before_missing_record() {
     let e = c.step().unwrap_err();
     assert_eq!((e.cause, e.info0), (0, 0xc4000001));
 }
+
+/// Placed entry consumes the checked pair, not the argument that becomes the root result.
 #[test]
 fn tail_stack_preserves_pair_until_placed() {
     let mut i = image(vec![

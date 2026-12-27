@@ -1,5 +1,9 @@
+//! Host-provisioned indirection for globals and publication of initialized table backing.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{Function, Image, Table};
+
+/// Creates the entry frame without resources, which each test provisions explicitly.
 fn image(words: Vec<u32>) -> Image {
     let mut i = Image {
         words,
@@ -12,6 +16,8 @@ fn image(words: Vec<u32>) -> Image {
     i.exports.insert("run".into(), 0);
     i
 }
+
+/// Binding zero redirects the store and reload to byte offset eight, leaving the first cell intact.
 #[test]
 fn indirect_global_uses_protected_binding_not_value_bits() {
     let mut i = image(vec![0x27800000, 0x26800000]);
@@ -25,6 +31,8 @@ fn indirect_global_uses_protected_binding_not_value_bits() {
     assert_eq!(c.globals, vec![123, 99]);
     assert_eq!(c.stack, vec![99]);
 }
+
+/// An initialized second entry stays outside `TABLE.SIZE` until publication, then reads back as seven.
 #[test]
 fn table_suffix_hidden_until_release_publication() {
     let mut i = image(vec![0x3e000000, 0x2a000000, 0x3f000000, 0x28000000]);

@@ -1,5 +1,9 @@
+//! Inline scalar and atomic memory operations, including the order of access checks.
+
 use c1_cpu::Cpu;
 use c1_isa::{Function, Image, Memory};
+
+/// Starts with one instruction and one linear-memory page for end-of-page probes.
 fn image(word: u32) -> Image {
     let mut i = Image {
         words: vec![word],
@@ -16,6 +20,8 @@ fn image(word: u32) -> Image {
     });
     i
 }
+
+/// A narrow store writes the last two bytes little-endian, and the signed reload extends bit 15.
 #[test]
 fn scalar_split_store_and_signed_load() {
     let mut i = image(0x55000000);
@@ -28,6 +34,8 @@ fn scalar_split_store_and_signed_load() {
     c.step().unwrap();
     assert_eq!(c.stack, vec![0xffffffffffff8123]);
 }
+
+/// Every inline atomic shape checks the resulting byte and prior value, with no result for stores.
 #[test]
 fn all_atomic_variants() {
     for operation in 0..9u32 {
@@ -57,6 +65,8 @@ fn all_atomic_variants() {
         }
     }
 }
+
+/// A misaligned atomic address reports bounds if it also crosses the end of memory.
 #[test]
 fn atomic_bounds_before_alignment() {
     let i = image(0x86000000);
@@ -66,6 +76,8 @@ fn atomic_bounds_before_alignment() {
     c.stack = vec![1];
     assert_eq!(c.step().unwrap_err().cause, 0x23);
 }
+
+/// A revoked second page leaves the first page's bytes and the store operands untouched.
 #[test]
 fn split_store_checks_every_page_before_writing() {
     let mut i = image(0x4e000000);
@@ -83,6 +95,8 @@ fn split_store_checks_every_page_before_writing() {
     assert_eq!(&c.memories[0][65534..65538], &[0, 0, 0, 0]);
     assert_eq!(c.stack, vec![65534, 0x12345678]);
 }
+
+/// With no read rights, only an in-bounds and aligned atomic load reaches permission checking.
 #[test]
 fn bounds_alignment_permission_order() {
     let i = image(0x86000000);
@@ -99,6 +113,8 @@ fn bounds_alignment_permission_order() {
         assert_eq!(c.step().unwrap_err().cause, cause);
     }
 }
+
+/// A store extending beyond memory preserves the last valid byte, both operands, and the fault PC.
 #[test]
 fn denied_store_is_precise() {
     let i = image(0x51000000);

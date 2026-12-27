@@ -1,5 +1,8 @@
+//! Copy regressions for hidden aliases, revocation and recycled backing.
+
 use super::*;
 
+/// A suspended borrower's staged copy cannot write into RAM reassigned after owner death.
 #[test]
 fn terminated_owner_reclaim_cannot_retarget_an_outstanding_copy() {
     let mut s = Ownership::new(2);
@@ -44,6 +47,7 @@ fn terminated_owner_reclaim_cannot_retarget_an_outstanding_copy() {
     assert_eq!(s.load(manager, fresh, 0, 0, Width::B1, false), Ok(0));
 }
 
+/// Drive a successful copy through all staging and writing quanta for alias tests.
 fn finish(s: &mut Ownership, actor: DomainId, copy: CopyStart) {
     let CopyStart::Pending(copy) = copy else {
         return;
@@ -51,6 +55,7 @@ fn finish(s: &mut Ownership, actor: DomainId, copy: CopyStart) {
     while s.step_copy(actor, copy).unwrap() != CopyStep::Complete {}
 }
 
+/// Full source staging preserves a page swap even when window mappings hide overlap.
 #[test]
 fn hidden_alias_copy_swaps_pages_and_handles_duplicate_destinations() {
     let mut s = Ownership::new(2);
@@ -86,6 +91,7 @@ fn hidden_alias_copy_swaps_pages_and_handles_duplicate_destinations() {
     }
 }
 
+/// A destination fault consumes the ticket and preserves later edits to its written prefix.
 #[test]
 fn progressive_copy_does_not_replay_committed_chunk_after_revocation() {
     let mut s = Ownership::new(2);
@@ -139,6 +145,7 @@ fn progressive_copy_does_not_replay_committed_chunk_after_revocation() {
     s.release_slot(borrower, w, 0, g).unwrap();
 }
 
+/// Range faults precede permission faults, while valid empty copies access no data.
 #[test]
 fn copy_preflights_both_ranges_and_empty_copy_needs_no_permissions() {
     let mut s = Ownership::new(1);

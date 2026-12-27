@@ -1,3 +1,7 @@
+//! Native context admission, activation and release. An owner approves an entry
+//! and its backing; a manager loads the approved identities and issues `CONTEXT.CREATE`.
+//! Subsequent switches distinguish running, retired and released lifetimes.
+
 use c1_cpu::Config;
 #[path = "support/irq.rs"]
 mod irq;
@@ -9,6 +13,7 @@ use c1_platform::{
     ownership::{AddressWidth, BindingId, DomainId as MemoryDomain, Rights, Width},
 };
 
+/// Builds a native entry with fixed 64-bit arguments for the lifetime of the test machine.
 fn program(words: Vec<u32>, params: usize) -> &'static Image {
     let mut image = Image {
         words,
@@ -23,12 +28,14 @@ fn program(words: Vec<u32>, params: usize) -> &'static Image {
     image.exports.insert("run".into(), 0);
     Box::leak(Box::new(image))
 }
+/// Scopes a manager's power to the domain that owns the approved context.
 fn permission(power: Power, d: DomainId) -> Permission {
     Permission {
         power,
         scope: Scope::Domain(d),
     }
 }
+/// Two-core creation fixture with a mapped operand buffer and a separate owner context.
 struct Rig {
     m: Machine<'static>,
     owner: DomainId,
@@ -37,12 +44,15 @@ struct Rig {
     binding: BindingId,
 }
 impl Rig {
+    /// Creates a repeatable request loop that drops both results before loading the next operands.
     fn new(authorized: bool) -> Self {
         Self::with_tail(authorized, &[0x02000001, 0x02000001])
     }
+    /// Builds a manager with all five input slots and a caller-supplied post-request sequence.
     fn with_tail(authorized: bool, tail: &[u32]) -> Self {
         Self::with_inputs(authorized, tail, 5)
     }
+    /// Boots the owner and competing core, with a mapped manager that can deliberately load too few inputs.
     fn with_inputs(authorized: bool, tail: &[u32], inputs: usize) -> Self {
         let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES; 2]);
         let owner = c.provision_domain([]).unwrap();
@@ -142,6 +152,7 @@ impl Rig {
             binding,
         }
     }
+    /// Approves a child that starts with `42`, using the specified stack identity.
     fn approve(&mut self, stack: u64) -> ApprovalId {
         self.m
             .approve_creation(
@@ -153,6 +164,7 @@ impl Rig {
             )
             .unwrap()
     }
+    /// Writes the five 64-bit operands to mapped memory and stops after the manager loads them.
     fn prepare(&mut self, request: [u64; 5]) {
         for (at, value) in [0, 8, 16, 24, 32].into_iter().zip(request) {
             self.m
@@ -164,17 +176,20 @@ impl Rig {
             assert!(matches!(self.m.step().unwrap(), Step::Instruction { .. }));
         }
     }
+    /// Issues one native creation request and returns the manager's resulting stack.
     fn request(&mut self, request: [u64; 5]) -> Vec<u64> {
         self.prepare(request);
         assert!(matches!(self.m.step().unwrap(), Step::Instruction { .. }));
         self.m.cpu(self.caller).unwrap().stack.clone()
     }
+    /// Clears the previous request's handle and status in the default loop.
     fn advance(&mut self) {
         self.m.step().unwrap();
         self.m.step().unwrap();
     }
 }
 
+/// Underflow leaves the request PC and stack intact, and the owner can still spend the approval on core one.
 #[test]
 fn create_underflow_preserves_operands_pc_and_owner_approval() {
     let mut r = Rig::with_inputs(true, &[], 4);
@@ -199,6 +214,7 @@ fn create_underflow_preserves_operands_pc_and_owner_approval() {
     assert!(r.m.contexts.create_context(1, a).is_ok());
 }
 
+/// Invalid entry, arguments or either stack budget fail admission without preventing a valid approval.
 #[test]
 fn admission_rejects_bad_entry_arguments_and_independent_stack_limits() {
     let mut r = Rig::new(true);
@@ -230,6 +246,7 @@ fn admission_rejects_bad_entry_arguments_and_independent_stack_limits() {
     assert_eq!(r.request([r.owner.raw(), 100, 200, 300, a.raw()])[1], 0);
 }
 
+/// The IRQ-bracketed request returns a handle once; replay returns a null handle and refusal.
 #[test]
 fn native_create_publishes_real_cpu_and_denies_replay() {
     let mut r = Rig::new(true);
@@ -246,6 +263,7 @@ fn native_create_publishes_real_cpu_and_denies_replay() {
     assert_eq!(r.request(request), [0, 1]);
 }
 
+/// Changing any one of the five operands refuses the request without spending the exact approval.
 #[test]
 fn every_creation_identity_is_bound_and_refusal_keeps_approval() {
     let mut r = Rig::new(true);
@@ -261,6 +279,7 @@ fn every_creation_identity_is_bound_and_refusal_keeps_approval() {
     assert_eq!(r.request(request)[1], 0);
 }
 
+/// An owner's valid approval cannot replace missing or dropped manager authority at issue time.
 #[test]
 fn native_create_rechecks_manager_authority() {
     for initially_authorized in [false, true] {
@@ -278,6 +297,7 @@ fn native_create_rechecks_manager_authority() {
     }
 }
 
+/// Activation uses the saved argument copy and excludes another core while the child runs.
 #[test]
 fn native_switch_runs_captured_arguments_and_competing_core_is_denied() {
     let mut r = Rig::with_tail(true, &[0x02000001, 0xe0030000, 0x02000001]);
@@ -318,6 +338,7 @@ fn native_switch_runs_captured_arguments_and_competing_core_is_denied() {
     ));
 }
 
+/// Exit leaves stack backing reserved until release; reusing it cannot revive the old context handle.
 #[test]
 fn release_removes_resident_and_allows_fresh_stack_lifetime() {
     let mut tail = vec![0x02000001, 0xe0030000, 0x02000001];
@@ -377,6 +398,7 @@ fn release_removes_resident_and_allows_fresh_stack_lifetime() {
     );
 }
 
+/// An authorized switch sees `Terminated` before release and `Unavailable` after, even after slot reuse.
 #[test]
 fn c4_native_switch_distinguishes_retired_and_released_lifetimes() {
     const SWITCH: u32 = 0xe0030000;
@@ -562,6 +584,7 @@ fn c4_native_switch_distinguishes_retired_and_released_lifetimes() {
     assert_eq!(m.cpu(replacement).unwrap().stack, [42]);
 }
 
+/// The losing core commits a refusal at its own successor without disturbing the winning core's activation.
 #[test]
 fn two_native_switches_compete_for_one_created_resident() {
     let mut r = Rig::with_tail(
@@ -644,6 +667,7 @@ fn two_native_switches_compete_for_one_created_resident() {
     assert_eq!(r.m.contexts.current(1), Some(rival_id));
 }
 
+/// A successfully created handle cannot be switched to after the manager drops scheduling power.
 #[test]
 fn native_switch_requires_current_schedule_authority() {
     let mut r = Rig::with_tail(true, &[0x02000001, 0xe0030000]);

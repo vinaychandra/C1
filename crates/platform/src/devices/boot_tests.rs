@@ -1,21 +1,29 @@
+//! Boot-format rejection ordering and reset-time provisioning regressions.
+
 use super::boot::*;
 use super::{Devices, Stop};
 use std::{cell::Cell, ops::Range};
 
+/// Fixture controller base, immediately after the fixed control bank.
 const CONTROLLER: u64 = 0x8000_0000_0001_0000;
+/// Fixture timer base, beyond the controller's discovery and source pages.
 const TIMER: u64 = 0x8000_0000_0003_0000;
+/// Trusted two-source placement used to check the fixture's advertised banks.
 const PLACEMENT: BootPlacement = BootPlacement {
     controller_base: CONTROLLER,
     timer_base: TIMER,
     timer_source: 0,
     max_source_id: 1,
 };
+/// Aligned fixture descriptor address, disjoint from code, module and stacks.
 const DESCRIPTOR_ADDRESS: u64 = 0x8000;
 
+/// Write a little-endian fixture word at a byte offset.
 fn store(buf: &mut [u8], offset: usize, value: u64) {
     buf[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Build binding-0 bytes with a version-2 header, extended map strides and opaque payload.
 fn fixture() -> Vec<u8> {
     let mut info = vec![0; 4096];
     info[64..72].copy_from_slice(b"WASMBOOT");
@@ -49,6 +57,7 @@ fn fixture() -> Vec<u8> {
     info
 }
 
+/// Supply trusted disjoint stack extents and a header offset in the first operand slot.
 fn provision() -> BootProvision {
     BootProvision {
         descriptor_address: DESCRIPTOR_ADDRESS,
@@ -61,6 +70,7 @@ fn provision() -> BootProvision {
     }
 }
 
+/// Encode the exact provisioned entry with one operand word and an empty call stack.
 fn descriptor(p: &BootProvision) -> [u8; 128] {
     let mut bytes = [0; 128];
     for (i, value) in [
@@ -83,10 +93,12 @@ fn descriptor(p: &BootProvision) -> [u8; 128] {
     bytes
 }
 
+/// Translate fixture binding offsets into contiguous low-RAM backing.
 fn phys(r: Range<u64>) -> Option<u64> {
     Some(0x4000 + r.start)
 }
 
+/// Header validation respects full strides and rejects malformed or aliased backing extents.
 #[test]
 fn header_uses_binding_offsets_validates_full_strides_and_rejects_bad_extents() {
     let mut info = fixture();
@@ -145,6 +157,7 @@ fn header_uses_binding_offsets_validates_full_strides_and_rejects_bad_extents() 
     );
 }
 
+/// Bad addresses cause no read, and later failures distinguish snapshot access from state.
 #[test]
 fn reset_descriptor_checks_address_reads_then_structure_in_order() {
     let p = provision();
@@ -188,6 +201,7 @@ fn reset_descriptor_checks_address_reads_then_structure_in_order() {
     );
 }
 
+/// Stale reset state contains the core; a fresh descriptor uses current provisioning and data.
 #[test]
 fn boot_failure_contains_core_before_issue_and_warm_boot_uses_current_provision() {
     let mut d = Devices::new(2, 0).unwrap();

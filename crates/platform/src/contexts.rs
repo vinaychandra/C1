@@ -1,71 +1,133 @@
-//! Protected context transitions. See `contexts/README.md` for the host boundary.
+//! Keep track of who may run, which core owns a context and who may resume it.
+//!
+//! Start with [`Contexts::new`], provision domains and contexts, then close
+//! trusted setup with [`Contexts::finish_boot`]. Owning a worker does not grant
+//! permission to schedule it: [`Contexts::switch`] checks the current domain's
+//! authority each time.
+//!
+//! When a worker faults, [`Contexts::raise_fault`] records the event and chooses
+//! a recovery handler. [`Contexts::resolve_fault`] can make the worker eligible
+//! again without running it. The machine keeps its registers and stacks intact
+//! until a scheduler selects it.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Generate opaque, typed handles; raw values identify objects but confer no authority.
 macro_rules! identity {
     ($($name:ident),*) => {$(
+        /// Opaque protection-system handle, valid only in the system that issued it.
+        /// `DomainId` names a domain lifetime; `ContextId` encodes a slot and generation.
+        /// `ApprovalId` and `LaunchId` name single-use owner approvals and admitted launches.
         #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-        pub struct $name(u64);
-        impl $name { pub fn raw(self) -> u64 { self.0 } }
+        pub struct $name(
+            /// Encoded identity, not a pointer or a transferable permission.
+            u64
+        );
+        impl $name {
+            /// Expose the encoded identity for checked requests and diagnostics.
+            pub fn raw(self) -> u64 { self.0 }
+        }
     )*};
 }
 identity!(DomainId, ContextId, ApprovalId, LaunchId);
 
+/// Guest-visible result of a checked management operation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u64)]
 pub enum Status {
+    /// The requested operation committed.
     Success = 0,
+    /// Authority, identity, readiness, or resource checks refused the operation.
     Unavailable = 1,
+    /// An authorized query reached a retained but retired context lifetime.
     Terminated = 2,
 }
+/// Lifecycle state retained until explicit context release.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum State {
+    /// Assigned to a core for execution.
     Running,
+    /// Preserved off-core; pending faults can still prevent activation.
     Suspended,
+    /// Irreversibly retired, but its identity has not yet been released.
     Terminated,
 }
+/// Control-flow outcome that the CPU adapter must commit with its saved state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Transition {
+    /// Execution remains with the caller and receives this status.
     Stayed(Status),
-    Transferred { from: ContextId, to: ContextId },
+    /// Execution moves between protected context lifetimes.
+    Transferred {
+        /// Outgoing context whose CPU state the adapter preserves as appropriate.
+        from: ContextId,
+        /// Incoming context whose preserved state the adapter loads.
+        to: ContextId,
+    },
+    /// Core-local containment stopped issue with this reason code.
     Fatal(u8),
 }
+/// Independently scoped management powers; creation implies none of the others.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Power {
+    /// Activate an eligible context in the covered domain.
     Schedule,
+    /// Publish a context using its owner's approval.
     CreateContext,
+    /// Consume an admitted launch plan to create a domain and root.
     CreateDomain,
+    /// Retire a domain after resource withdrawal completes.
     Terminate,
+    /// Release a terminated context identity for generational reuse.
     Release,
+    /// Configure scoped scheduler or core routes.
     Routes,
+    /// Exchange a core's interrupt-enable mask.
     InterruptEnable,
+    /// Manage images within the covered scope.
     Images,
+    /// Manage device resources within the covered scope.
     Devices,
+    /// Manage table resources within the covered scope.
     Tables,
 }
+/// Resource boundary over which a management power is effective.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
+    /// One exact domain lifetime.
     Domain(DomainId),
+    /// All domain lifetimes, subject to recorded narrow exclusions.
     AllDomains,
+    /// One core, indexed from zero.
     Core(usize),
+    /// One trusted, single-use launch plan.
     Launch(LaunchId),
 }
+/// A power paired with its explicit authority boundary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct Permission {
+    /// Operation family that may be exercised.
     pub power: Power,
+    /// Exact target or explicitly admitted range.
     pub scope: Scope,
 }
 
 /// Trusted admission's immutable, validated identities, not PCs or stack snapshots.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextSpec {
+    /// Dispatch role validated by the trusted admission layer.
     pub role: Role,
+    /// Nonzero approved entry identity, not a raw program counter.
     pub entry: u64,
+    /// Nonzero identity of the validated initial arguments.
     pub arguments: u64,
+    /// Nonzero resident stack-allocation token, exclusive among live contexts.
     pub stacks: u64,
+    /// Required core feature bitmask.
     pub features: u64,
 }
 impl ContextSpec {
+    /// Describe an ordinary worker using already validated admission tokens.
     pub fn worker(entry: u64, arguments: u64, stacks: u64, features: u64) -> Self {
         Self {
             entry,
@@ -75,53 +137,87 @@ impl ContextSpec {
             role: Role::Worker,
         }
     }
+    /// Select a handler or idle role without changing the admitted resource identities.
     pub fn with_role(mut self, role: Role) -> Self {
         self.role = role;
         self
     }
+    /// Reject missing tokens; physical allocation and type checks belong to admission.
     fn valid(&self) -> bool {
         self.entry != 0 && self.arguments != 0 && self.stacks != 0
     }
 }
+/// Shared authority and retirement state for every context in one domain.
 struct Domain {
+    /// Currently held permissions, rechecked on each operation.
     authority: BTreeSet<Permission>,
+    /// Maximum permissions receivable before first execution.
     ceiling: BTreeSet<Permission>,
+    /// Permanent exclusions that also narrow broad grants.
     dropped: BTreeSet<Permission>,
+    /// First activation closes further incoming grants.
     executed: bool,
+    /// Retirement tombstone for this exact domain lifetime.
     dead: bool,
 }
+/// Protected lifecycle metadata, separate from adapter-owned CPU state.
 struct Context {
+    /// Immutable owning domain.
     domain: DomainId,
+    /// Immutable admitted entry and resources.
     spec: ContextSpec,
+    /// Activation or retirement state.
     state: State,
+    /// Nonwrapping suspension sequence used by exact IRQ return.
     suspension: u64,
+    /// Fault occurrence blocking this context's activation.
     pending: Option<u64>,
+    /// Fault occurrence currently owned by this recovery handler.
     accepted: Option<u64>,
 }
+/// Core-local dispatch and interrupt state, never saved in a worker.
 struct Core {
+    /// Supported feature bitmask.
     features: u64,
+    /// Context currently assigned to execute, absent after containment.
     current: Option<ContextId>,
+    /// Interrupt delivery enabled.
     ie: bool,
+    /// An IRQ episode remains active, including during recovery.
     ia: bool,
+    /// Latched containment reason.
     fatal: Option<u8>,
+    /// Protected interrupted suspension and captured device source.
     episode: Option<irq::Episode>,
 }
 
 /// One protection system; exclusive mutable access serializes every commitment.
 /// Provisioning and inspection APIs are trusted host APIs, never guest exports.
 pub struct Contexts {
+    /// Next fresh scalar identity or context slot candidate.
     next: u64,
+    /// Released context slots already advanced to a fresh generation.
     recycled: Vec<ContextId>,
+    /// Whether trusted boot provisioning remains open.
     boot: bool,
+    /// Domain lifetimes, including retirement tombstones.
     domains: BTreeMap<DomainId, Domain>,
+    /// Unreleased context lifetimes and their protected metadata.
     contexts: BTreeMap<ContextId, Context>,
+    /// Single-use owner approvals bound to immutable specifications.
     approvals: BTreeMap<ApprovalId, (DomainId, ContextSpec)>,
+    /// Per-core features, masks, and active execution.
     cores: Vec<Core>,
+    /// Future dispatch destinations, not ownership of accepted events.
     routes: BTreeMap<Route, ContextId>,
+    /// Pending and accepted synchronous occurrences.
     faults: BTreeMap<u64, faults::PendingFault>,
+    /// Trusted launch contracts awaiting authorized consumption.
     launches: BTreeMap<LaunchId, launch::Launch>,
 }
 impl Contexts {
+    /// Start an independent protection system with one feature bitmask per core.
+    /// Retained handles from another system must never be imported into this one.
     pub fn new(features: impl IntoIterator<Item = u64>) -> Self {
         Self {
             next: 1,
@@ -146,6 +242,7 @@ impl Contexts {
                 .collect(),
         }
     }
+    /// Allocate a scalar identity without wrapping or changing state on exhaustion.
     fn id(&mut self) -> Result<u64, Status> {
         let id = self.next;
         self.next = self.next.checked_add(1).ok_or(Status::Unavailable)?;
@@ -169,12 +266,15 @@ impl Contexts {
         Ok(ContextId(slot))
     }
 
+    /// Check that an exact domain lifetime still exists and has not retired.
     pub(crate) fn domain_live(&self, domain: DomainId) -> bool {
         self.domains.get(&domain).is_some_and(|d| !d.dead)
     }
+    /// Resolve the admitted stack token for an unreleased context lifetime.
     pub(crate) fn stack_identity(&self, id: ContextId) -> Option<u64> {
         self.contexts.get(&id).map(|worker| worker.spec.stacks)
     }
+    /// Trusted boot-only creation with identical initial authority and ceiling.
     pub fn provision_domain(
         &mut self,
         permissions: impl IntoIterator<Item = Permission>,
@@ -196,6 +296,8 @@ impl Contexts {
         );
         Ok(id)
     }
+    /// Trusted boot-only replacement of an unexecuted domain's ceiling and grants.
+    /// Initial grants must fit the ceiling and any permanent exclusions.
     pub fn provision_authority(
         &mut self,
         domain: DomainId,
@@ -219,7 +321,8 @@ impl Contexts {
         d.authority = initial;
         Ok(())
     }
-    /// Inputs are captured scalar permissions; never reread an untrusted request buffer.
+    /// Delegate currently held permissions within an unexecuted recipient's ceiling.
+    /// Inputs are captured scalars; never reread an untrusted request buffer at commitment.
     pub fn grant(&mut self, core: usize, recipient: DomainId, requested: &[Permission]) -> Status {
         self.boot = false;
         let Some(actor) = self.actor(core) else {
@@ -266,6 +369,8 @@ impl Contexts {
         }
     }
 
+    /// Permanently surrender scopes for all sibling contexts, including saved ones.
+    /// Earlier independent delegations remain effective in their recipients.
     pub fn drop_authority(&mut self, core: usize, requested: &[Permission]) -> Status {
         self.boot = false;
         let Some(actor) = self.actor(core) else {
@@ -279,6 +384,7 @@ impl Contexts {
         }
         Status::Success
     }
+    /// Trusted boot-only publication of a suspended context, without guest authority checks.
     pub fn provision_context(
         &mut self,
         domain: DomainId,
@@ -289,6 +395,7 @@ impl Contexts {
         }
         self.publish(domain, spec)
     }
+    /// Publish only valid tokens in a live domain with no live stack-token alias.
     fn publish(&mut self, domain: DomainId, spec: ContextSpec) -> Result<ContextId, Status> {
         if !spec.valid()
             || !self.domains.get(&domain).is_some_and(|d| !d.dead)
@@ -313,6 +420,7 @@ impl Contexts {
         );
         Ok(id)
     }
+    /// Trusted boot-only activation on an empty core; does not grant scheduling power.
     pub fn bootstrap(&mut self, core: usize, context: ContextId) -> Result<(), Status> {
         if !self.boot
             || !self.cores.get(core).is_some_and(|c| c.current.is_none())
@@ -327,6 +435,7 @@ impl Contexts {
     pub fn finish_boot(&mut self) {
         self.boot = false;
     }
+    /// Identify the live running domain, refusing contained cores and retired actors.
     fn actor(&self, core: usize) -> Option<DomainId> {
         let c = self.cores.get(core)?;
         if c.fatal.is_some() {
@@ -345,11 +454,13 @@ impl Contexts {
         self.has(actor, power, scope)
     }
 
+    /// Check current domain authority rather than authority saved with a suspension.
     fn has(&self, actor: DomainId, power: Power, scope: Scope) -> bool {
         self.domains.get(&actor).is_some_and(|d| {
             !d.dead && Self::covers(&d.authority, &d.dropped, Permission { power, scope })
         })
     }
+    /// Apply broad-domain coverage and exclusions, including holes in a requested broad grant.
     fn covers(set: &BTreeSet<Permission>, dropped: &BTreeSet<Permission>, p: Permission) -> bool {
         let covered = set.contains(&p)
             || (matches!(p.scope, Scope::Domain(_))
@@ -365,6 +476,7 @@ impl Contexts {
                         || (p.scope == Scope::AllDomains && matches!(d.scope, Scope::Domain(_))))
             })
     }
+    /// Check suspension, fault freedom, live ownership, and core feature compatibility.
     fn eligible(&self, core: usize, context: ContextId) -> bool {
         let Some(c) = self.cores.get(core) else {
             return false;
@@ -376,18 +488,23 @@ impl Contexts {
                 && !self.domains[&w.domain].dead
         })
     }
+    /// Commit a prevalidated activation and permanently close the domain's grant window.
     fn activate(&mut self, core: usize, context: ContextId) {
         let w = self.contexts.get_mut(&context).unwrap();
         w.state = State::Running;
         self.domains.get_mut(&w.domain).unwrap().executed = true;
         self.cores[core].current = Some(context);
     }
+    /// Inspect an unreleased lifetime's state through the trusted simulator interface.
     pub fn state(&self, context: ContextId) -> Option<State> {
         self.contexts.get(&context).map(|w| w.state)
     }
+    /// Inspect the core's assigned context; this is not a guest snapshot interface.
     pub fn current(&self, core: usize) -> Option<ContextId> {
         self.cores.get(core).and_then(|c| c.current)
     }
+    /// Bind the current owner's single-use approval to an already validated specification.
+    /// The adapter must validate admission tokens before presenting this request.
     pub fn approve_context(
         &mut self,
         core: usize,
@@ -402,6 +519,8 @@ impl Contexts {
         self.approvals.insert(id, (domain, spec));
         Ok(id)
     }
+    /// Consume owner approval only after authorized publication of a suspended context.
+    /// Cross-domain creators need explicit creation power; neither path grants scheduling power.
     pub fn create_context(
         &mut self,
         core: usize,
@@ -421,6 +540,8 @@ impl Contexts {
         self.approvals.remove(&approval);
         Ok(id)
     }
+    /// Dispatch an eligible target using current scheduling authority, outside IRQ episodes.
+    /// Refusal preserves masks; successful dispatch enables interrupt delivery.
     pub fn switch(&mut self, core: usize, target: ContextId) -> Transition {
         self.boot = false;
         let Some(actor) = self.actor(core) else {
@@ -453,6 +574,8 @@ impl Contexts {
         result
     }
 
+    /// Suspend the outgoing context and activate a prevalidated target without changing masks.
+    /// Suspension-sequence exhaustion contains the core rather than reusing a continuation.
     fn transfer(&mut self, core: usize, target: ContextId) -> Transition {
         let from = self.cores[core].current.unwrap();
         let w = self.contexts.get_mut(&from).unwrap();
@@ -501,10 +624,12 @@ mod boundary_tests;
 #[path = "contexts/launch_tests.rs"]
 mod launch_tests;
 
+/// Regression checks for creation approvals and exact recovery continuation return.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Exact IRQ return remains valid after recovery consumes its synchronous event.
     #[test]
     fn irq_return_resumes_preempted_recovery_even_after_disposition() {
         let mut m = Contexts::new([0]);
@@ -537,6 +662,7 @@ mod tests {
         assert_eq!(m.irq_return(0), Transition::Transferred { from: h, to: r });
     }
 
+    /// Consuming an approval creates a suspended worker but grants no scheduling authority.
     #[test]
     fn c1_creation_approval_is_single_use_and_activation_is_exclusive() {
         let mut m = Contexts::new([0, 0]);

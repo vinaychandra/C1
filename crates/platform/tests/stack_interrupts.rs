@@ -1,3 +1,9 @@
+//! Stack placement and protected continuations at IRQ and fault boundaries.
+//!
+//! Snapshot the worker's visible stack and frame state while a native handler
+//! runs. Then finish the call, move or return to expose replay or damage to
+//! private control records that a snapshot alone would miss.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Signature, Ty};
 use c1_platform::{contexts::*, devices::*, machine::*};
@@ -7,14 +13,17 @@ const NOP: u32 = 0x01000000;
 const RETURN_PLACED: u32 = 0x17000000;
 const LOCALS_RESERVE: u32 = 0x3d000000;
 
+/// Encodes a small unsigned immediate for the raw fixture programs.
 const fn constant(value: u32) -> u32 {
     0x04000000 | value
 }
 
+/// Encodes a move between depths below SP, with a count of 1 to 32 slots.
 const fn move_slots(dst: u32, src: u32, count: u32) -> u32 {
     0x2d000000 | dst << 14 | src << 5 | (count - 1)
 }
 
+/// Describes an I64-only function, converting its entry word index to a byte PC.
 fn function(word_index: u64, params: usize, results: usize, peak: u32) -> Function {
     Function {
         entry: word_index * 4,
@@ -27,6 +36,7 @@ fn function(word_index: u64, params: usize, results: usize, peak: u32) -> Functi
     }
 }
 
+/// Packages hand-encoded words and exports the first declared function as `run`.
 fn image(words: Vec<u32>, functions: Vec<Function>) -> Image {
     Image {
         words,
@@ -36,8 +46,7 @@ fn image(words: Vec<u32>, functions: Vec<Function>) -> Image {
     }
 }
 
-// Complete the captured source, return to the worker, and balance the handler
-// stack when the next episode enters at the saved successor of IRQ_RETURN.
+/// Completes the captured source and balances the handler stack on its next activation.
 fn irq_image() -> Image {
     image(
         vec![
@@ -55,6 +64,7 @@ fn irq_image() -> Image {
     )
 }
 
+/// One worker with separate contexts for interrupts, faults and retirement.
 struct Fixture<'a> {
     machine: Machine<'a>,
     worker: ContextId,
@@ -63,6 +73,7 @@ struct Fixture<'a> {
     idle: ContextId,
 }
 
+/// Visible worker continuation, excluding the private contents of control records.
 #[derive(Debug, PartialEq, Eq)]
 struct StackState {
     pc: u64,
@@ -73,6 +84,7 @@ struct StackState {
 }
 
 impl<'a> Fixture<'a> {
+    /// Boots the worker with explicit stack limits and readies source 0 for injection.
     fn new(
         worker: &'a Image,
         args: &[u64],
@@ -150,6 +162,7 @@ impl<'a> Fixture<'a> {
         }
     }
 
+    /// Snapshots visible slots and frame registers even when the worker is suspended.
     fn state(&self) -> StackState {
         let cpu = self.machine.cpu(self.worker).unwrap();
         StackState {
@@ -161,6 +174,7 @@ impl<'a> Fixture<'a> {
         }
     }
 
+    /// Requires a worker instruction at this word index, not a fault or transfer.
     fn retire(&mut self, word_index: u64) {
         assert!(
             matches!(self.machine.step().unwrap(), Step::Instruction { context, pc }
@@ -169,6 +183,7 @@ impl<'a> Fixture<'a> {
         );
     }
 
+    /// Runs an IRQ through completion and return, checking the worker snapshot at every step.
     fn interrupt(&mut self) {
         let before = self.state();
         self.machine.devices.pend(0);
@@ -205,6 +220,7 @@ impl<'a> Fixture<'a> {
         assert_eq!(self.state(), before);
     }
 
+    /// Checks `(pc, cause, info0, info1)` and verifies recovery starts without worker progress.
     fn fault(&mut self, diagnostic: (u64, u16, u64, u64)) {
         let before = self.state();
         let Step::Fault {
@@ -235,6 +251,7 @@ impl<'a> Fixture<'a> {
         assert!(self.machine.cpu(self.worker).unwrap().result.is_none());
     }
 
+    /// Checks that root return publishes the expected values and starts the idle context.
     fn exit(&mut self, results: &[u64]) {
         assert!(
             matches!(self.machine.step().unwrap(), Step::Transition(Transition::Transferred { from, to })
@@ -255,6 +272,7 @@ impl<'a> Fixture<'a> {
     }
 }
 
+/// Operand and control deficits are independent byte counts; exact-fit calls still unwind in order.
 #[test]
 fn s1_outer_and_nested_calls_report_deficits_before_consuming_the_pair() {
     let worker = image(
@@ -380,6 +398,7 @@ fn s1_outer_and_nested_calls_report_deficits_before_consuming_the_pair() {
     }
 }
 
+/// Original arguments reveal replay of an overlapping move after IRQ return.
 #[test]
 fn s2_irq_resumes_after_each_overlapping_move_and_reserve_word() {
     let worker = image(
@@ -460,6 +479,7 @@ fn s2_irq_resumes_after_each_overlapping_move_and_reserve_word() {
     f.exit(&expected);
 }
 
+/// A fresh table read sees the replacement, but the tail still enters the checked callee.
 #[test]
 fn s3_tail_keeps_checked_pair_after_native_table_mutation_and_each_move() {
     // Select a pair from a table entry, then change the entry from ref.func 1
@@ -574,6 +594,7 @@ fn s3_tail_keeps_checked_pair_after_native_table_mutation_and_each_move() {
     f.exit(&arguments[10..]);
 }
 
+/// Repair retries the final tail word without replaying placement or losing the caller's return.
 #[test]
 fn s3_final_tail_record_fault_retries_only_repaired_reads() {
     let irq = irq_image();
@@ -719,6 +740,7 @@ fn s3_final_tail_record_fault_retries_only_repaired_reads() {
     }
 }
 
+/// The caller's value below FP cannot satisfy a missing callee result.
 #[test]
 fn s4_malformed_nested_return_does_not_become_root_exit() {
     let worker = image(
@@ -768,6 +790,7 @@ fn s4_malformed_nested_return_does_not_become_root_exit() {
     f.exit(&[42]);
 }
 
+/// Two bindings to one callee are not interchangeable after the stack check.
 #[test]
 fn s3_placed_tail_rejects_a_substituted_pair_even_if_it_names_the_same_function() {
     let worker = image(

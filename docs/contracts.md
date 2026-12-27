@@ -1,25 +1,134 @@
-# C1 simulator integration contract
+# Debugger HTTP API
 
-`DRAFT2-ISA.md` candidate C1 is the target, not a frozen ABI. These Rust and JSON types are development interfaces, **not** new opcodes or wire contracts. Keep the drafts and existing checks unchanged. Use tests before implementation; keep each public function's rationale short. No commits, no agents via Strata. Workers edit only their assigned paths, format with `cargo fmt -p <own-package>` and test with `cargo test -p <own-package>`; never format other packages. The integrator owns root files and lockfile.
+The browser and command line use the same [Rust debugger](../crates/lab/src/debugger.rs).
+The [local server](../crates/lab/src/server.rs) holds one live program. Each step,
+edit or interrupt applies to a particular pause in that program.
 
-## Shared model (`crates/isa/src/lib.rs`)
+## Make a first request
 
-* `Image` is produced by `c1_translate::translate(bytes: &[u8]) -> anyhow::Result<Image>`. Raw words in order from byte PC 0, serialized little endian; records separate, 8-byte aligned after code, keyed by absolute byte address. Function indices address `functions`; `entry` is a byte PC, `locals` excludes params and includes translator scratch, `peak` is additional operand slots. `exports` functions only. `globals` are 8-byte padded slots, direct offset = index × 8, honor width bit. Table funcref = local function index + 1, null = 0. Memory/table active initialization runs use byte/element offsets respectively. Reject unsupported modules/features before launch, including unknown imports; no made-up C1 instructions, no executing Wasm to implement a C1 step. Limit resource amplification.
-* `required` is a mask of features actually needed by emitted words. Default target `DEFAULT_FEATURES`. `origins.len()==words.len()`: each points into `wasm` or None (synthetic). `WasmOp.offset` is the **absolute byte offset in original .wasm**, text uses readable WAT mnemonics. Preserve structured markers and erased ops in `wasm`. Keep distinct executable ops distinct for debugging. No lowering decisions at runtime using debug metadata.
-* `c1_isa::disassemble(word:u32, pc:u64, records:&std::collections::BTreeMap<u64,u64>) -> String`; `c1_isa::validate_word(word:u32,features:u64)->bool` covers word-level validity only. CPU checks record fields after access. Translator may emit words directly. `c1_isa::numeric::eval(word:u32, a:u64, b:u64)->Result<u64,u16>` takes full word, unary input in a, errors are cause codes. `numeric::arity(word:u32)->Option<usize>` for supported numeric groups. Independent numeric worker owns only `crates/isa/src/numeric.rs`; ISA worker adds `pub mod numeric;` once file exists. Use standalone `rustc --edition 2024 --test ...` if sibling module still missing.
-* `c1_cpu::Cpu<'a>::new(image:&'a Image, export:&str, args:&[u64])->Result<Self,String>` launches, runs start before export if defined. `step(&mut self)->Result<(),c1_isa::Fault>` executes exactly one native word or a progressive quantum. Public simulator inspection fields `pc:u64`, `stack:Vec<u64>` (live slots, including locals), `fp:usize` (slot index), `depth:usize` (ordinary call count), `function:usize`, `globals:Vec<u64>`, `memories:Vec<Vec<u8>>`, `result:Option<Vec<u64>>` (development harness observes results before terminal return). `None` means not finished. The lab stops on a fault. Flags, limits, raw boot and finer controls may have separate APIs. Stack pointer display converts indices to bytes. Test CPU on raw words independent of translator. Integrate platform via separate adapter after both are tested.
-* `c1_frontend::compile(source:&str, optimized:bool)->anyhow::Result<Vec<u8>>` accepts Rust snippet containing e.g. `pub fn run(n: i32) -> i32 { n.wrapping_mul(2) }`. Supply no_std, panic handler, export public functions without mangling; preserve original source line numbers in `c1_frontend::lines(wasm:&[u8])->anyhow::Result<std::collections::BTreeMap<usize,u32>>` (absolute Wasm byte offset to 1-based pasted line, 0 ends range). Compile in a restricted subprocess with fixed flags, no Cargo, filesystem isolation, sanitized environment/time/output limits. Do not execute guest code on host. Debug should keep source lines but avoid unnecessary runtime glue. WAT/raw bytes bypass rustc.
+Start the [lab](../README.md#run-the-lab). `GET /` serves the interface. Send
+commands to `POST /api` as JSON with `X-C1: 1`. Use the exact loopback address
+printed by the server. If you send `Origin`, it must match that address.
 
-## Local lab API
+```sh
+curl -s http://127.0.0.1:7321/api \
+  -H 'Content-Type: application/json' -H 'X-C1: 1' \
+  -d '{"action":"compile","language":"wat","source":"(module (func (export \"run\") (result i32) i32.const 7))"}'
+```
 
-Single-user local app. GET `/` serves `web/index.html` (inline CSS/JS, no remote dependencies). Same-origin POST `/api` with `Content-Type: application/json` and header `X-C1: 1`. Always parse JSON; non-2xx `{error:string}`. Serialize requests. A session ID is opaque and specific to one server lifetime. On HTTP 409 discard the snapshot and compile again. The UI sends the current revision on every session request; legacy step and verify clients may omit it but then cannot detect intervening steps.
+The reply contains the listing, `id` and `state`. Copy `id` and `state.revision`
+into the next request. Both are **strings**. This step pushes `7` onto the stack:
 
-* `{action:'compile', language:'rust'|'wat'|'wasm', source:string, optimized:boolean, entry:string, args:string[]}`. For wasm use hex bytes. Default entry `run`, args comma-separated in UI; send as strings. Response `{id:string, wasm:[{function,offset,text,line,doc}], isa:[{pc,word,text,op,function,doc,inputs}], docs:[{summary,stack,note}], functions:[{name,entry,sig:{params,results},locals,peak}], exports:{name:index},state}`. `doc` indexes the shared explanations; `inputs` is numeric arity or null. `word` is hex, `pc` a byte PC, `op` a nullable zero-based Wasm array index, `line` a 1-based Rust line or 0 if unmapped. WAT and hex do not have source maps.
-* Optional compile `config: {features,operandBytes,controlBytes,memoryPages,timer}` selects translation and execution together. Stack sizes are multiples of 8 from 8 through 8,388,608. The aggregate initial allocation limit is 0–1,024 pages. Timer period is 0–1,000,000 worker steps; omitted means off in the API. The UI sends 64 initially.
-* `{action:'inspect',id,revision,target,index,offset}` → `{values:string[]}` (up to 256 items). Use the current `state.revision` string. For `stack` and `global`, `index` is the absolute slot number and `offset` is zero. For `memory`, `index` selects a memory and `offset` is its byte address. End of data returns an empty page.
-* `{action:'edit',id,revision,target,index,offset,value}` → new state. A slot takes a decimal or `0x` 64-bit string; memory takes 1–256 hex byte pairs in address order. Stale, terminal and out-of-bounds writes fail without partial changes. Edits never change the PC, step count or code. Verify refuses edited state until reset or new compilation.
-* `{action:'control',id,revision,command,...}` → new state. `inject` takes `value` 0 (timer) or 1–3 (external); `timer` takes a period. `page` takes a memory `index`, **page number** in `offset`, and `value` 0 (deny), 1 (read) or 3 (read/write). `fault` with `value:1` injects a worker fetch failure. `back` replays one boundary earlier, not one source line. Data edits (up to 768 input bytes), page and fault commands require the worker to be active.
-* Each state includes `revision`, `edited`, `stackBase` (first visible slot), `globalCount` and `memorySizes` (bytes per memory). Compile, step, control, edit and reset return fresh revisions.
-* `state.machine` adds `active`, `ie`, `ia`, `source`, `pending`, `ticks`, `timer`, `nextTimer`, `accepted`, `returned`, `irqSteps`, the latest 256 `events` and worker `frames`, hot PCs, configured limits, permission overrides and replay availability (`back`, `replayLimit`). `irq` has its own registers, stack, frames and native `code` with per-row `help`. Never map handler PCs onto worker breakpoints. The top-level PC and registers always describe the worker.
-* `{action:'step',id,mode,breakpoints:number[]}` → state directly. Into uses `isa`, `wasm` or `source`; append `_over` or `_out` for the other actions. Legacy `over` and `out` remain accepted. Breakpoints are native byte PCs. Repeat `run` after `budget` unless paused. `reset` re-instantiates.
-* State: `{pc,sp,fp,csp,depth,function,steps,op,line,stack:string[],globals:string[],memory:string,results:string[]|null,fault:string|null,stop:string}`. Register values numeric byte offsets. Stack/global entries fixed-width hex strings. Memory = formatted preview string. Stop = `ready|step|budget|breakpoint|interrupt|return|done|fault`. Current position indicates **next** instruction or faulting PC. `results` display strings. Verification via `{action:'verify',id}` → `{status:'match'|'mismatch'|'unavailable',detail:string}`. Verification starts a fresh run with the selected profile but no timer or external injections. Instrumentation is strictly outside guest and production privileges.
+```json
+{"action":"step", "id":"<id>", "revision":"<revision>", "mode":"isa"}
+```
+
+`step`, `edit` and `control` return the new state directly. Save its `revision`,
+even if the program counter didn't move. With that revision, send the same step
+again. The function returns and `results` is `["7"]`.
+
+Send one command at a time. A new compilation or server restart invalidates old
+sessions. On HTTP `409`, discard the stale state and compile again. Other request
+errors return `400` with an `error` string. If a reply is lost, don't replay a
+write blindly: it may already have taken effect.
+
+A loading error leaves the previous session intact. If loading succeeds but
+machine setup fails (for example, the module needs more pages than allowed),
+the server clears the session. Compile again before stepping.
+
+## Compile
+
+`compile` requires `language` and `source`. Use `rust` for a snippet, `wat` for
+WebAssembly text, or `wasm` for hex bytes. The request body limit is 2,000,000
+bytes. The [Rust compiler](../crates/frontend/README.md) has a smaller input limit.
+
+`entry` defaults to `run`. Pass `args` as an array of strings, for example
+`["6", "1"]`. The export signature determines how to parse them. `optimized`
+defaults to `false` and applies only to Rust.
+
+Optional `config` fields:
+
+| Field | API default | Meaning |
+| --- | ---: | --- |
+| `features` | 14 | Add the desired bits: DIV = 2, FP = 4, BULK = 8. Zero selects base C1. |
+| `operandBytes` | 1,048,576 | Operand stack capacity in bytes. |
+| `controlBytes` | 24,576 | Saved call stack capacity in bytes. |
+| `memoryPages` | 1,024 | Total initial allocation, in 64 KiB pages. Range: 0 to 1,024. |
+| `timer` | 0 | Worker steps between interrupts, up to 1,000,000. The browser starts with 64. |
+
+Each stack limit must be a multiple of eight from 8 to 8,388,608. Selecting a
+feature set changes translation, not just execution. If an operation has no
+[compatible implementation](../crates/translate/README.md#explicit-limits), compilation fails.
+
+## Step and inspect
+
+All subsequent requests use `id` and `revision`. Older clients can omit
+`revision` for `step` and `verify`, but then they cannot detect intervening steps.
+
+| `step.mode` | Stop at |
+| --- | --- |
+| `isa`, `wasm`, `source` | The next machine boundary, Wasm operation or executable source line. |
+| `isa_over`, `wasm_over`, `source_over` | The selected boundary after crossing any nested call. |
+| `isa_out`, `wasm_out`, `source_out` | The caller. During an interrupt, `isa_out` returns to the saved worker PC. |
+| `run` | A breakpoint, fault, result or execution budget. |
+| `reset` | A fresh instance with the original arguments and compile settings. |
+
+`breakpoints` holds up to 256 native byte addresses. A breakpoint stops before
+execution. Run again to pass it once. A `budget` stop means the request used
+its 25,000 machine boundaries; send another `run` to continue. Legacy `over`
+and `out` remain available. Without a line map, source modes use Wasm boundaries.
+A backward jump can stop on the same operation or line. Source steps also stop
+when the function changes, even if the line number stays the same.
+
+`inspect` and `edit` take the same address:
+
+| `target` | `index` | `offset` | `edit.value` |
+| --- | --- | --- | --- |
+| `stack` or `global` | Absolute slot number | 0 | Decimal integer or `0x` bits in a 64-bit slot. |
+| `memory` | Memory number | Byte address | 1–256 hex pairs in address order, e.g. `"D2 04 00 00"`. |
+
+`inspect` returns `values`, up to 256 strings. At the end it returns an empty
+array. An edit replaces existing data, never code or saved frames. Input is
+limited to 768 bytes. Only a paused, nonterminal worker accepts edits.
+
+## Interrupt, rewind or inject a fault
+
+Send `action: "control"` with one of these `command` values:
+
+| Command | Other fields | Effect |
+| --- | --- | --- |
+| `inject` | `value`: 0–3 | Mark the timer (0) or an external source (1–3) pending. |
+| `timer` | `value`: period | Schedule from the current worker tick. Zero cancels future deadlines only. |
+| `page` | `index`: memory, `offset`: **page number**, `value`: rights | Deny access (0), allow reads (1), or allow reads and writes (3). |
+| `fault` | `value`: 1 | Fail the next fetch at the current worker PC. |
+| `back` | None | Replay to just before the last machine boundary, including interrupt entry or return. |
+
+Page and fetch changes require the active worker. Replay retains earlier inputs
+and discards the abandoned future. It stops recording after 100,000 boundaries
+or 1,024 changes. Reset starts a new history.
+
+## Read the reply
+
+- **Position.** `stop` is `ready`, `step`, `interrupt`, `return`, `breakpoint`,
+  `budget`, `done` or `fault`. `pc`, `sp`, `fp` and `csp` are worker byte offsets.
+  `depth` counts saved calls. `steps` counts worker steps, not handler work.
+- **Listing.** `isa[pc / 4]` gives the hex `word`, disassembly `text`, `function`
+  and numeric input count `inputs` when known. Its `op` indexes `wasm` or is
+  null. Wasm `offset` is an absolute byte offset; `line` is one-based or zero
+  when unmapped. A row's `doc` indexes `docs` for its summary, stack effect
+  and note. `exports` maps names to `functions` with signatures and entry PCs.
+- **Data.** `stack` starts at `stackBase`. `globals` starts at slot zero.
+  Both contain hex strings. `globalCount` and `memorySizes` give full extents;
+  `memory` is only a preview. Use `inspect` for exact bytes. `results` contains
+  display strings on success. `fault` explains a failed run.
+- **Interrupts.** `machine.active` selects `worker` or `irq`. During an IRQ,
+  use `machine.irq.pc`, `code`, `stack` and `frames`, not the worker listing.
+  `ie` enables delivery, `ia` marks an active interrupt, and `source` is the
+  captured source. `pending` lists requests still waiting. `events` records
+  recent changes, `hot` counts frequent worker PCs, and `back` says whether
+  replay is available.
+
+`verify` runs the original program afresh without interrupts. Its `status` is
+`match`, `mismatch` or `unavailable`; `detail` explains the comparison. The
+server refuses verification while `edited` is true because Node cannot replay
+changes made to a paused C1 machine.

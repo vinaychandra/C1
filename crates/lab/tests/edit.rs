@@ -1,5 +1,9 @@
+//! Debugger data editing and inspection without advancing the CPU.
+//! The cases distinguish live slots and bytes from state previews and the original program image.
+
 use c1_lab::{Debugger, Mode, Program};
 
+/// Rejects malformed and out-of-range writes without mutation, then checks that reset restores the original data.
 #[test]
 fn edits_touch_only_existing_data_and_reset_rebuilds_the_cpu() {
     let program = Program::load(
@@ -70,6 +74,7 @@ fn edits_touch_only_existing_data_and_reset_rebuilds_the_cpu() {
     assert!(!d.edited());
 }
 
+/// Keeps an operand inspectable after a trap without allowing it to be overwritten.
 #[test]
 fn faulted_cpu_is_read_only() {
     let p = Program::load(
@@ -86,6 +91,7 @@ fn faulted_cpu_is_read_only() {
     assert_eq!(d.inspect("stack", 0, 0).unwrap(), ["0x0000000000000003"]);
 }
 
+/// Finds slots outside the 256-slot previews by their absolute indices.
 #[test]
 fn slot_pages_are_absolute_and_not_limited_to_the_state_previews() {
     let globals = "(global (mut i64) (i64.const 7))".repeat(300);

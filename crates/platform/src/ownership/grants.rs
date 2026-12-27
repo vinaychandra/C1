@@ -1,16 +1,30 @@
+//! Borrowing windows, attenuated grants and domain retirement.
+//!
+//! Grants name original memory pages rather than frames. Delegation preserves
+//! the original grant's lifetime, while slot release is explicit recipient
+//! cleanup. Termination withdraws access before reclamation clears owned RAM.
+
 use super::*;
 
+/// Live authority over a nonempty run of original memory pages.
 #[derive(Clone, Copy)]
 pub(super) struct Grant {
+    /// Root grant whose withdrawal invalidates every derivative.
     pub(super) original: GrantId,
+    /// Domain allowed to delegate or map this handle.
     holder: DomainId,
+    /// Original memory, unchanged by delegation or remapping.
     memory: MemoryId,
+    /// Inclusive first page in the original memory.
     first: u64,
+    /// Exclusive end page in the original memory.
     end: u64,
+    /// Maximum rights available to derived grants and slots.
     rights: Rights,
 }
 
 impl Grant {
+    /// Accept only a nonempty, nonoverflowing subrange with no added rights.
     fn permits(self, first: u64, count: u64, rights: Rights) -> bool {
         first >= self.first
             && count != 0
@@ -19,23 +33,35 @@ impl Grant {
     }
 }
 
+/// One borrowed page mapping retained even after its grant is revoked.
 #[derive(Clone, Copy)]
 pub(super) struct Slot {
+    /// Exact handle required by the recipient's guarded release.
     grant: GrantId,
+    /// Root grant checked on every data access.
     pub(super) original: GrantId,
+    /// Stable original memory identity, not a physical frame.
     pub(super) memory: MemoryId,
+    /// Page index in the original memory.
     pub(super) page: u64,
+    /// Per-page permission ceiling within the window binding.
     pub(super) rights: Rights,
 }
 
+/// Fixed-size address space populated by explicit borrowed-page mappings.
 pub(super) struct Window {
+    /// Domain allowed to bind, map and release slots.
     owner: DomainId,
+    /// Address operand width for this window.
     pub(super) width: AddressWidth,
+    /// Fixed logical extent, including empty slots.
     pub(super) pages: u64,
+    /// Occupied local pages; revoked entries remain until explicitly released.
     pub(super) slots: BTreeMap<u64, Slot>,
 }
 
 impl Ownership {
+    /// Create an empty fixed-size borrowing window without allocating RAM pages.
     pub fn create_window(
         &mut self,
         holder: DomainId,
@@ -59,6 +85,7 @@ impl Ownership {
         Ok(id)
     }
 
+    /// Require active ownership before reading or changing a window's metadata.
     fn window_owned(&self, actor: DomainId, id: WindowId) -> Result<&Window, Unavailable> {
         self.live(actor)?;
         self.windows
@@ -67,6 +94,7 @@ impl Ownership {
             .ok_or(Unavailable)
     }
 
+    /// Mint a holder-local view whose rights also constrain every mapped slot.
     pub fn bind_window(
         &mut self,
         actor: DomainId,
@@ -77,6 +105,8 @@ impl Ownership {
         self.make_binding(actor, Target::Window(window), rights)
     }
 
+    /// Issue an original grant over a nonempty, fully backed owner page run.
+    /// The recipient may be suspended; page numbers are relative to the original memory.
     pub fn issue(
         &mut self,
         owner: DomainId,
@@ -112,6 +142,7 @@ impl Ownership {
         Ok(id)
     }
 
+    /// Resolve a live grant handle only for its active holder.
     fn held_grant(&self, actor: DomainId, id: GrantId) -> Result<Grant, Unavailable> {
         self.live(actor)?;
         self.grants
@@ -121,6 +152,8 @@ impl Ownership {
             .ok_or(Unavailable)
     }
 
+    /// Attenuate a held grant without changing its original lifetime or page coordinates.
+    /// Neither the page range nor rights may grow, and the recipient must be resumable.
     pub fn delegate(
         &mut self,
         holder: DomainId,
@@ -149,6 +182,8 @@ impl Ownership {
         Ok(id)
     }
 
+    /// Populate empty window slots from a held grant in one checked publication.
+    /// Both ranges are measured in pages; existing slots are never overwritten.
     #[expect(
         clippy::too_many_arguments,
         reason = "mirror the six WINDOW.MAP operands plus the trusted actor"
@@ -208,6 +243,8 @@ impl Ownership {
         Ok(())
     }
 
+    /// Withdraw an owner's original grant and every derivative, leaving slots occupied.
+    /// Pending borrowed waits become revocation faults unless already resolved.
     pub fn revoke(&mut self, owner: DomainId, original: GrantId) -> Result<(), Unavailable> {
         let g = self
             .grants
@@ -219,6 +256,7 @@ impl Ownership {
         Ok(())
     }
 
+    /// Cut off a grant family and resolve its still-pending waiters atomically.
     fn withdraw(&mut self, original: GrantId) {
         // Slots retain their expected ID, not a frame. Removing the original
         // makes every derived slot inaccessible even before recipient cleanup.
@@ -226,6 +264,7 @@ impl Ownership {
         self.cancel_grant_waits(original);
     }
 
+    /// Detect original grant coverage that prevents surrender of an owned page.
     pub(super) fn has_live_grant(&self, memory: MemoryId, page: u64) -> bool {
         self.grants.iter().any(|(id, g)| {
             *id == g.original && g.memory == memory && (g.first..g.end).contains(&page)
@@ -259,6 +298,7 @@ impl Ownership {
         Ok(())
     }
 
+    /// Require an active manager with exact host-provisioned retirement authority.
     fn require_retirement_scope(
         &self,
         manager: DomainId,
@@ -272,6 +312,7 @@ impl Ownership {
             .ok_or(Unavailable)
     }
 
+    /// Irreversibly withdraw a managed domain's access without yet freeing its RAM.
     pub fn terminate(&mut self, manager: DomainId, target: DomainId) -> Result<(), Unavailable> {
         self.require_retirement_scope(manager, target)?;
         self.withdraw_domain(target)

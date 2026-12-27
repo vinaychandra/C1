@@ -1,10 +1,26 @@
 //! Scalar C1 numeric execution on untagged slot bits.
+//!
+//! After checking target features with [`crate::validate_word`], use [`arity`]
+//! to determine how many slots to read, then [`eval`] to compute without mutating
+//! the stack. Binary inputs arrive deepest first; unary instructions ignore `b`.
+//! A 32-bit input uses only the low slot half; a 32-bit result is zero-extended
+//! into a 64-bit slot, even for negative i32 values. Floating-point slots hold
+//! IEEE 754 bits, not integer-to-float casts.
+//!
+//! Arithmetic NaNs are canonicalized, while abs, neg and copysign preserve their
+//! payloads. Integer faults and invalid conversions return a cause code so the
+//! caller can leave its operands intact.
 
+/// Cause for an unassigned numeric word or nonzero reserved padding.
 const ILLEGAL_INSTRUCTION: u16 = 0x00;
+/// Cause shared by integer division and remainder with a zero divisor.
 const INTEGER_DIVIDE_BY_ZERO: u16 = 0x10;
+/// Cause for signed minimum divided by minus one.
 const INTEGER_OVERFLOW: u16 = 0x11;
+/// Cause for a trapping float-to-integer conversion outside the destination range.
 const INVALID_CONVERSION: u16 = 0x12;
 
+/// Extract the numeric group and selector bytes, leaving padding checks to the caller.
 fn fields(word: u32) -> (u8, u8) {
     ((word >> 24) as u8, (word >> 16) as u8)
 }
@@ -29,6 +45,7 @@ pub fn arity(word: u32) -> Option<usize> {
 
 /// Evaluates one numeric word. `a` is the deeper (or unary) operand;
 /// errors return the C1 cause code without producing a slot result.
+/// Feature admission is the caller's responsibility, and unary words ignore `b`.
 pub fn eval(word: u32, a: u64, b: u64) -> Result<u64, u16> {
     arity(word).ok_or(ILLEGAL_INSTRUCTION)?;
     Ok(match fields(word) {
@@ -45,8 +62,7 @@ pub fn eval(word: u32, a: u64, b: u64) -> Result<u64, u16> {
     })
 }
 
-// The two integer widths share identical selector order. Operate at the
-// selected width before widening the result to the slot width.
+/// Compare at the selected integer width and return a boolean slot containing zero or one.
 macro_rules! int_cmp {
     ($op:expr, $a:expr, $b:expr, $u:ty, $s:ty) => {{
         let (a, b) = ($a as $u, $b as $u);
@@ -68,6 +84,8 @@ macro_rules! int_cmp {
     }};
 }
 
+/// Apply width-limited integer arithmetic, masking shifts and preserving division faults.
+/// Results widen as unsigned bits so an i32 result leaves the upper slot half clear.
 macro_rules! int_ops {
     ($op:expr, $a:expr, $b:expr, $u:ty, $s:ty) => {{
         let (a, b) = ($a as $u, $b as $u);
@@ -100,6 +118,7 @@ macro_rules! int_ops {
     }};
 }
 
+/// Evaluate an admitted integer selector, including wrapping and sign-extension forms.
 fn int_eval(op: u8, a: u64, b: u64) -> Result<u64, u16> {
     Ok(match op {
         0x45..=0x4f => int_cmp!(op - 0x45, a, b, u32, i32),
@@ -117,10 +136,11 @@ fn int_eval(op: u8, a: u64, b: u64) -> Result<u64, u16> {
     })
 }
 
-// Keep f32 arithmetic at f32 precision. Use raw bit operations for sign-only
-// selectors so even signaling NaNs retain their payloads.
+/// Generate precision-specific arithmetic with canonical NaNs and payload-preserving sign edits.
+/// Keeping f32 calculations at f32 precision avoids an extra rounding step.
 macro_rules! float_ops {
     ($f:ty, $u:ty, $sign:expr, $nan:expr, $bits:ident, $cmp:ident, $ops:ident) => {
+        /// Encode an arithmetic result, replacing any NaN with the canonical quiet NaN.
         fn $bits(value: $f) -> $u {
             if value.is_nan() {
                 $nan
@@ -129,6 +149,7 @@ macro_rules! float_ops {
             }
         }
 
+        /// Compare floating values and return a boolean slot; only inequality accepts NaN.
         fn $cmp(op: u8, a: $u, b: $u) -> u64 {
             let (a, b) = (<$f>::from_bits(a), <$f>::from_bits(b));
             u64::from(match op {
@@ -142,7 +163,9 @@ macro_rules! float_ops {
             })
         }
 
+        /// Evaluate a floating selector, preserving signed zero and sign-operation payloads.
         fn $ops(op: u8, a: $u, b: $u) -> $u {
+            /// Sign-bit mask for the instantiated floating-point precision.
             const SIGN: $u = $sign;
             match op {
                 0 => return a & !SIGN,
@@ -192,10 +215,11 @@ float_ops!(
     ops_f64
 );
 
-// FP.SAT orders conversions by destination width, source width, then signedness.
-// Normalize trapping selectors to that same order. Widening f32 exactly to f64
-// preserves every finite source value, including subnormals and both zeros.
+/// Truncate to integer bits using FP.SAT order: destination width, source width, signedness.
+/// Trapping forms check the truncated value; saturating forms clamp and map NaN to zero.
 fn trunc_to_int(op: u8, a: u64, saturating: bool) -> Result<u64, u16> {
+    // Trapping selectors are normalized to FP.SAT order by the caller.
+    // Widening f32 exactly preserves finite values, subnormals and both zeros.
     let value = if op & 2 == 0 {
         f64::from(f32::from_bits(a as u32))
     } else {
@@ -228,6 +252,7 @@ fn trunc_to_int(op: u8, a: u64, saturating: bool) -> Result<u64, u16> {
     })
 }
 
+/// Convert integer or float bits directly to the destination precision, canonicalizing NaNs.
 fn convert_to_float(op: u8, a: u64) -> u64 {
     // Convert directly to the destination precision to avoid double rounding.
     match op {
@@ -245,18 +270,22 @@ fn convert_to_float(op: u8, a: u64) -> u64 {
     }
 }
 
+/// Bit-exact arithmetic checks, including selector holes and boundary fault causes.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Build a numeric instruction with zero reserved padding.
     fn word(group: u32, op: u32) -> u32 {
         (group << 24) | (op << 16)
     }
 
+    /// Evaluate an FP selector using raw slot bits for both inputs.
     fn fp(op: u32, a: u64, b: u64) -> Result<u64, u16> {
         eval(word(9, op), a, b)
     }
 
+    /// Both precisions follow selector order, ties-to-even rounding and narrow input masking.
     #[test]
     fn floating_comparisons_and_operations_match_selector_order() {
         for (cmp, ops, bits) in [
@@ -294,6 +323,7 @@ mod tests {
         );
     }
 
+    /// NaN arithmetic canonicalizes, but sign-only operations keep the original payload bits.
     #[test]
     fn floating_nan_arithmetic_is_canonical_but_sign_operations_preserve_payloads() {
         for (cmp, ops, nan, sign, canonical, one, infinity) in [
@@ -336,6 +366,7 @@ mod tests {
         }
     }
 
+    /// Signed zeros survive rounding and min/max, and subnormal arithmetic is not flushed.
     #[test]
     fn floating_zero_and_subnormal_results_preserve_bits() {
         for (ops, sign, one, infinity) in [
@@ -355,6 +386,7 @@ mod tests {
         }
     }
 
+    /// Boundary values distinguish truncation-before-range-check from saturation and faults.
     #[test]
     fn float_to_integer_truncates_toward_zero_or_returns_the_conversion_cause() {
         for (i, (op, lo, hi, max_slot, edge_slot)) in [
@@ -457,6 +489,7 @@ mod tests {
         assert_eq!(fp(0xab, 4294967295.75_f64.to_bits(), 0), Ok(0xffff_ffff));
     }
 
+    /// Conversion edge bits expose double rounding, lost zero signs and noncanonical NaNs.
     #[test]
     fn conversions_to_float_round_at_destination_precision_and_canonicalize_nan() {
         for (op, a, expected) in [
@@ -496,6 +529,7 @@ mod tests {
         }
     }
 
+    /// Exhaustive non-INT selector checks reject holes and every reserved padding bit.
     #[test]
     fn floating_decode_accepts_only_assigned_selectors_and_zero_padding() {
         let fp_binary = [0x5b..=0x66, 0x92..=0x98, 0xa0..=0xa6];
@@ -527,10 +561,12 @@ mod tests {
         }
     }
 
+    /// Evaluate an INT selector without duplicating instruction packing in each assertion.
     fn int(op: u32, a: u64, b: u64) -> Result<u64, u16> {
         eval(word(8, op), a, b)
     }
 
+    /// INT arity and execution agree on assigned selectors and reject nonzero padding.
     #[test]
     fn integer_decode_rejects_every_unassigned_selector_and_nonzero_padding() {
         let unary = [
@@ -557,6 +593,7 @@ mod tests {
         }
     }
 
+    /// Dirty upper bits, negative operands and oversized shifts expose width or ordering errors.
     #[test]
     fn integer_selectors_match_their_order_and_width() {
         let a32 = 0xfeed_beef_ffff_fff9;
@@ -624,6 +661,7 @@ mod tests {
         }
     }
 
+    /// Signed division overflow must not turn the corresponding remainder into a fault.
     #[test]
     fn integer_division_faults_but_signed_minimum_remainder_is_zero() {
         for (start, min, minus_one) in [

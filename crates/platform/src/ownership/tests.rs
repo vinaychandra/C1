@@ -1,5 +1,8 @@
+//! Ownership invariants across aliasing, wait ordering and backing retirement.
+
 use super::*;
 
+/// Growth updates every owner view without filling old holes or changing fixed windows.
 #[test]
 fn growth_publishes_only_a_zeroed_suffix_and_windows_have_fixed_size() {
     let mut s = Ownership::new(2);
@@ -32,6 +35,7 @@ fn growth_publishes_only_a_zeroed_suffix_and_windows_have_fixed_size() {
     assert_eq!(s.size(owner, w), Ok(1));
 }
 
+/// Only the wait's holder can abandon it, after which notification and surrender see no reference.
 #[test]
 fn abandoning_a_wait_retires_its_reference_without_spending_a_wake() {
     let mut s = Ownership::new(1);
@@ -49,6 +53,7 @@ fn abandoning_a_wait_retires_its_reference_without_spending_a_wake() {
     s.surrender(a, m, 0).unwrap();
 }
 
+/// The first serialized event wins across aliases, even while a waiter is suspended.
 #[test]
 fn wait_grant_cutoff_and_notify_commit_in_either_order() {
     for revoke_first in [true, false] {
@@ -109,6 +114,7 @@ fn wait_grant_cutoff_and_notify_commit_in_either_order() {
     }
 }
 
+/// Mismatch beats zero timeout, and only unresolved owner waits block surrender.
 #[test]
 fn wait_compares_before_zero_timeout_and_owner_must_quiesce() {
     let mut s = Ownership::new(1);
@@ -133,6 +139,7 @@ fn wait_compares_before_zero_timeout_and_owner_must_quiesce() {
     s.surrender(a, m, 0).unwrap();
 }
 
+/// Narrow updates truncate comparisons and preserve adjacent bytes without pooling alias rights.
 #[test]
 fn narrow_rmw_is_serialized_across_aliases_without_combining_rights() {
     let mut s = Ownership::new(1);
@@ -183,6 +190,7 @@ fn narrow_rmw_is_serialized_across_aliases_without_combining_rights() {
     assert_eq!(s.load(a, ro, 4, 0, Width::B2, true), Ok(0x7709));
 }
 
+/// Intermediary death preserves descendants, but root withdrawal closes only its grant family.
 #[test]
 fn grant_lifetime_is_original_not_intermediary_or_slot() {
     let mut s = Ownership::new(2);
@@ -249,6 +257,7 @@ fn grant_lifetime_is_original_not_intermediary_or_slot() {
     assert_eq!(s.size(recv, b), Ok(3));
 }
 
+/// Suspension cannot authorize reclaim; terminated backing is cleared before a fresh owner sees it.
 #[test]
 fn termination_and_clear_precede_reassignment() {
     let mut s = Ownership::new(1);
@@ -286,6 +295,7 @@ fn termination_and_clear_precede_reassignment() {
     assert_eq!(s.load(mgr, b2, 0, 0, Width::B1, false), Ok(0));
 }
 
+/// Root grant coverage pins pages, and exhausted reacquisition leaves other pages unchanged.
 #[test]
 fn surrender_conflicts_with_original_run_and_failed_reacquire_is_local() {
     let mut s = Ownership::new(2);
@@ -317,6 +327,7 @@ fn surrender_conflicts_with_original_run_and_failed_reacquire_is_local() {
     );
 }
 
+/// Physical relocation preserves borrowed bytes while invalidating the old optimistic guard.
 #[test]
 fn published_remap_preserves_original_aliases_and_version() {
     let mut s = Ownership::new(2);
@@ -338,6 +349,7 @@ fn published_remap_preserves_original_aliases_and_version() {
     assert_eq!(s.load(peer, alias, 15, 0, Width::B1, false), Ok(87));
 }
 
+/// Split-store faults leave the lower page untouched, with alignment checked before backing.
 #[test]
 fn split_store_preflights_both_pages_in_address_order() {
     let mut s = Ownership::new(2);
@@ -368,6 +380,7 @@ fn split_store_preflights_both_pages_in_address_order() {
     assert_eq!((e.cause, e.address), (0x23, 0xfffc));
 }
 
+/// Repairing a hole neither changes the captured fault's retryability nor restores old bytes.
 #[test]
 fn hole_fault_stays_nonretryable_after_zeroed_reacquisition() {
     let mut s = Ownership::new(1);

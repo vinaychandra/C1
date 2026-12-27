@@ -1,13 +1,18 @@
+//! Exclusive fault ownership, delayed acceptance, and immutable retry classification.
+
 use super::*;
+/// Build distinct feature-free workers without modeling physical stack contents.
 fn spec(n: u64) -> ContextSpec {
     ContextSpec::worker(n, n, n, 0)
 }
+/// Restrict a fixture scheduling grant to one domain lifetime.
 fn p(power: Power, d: DomainId) -> Permission {
     Permission {
         power,
         scope: Scope::Domain(d),
     }
 }
+/// Start two workers sharing recovery, with an external scheduler able to resume either domain.
 fn setup() -> (Contexts, ContextId, ContextId, ContextId, ContextId) {
     let mut m = Contexts::new([0]);
     let d = m.provision_domain([]).unwrap();
@@ -27,6 +32,7 @@ fn setup() -> (Contexts, ContextId, ContextId, ContextId, ContextId) {
     m.bootstrap(0, a).unwrap();
     (m, a, b, h, scheduler)
 }
+/// Preemption preserves accepted diagnostics while a second worker's occurrence waits independently.
 #[test]
 fn c6_handler_event_survives_preemption_and_delayed_acceptance() {
     let (mut m, a, b, h, s) = setup();
@@ -73,6 +79,7 @@ fn c6_handler_event_survives_preemption_and_delayed_acceptance() {
         Status::Unavailable
     );
 }
+/// Recovery failure retires its accepted worker, not unrelated deferred faults.
 #[test]
 fn c3_handler_fault_retires_accepted_worker_but_preserves_pending() {
     let (mut m, a, b, h, s) = setup();
@@ -90,6 +97,7 @@ fn c3_handler_fault_retires_accepted_worker_but_preserves_pending() {
     assert_eq!(m.state(b), Some(State::Suspended));
     assert_eq!(m.switch(0, b), Transition::Stayed(Status::Unavailable));
 }
+/// Completed repair cannot override a fault's immutable nonretryable classification.
 #[test]
 fn language_hole_and_uncertain_physical_faults_never_retry() {
     for fault in [

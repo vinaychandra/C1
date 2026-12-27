@@ -1,8 +1,19 @@
-//! Independent DRAFT2-ISA §6.3 boundary campaign. No decoder-derived signatures.
+//! Check precise faults and refusal boundaries for all 26 checked requests.
+//!
+//! The literal DRAFT2-ISA §6.3 manifest supplies selectors and stack arities,
+//! independently of the decoder and dispatch table. The fixtures issue raw
+//! `E030` words. Start with `all_26_irq_exposes_inputs_before_and_results_after_refusal`:
+//! the same handler runs before issue and after commit, so the worker must
+//! resume with either the intact inputs or the complete refusal result.
+//!
+//! Fault tests distinguish an instruction that never retires from a refusal
+//! that consumes the inputs and advances the PC. `effects` then supplies valid
+//! plans and observes actual effects, guarding against an always-refuse implementation.
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{contexts::*, devices::*, machine::*};
 
+/// Spec-derived selector and operand counts in 64-bit slots, including status in the outputs.
 #[derive(Clone, Copy, Debug)]
 struct Form {
     selector: u32,
@@ -11,7 +22,7 @@ struct Form {
     outputs: usize,
 }
 
-// Literal specification manifest; adding a decoder arm cannot silently add coverage.
+/// Literal specification manifest; adding a decoder arm cannot silently add coverage.
 const FORMS: [Form; 26] = [
     Form {
         selector: 0x0001,
@@ -172,6 +183,7 @@ const FORMS: [Form; 26] = [
 ];
 const CANARY: u64 = 0xfeed_beef_dead_cafe;
 
+/// Wraps raw words in a `run` entry with the requested number of initial operand slots.
 fn image(words: &[u32], params: usize) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -183,6 +195,7 @@ fn image(words: &[u32], params: usize) -> Image {
     image.exports.insert("run".into(), 0);
     image
 }
+/// Boots a lone worker with an explicit operand capacity in bytes and no checked-request authority.
 fn plain<'a>(code: &'a Image, args: &[u64], bytes: usize) -> (Machine<'a>, ContextId, DomainId) {
     let mut contexts = Contexts::new([c1_isa::DEFAULT_FEATURES]);
     let owner = contexts
@@ -208,9 +221,11 @@ fn plain<'a>(code: &'a Image, args: &[u64], bytes: usize) -> (Machine<'a>, Conte
     m.contexts.bootstrap(0, w).unwrap();
     (m, w, owner)
 }
+/// Requires an ordinary retired instruction at the given context and byte PC.
 fn instruction(m: &mut Machine<'_>, w: ContextId, pc: u64) {
     assert_eq!(m.step().unwrap(), Step::Instruction { context: w, pc });
 }
+/// Checks the precise cause and confirms that the faulting context keeps its PC and operands.
 fn preserved_fault(m: &mut Machine<'_>, w: ContextId, cause: u16, args: &[u64]) {
     let pc = m.cpu(w).unwrap().pc;
     let Step::Fault { context, fault, .. } = m.step().unwrap() else {
@@ -221,6 +236,7 @@ fn preserved_fault(m: &mut Machine<'_>, w: ContextId, cause: u16, args: &[u64]) 
     assert_eq!(m.cpu(w).unwrap().pc, pc);
     assert_eq!(m.cpu(w).unwrap().stack, args);
 }
+/// Every partial input list, not just an empty stack, must fault without consuming operands.
 #[test]
 fn all_26_every_input_shortfall_is_precise() {
     for form in FORMS {
@@ -233,6 +249,7 @@ fn all_26_every_input_shortfall_is_precise() {
     }
 }
 
+/// A fetch fault must win even when the unavailable instruction would also underflow.
 #[test]
 fn all_26_fetch_failures_precede_request_and_stack_checks() {
     for form in FORMS {
@@ -246,6 +263,7 @@ fn all_26_fetch_failures_precede_request_and_stack_checks() {
     }
 }
 
+/// A full stack faults on the extra output slot before the null launch can be refused.
 #[test]
 fn domain_create_output_peak_fault_precedes_missing_launch_refusal() {
     let code = image(&[0xe0300001], 2);
@@ -254,8 +272,7 @@ fn domain_create_output_peak_fault_precedes_missing_launch_refusal() {
     preserved_fault(&mut m, w, 0x30, &args);
 }
 
-// Two native IRQ episodes, each completes source zero through the actual controller.
-// The second consumes the persistent result of the first IRQ.RETURN.
+/// Builds two native source-zero completions; reentry first drops the previous `IRQ.RETURN` status.
 fn handler() -> Image {
     image(
         &[
@@ -265,6 +282,7 @@ fn handler() -> Image {
         1,
     )
 }
+/// Enables source zero and core IE, routing delivery to a handler with controller-bank access.
 fn install_irq<'a>(m: &mut Machine<'a>, d: DomainId, code: &'a Image) -> (ContextId, u64) {
     let ctl = m
         .devices
@@ -290,6 +308,7 @@ fn install_irq<'a>(m: &mut Machine<'a>, d: DomainId, code: &'a Image) -> (Contex
     m.contexts.exchange_ie(0, 1).unwrap();
     (h, ctl)
 }
+/// Claims, completes and returns without disturbing the worker's PC, frame base or operands.
 fn interrupt(m: &mut Machine<'_>, w: ContextId, h: ContextId, ctl: u64) {
     let cpu = m.cpu(w).unwrap();
     let (pc, fp, stack) = (cpu.pc, cpu.fp, cpu.stack.clone());
@@ -318,6 +337,7 @@ fn interrupt(m: &mut Machine<'_>, w: ContextId, h: ContextId, ctl: u64) {
     assert!(!m.devices.ia());
 }
 
+/// The first IRQ preserves inputs; after refusal, the second preserves results through continuation.
 #[test]
 fn all_26_irq_exposes_inputs_before_and_results_after_refusal() {
     for form in FORMS {
@@ -339,6 +359,7 @@ fn all_26_irq_exposes_inputs_before_and_results_after_refusal() {
     }
 }
 
+/// Filling the stack leaves room for equal or shrinking results; only a net increase faults.
 #[test]
 fn all_26_exact_capacity_preflight_uses_net_output_peak() {
     for form in FORMS {
@@ -356,6 +377,7 @@ fn all_26_exact_capacity_preflight_uses_net_output_peak() {
     }
 }
 
+/// An eligible IRQ runs before a failing fetch, and the untouched request still faults after return.
 #[test]
 fn all_26_pending_irq_precedes_injected_request_fetch_failure() {
     for form in FORMS {
@@ -371,6 +393,7 @@ fn all_26_pending_irq_precedes_injected_request_fetch_failure() {
     }
 }
 
+/// Enough words below the frame base cannot satisfy a callee's missing inputs, even after IRQ return.
 #[test]
 fn all_26_callee_underflow_cannot_consume_caller_slots() {
     for form in FORMS {
@@ -394,6 +417,7 @@ fn all_26_callee_underflow_cannot_consume_caller_slots() {
     }
 }
 
+/// IRQs around a refusal must preserve the continuation for `RETURN.PLACED` to resume the caller.
 #[test]
 fn all_26_nested_request_irq_preserves_private_return_continuation() {
     for form in FORMS {
@@ -438,6 +462,7 @@ fn all_26_nested_request_irq_preserves_private_return_continuation() {
 #[path = "request_boundaries/effects.rs"]
 mod effects;
 
+/// Predicts the full refusal stack: lower canary, zeroed non-status outputs and status one.
 fn refusal(form: Form) -> Vec<u64> {
     let mut expected = vec![CANARY];
     expected.extend(std::iter::repeat_n(0, form.outputs - 1));
@@ -445,6 +470,7 @@ fn refusal(form: Form) -> Vec<u64> {
     expected
 }
 
+/// Unresolvable operands yield the exact refusal at the next PC without a context switch.
 #[test]
 fn all_26_null_and_unresolvable_requests_have_exact_refusal_successors() {
     for form in FORMS {

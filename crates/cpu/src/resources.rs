@@ -1,3 +1,9 @@
+//! Global/table execution and trusted resource lifecycle adapters.
+//!
+//! Native accesses select either owned storage or attached [`SharedBindings`].
+//! Shared table growth first acquires an exclusive lease, installs backing, then
+//! initializes the unpublished suffix before publishing SIZE. Backing capacity
+//! alone never makes an entry visible to an ordinary table access.
 use super::Cpu;
 use c1_isa::Fault;
 mod shared;
@@ -76,6 +82,7 @@ impl Cpu<'_> {
         }
     }
 
+    /// Release this CPU's growth lease only after the target SIZE was published.
     pub fn finish_table_growth(&mut self, index: usize) -> Result<(), String> {
         let shared = self
             .shared
@@ -90,6 +97,8 @@ impl Cpu<'_> {
         Ok(())
     }
 
+    /// Resolve direct or protected indirect byte offsets and transfer a global value.
+    /// Narrow writes preserve the other half of the defining eight-byte word.
     pub(super) fn global(&mut self, w: u32) -> Result<(), Fault> {
         let op = w >> 24;
         let ext = op >= 0x30;
@@ -159,6 +168,8 @@ impl Cpu<'_> {
         }
         Ok(())
     }
+    /// Execute trusted suffix initialization or monotonic SIZE publication.
+    /// Shared storage additionally requires the exact current grower's lease.
     pub(super) fn table_publish(&mut self, w: u32) -> Result<(), Fault> {
         if !self.config.trusted_table_growth {
             return Err(self.fault(0, w as u64, 0));
@@ -217,6 +228,8 @@ impl Cpu<'_> {
         }
         Ok(())
     }
+    /// Access only published table entries, or read a table/memory's visible extent.
+    /// Memory size is measured in 64 KiB pages; table size counts entries.
     pub(super) fn table_or_size(
         &mut self,
         w: u32,

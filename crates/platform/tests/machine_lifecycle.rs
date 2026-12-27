@@ -1,9 +1,14 @@
+//! Native retirement and release across protected contexts and memory ownership.
+//! Retirement ends execution and withdraws domain backing; release removes the
+//! retired context's resident CPU and invalidates its handle.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
 #[path = "support/irq.rs"]
 mod irq;
 
+/// Builds a native entry with space for lifecycle operands and returned status.
 fn image(words: &[u32], params: usize) -> Image {
     let mut i = Image {
         words: words.to_vec(),
@@ -18,6 +23,7 @@ fn image(words: &[u32], params: usize) -> Image {
     i.exports.insert("run".into(), 0);
     i
 }
+/// Installs a worker with an explicit stack identity and boot arguments.
 fn provision<'a>(
     m: &mut Machine<'a>,
     d: DomainId,
@@ -35,9 +41,11 @@ fn provision<'a>(
     )
     .unwrap()
 }
+/// Keeps a small native image alive for fixtures that construct it at the call site.
 fn code(words: &[u32], params: usize) -> &'static Image {
     Box::leak(Box::new(image(words, params)))
 }
+/// Limits the caller's management power to one target domain.
 fn permission(power: Power, domain: DomainId) -> Permission {
     Permission {
         power,
@@ -45,6 +53,7 @@ fn permission(power: Power, domain: DomainId) -> Permission {
     }
 }
 
+/// Missing power or failed backing withdrawal must not partially retire the target's protected context.
 #[test]
 fn refusal_checks_current_scope_and_preserves_backing() {
     use c1_platform::ownership::{AddressWidth, Rights, Width};
@@ -95,6 +104,7 @@ fn refusal_checks_current_scope_and_preserves_backing() {
     }
 }
 
+/// A delegated load survives retirement of the relay, but faults precisely after retirement of the memory owner.
 #[test]
 fn delegated_native_access_survives_intermediate_death_not_owner_death() {
     use c1_platform::ownership::{AddressWidth, Rights, Width};
@@ -195,6 +205,7 @@ fn delegated_native_access_survives_intermediate_death_not_owner_death() {
     }
 }
 
+/// Self-retirement saves no success result or next PC; the core runs its successor or stops fatally.
 #[test]
 fn self_retirement_never_commits_a_resumable_successor() {
     for successor in [false, true] {
@@ -231,6 +242,7 @@ fn self_retirement_never_commits_a_resumable_successor() {
     }
 }
 
+/// Retirement of the active IRQ domain refuses, and native return still resumes the suspended worker.
 #[test]
 fn active_irq_refuses_retirement_without_losing_continuation() {
     let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
@@ -275,6 +287,7 @@ fn active_irq_refuses_retirement_without_losing_continuation() {
     assert_eq!(m.contexts.masks(0), Some((true, false)));
 }
 
+/// A live target or missing release power leaves the resident CPU, protected state and masks intact.
 #[test]
 fn release_refuses_live_or_unauthorized_targets() {
     for retired in [false, true] {
@@ -309,6 +322,7 @@ fn release_refuses_live_or_unauthorized_targets() {
     }
 }
 
+/// After the IRQ-bracketed release, both a repeated release and an attempted switch to that handle refuse.
 #[test]
 fn release_discards_retired_cpu_and_stale_handles() {
     let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
@@ -365,6 +379,7 @@ fn release_discards_retired_cpu_and_stale_handles() {
     assert_eq!(m.cpu(caller).unwrap().stack, [1]);
 }
 
+/// A missing lifecycle operand faults at the request PC without changing the stack or memory backing.
 #[test]
 fn lifecycle_stack_preflight_does_not_withdraw_a_target() {
     use c1_platform::ownership::{AddressWidth, Rights};
@@ -399,6 +414,7 @@ fn lifecycle_stack_preflight_does_not_withdraw_a_target() {
     }
 }
 
+/// Success retires the victim and closes the matching ownership binding even when the two ID spaces differ.
 #[test]
 fn native_retirement_withdraws_backing_before_reporting_success() {
     use c1_platform::ownership::{AddressWidth, Rights, Width};

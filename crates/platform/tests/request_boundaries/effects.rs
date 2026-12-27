@@ -1,10 +1,17 @@
-//! Valid, immutable plan controls: do not mistake all-zero refusal for useful execution.
+//! Check that native requests produce real effects with valid one-shot inputs.
+//!
+//! For example, assigning a timer bank must yield a handle that can read its
+//! frequency across an IRQ; withdrawing it must close access, and replaying
+//! the consumed approval must refuse. Other witnesses reuse the original
+//! approval or plan after a fault or denial to show it was not consumed.
 use super::*;
 use c1_platform::ownership::{AddressWidth, Rights, Width};
 
+/// Pairs a fixture authority with its exact target scope.
 fn permission(power: Power, scope: Scope) -> Permission {
     Permission { power, scope }
 }
+/// Provisions a one-core machine with a page budget and an actor that can schedule and enable IRQs.
 fn machine<'a>(powers: &[Power], pages: usize) -> (Machine<'a>, DomainId) {
     let mut contexts = Contexts::new([c1_isa::DEFAULT_FEATURES]);
     let owner = contexts
@@ -23,6 +30,7 @@ fn machine<'a>(powers: &[Power], pages: usize) -> (Machine<'a>, DomainId) {
         owner,
     )
 }
+/// Installs a worker with literal request arguments and fixture-selected resource identities.
 fn provision<'a>(
     m: &mut Machine<'a>,
     d: DomainId,
@@ -41,6 +49,8 @@ fn provision<'a>(
     .unwrap()
 }
 
+/// Dropping authority in an IRQ denies the resumed assignment.
+/// An authorized witness still uses the same approval and bank.
 #[test]
 fn native_irq_authority_drop_denies_valid_assignment_without_consuming_approval() {
     let code = image(&[0xe0300060], 4);
@@ -127,6 +137,7 @@ fn native_irq_authority_drop_denies_valid_assignment_without_consuming_approval(
     );
 }
 
+/// Refusing a foreign request leaves backing unchanged and the plan usable by its owner.
 #[test]
 fn foreign_memory_plan_refusal_preserves_allocation_for_its_owner() {
     let code = image(&[0xe0300030], 5);
@@ -174,6 +185,7 @@ fn foreign_memory_plan_refusal_preserves_allocation_for_its_owner() {
     assert_eq!(m.ownership_mut().size(actor, binding).unwrap(), 2);
 }
 
+/// A retired handle yields only refusal status; its replacement still serves timer reads.
 #[test]
 fn stale_assignment_cannot_withdraw_replacement_or_disclose_a_new_handle() {
     let code = image(
@@ -232,6 +244,7 @@ fn stale_assignment_cannot_withdraw_replacement_or_disclose_a_new_handle() {
     assert_eq!(m.devices.read(d.raw(), new, 16, 8), Ok(TIMER_FREQUENCY_HZ));
 }
 
+/// Creation across IRQs leaves a suspended root that executes when switched to; replay refuses.
 #[test]
 fn sealed_domain_launch_commits_once_across_both_irq_boundaries() {
     let code = image(
@@ -288,10 +301,9 @@ fn sealed_domain_launch_commits_once_across_both_irq_boundaries() {
     assert_eq!(m.cpu(root).unwrap().stack, [42]);
 }
 
+/// Recovery can launch with the same one-shot approval after any of the three precise faults.
 #[test]
 fn valid_launch_survives_fetch_underflow_and_output_preflight_failures() {
-    // Recovery issues the identical sealed launch after each failed first attempt.
-    // Its success proves preflight/fetch did not consume the one-shot approval.
     for cause in [0x60, 0x31, 0x30] {
         let code = image(&[0xe0300001], usize::from(cause != 0x31));
         let recovery = image(&[0xe0300001], 1);
@@ -355,6 +367,7 @@ fn valid_launch_survives_fetch_underflow_and_output_preflight_failures() {
     }
 }
 
+/// Assignment opens timer MMIO across IRQs, withdrawal closes it, and replay cannot reopen it.
 #[test]
 fn device_assignment_and_withdrawal_have_real_effects_across_irqs() {
     // Keep exact original operands for an explicit replay after assignment.
@@ -412,6 +425,7 @@ fn device_assignment_and_withdrawal_have_real_effects_across_irqs() {
     );
 }
 
+/// Growth preserves the original word and exposes zeroed samples in the new page; replay refuses.
 #[test]
 fn memory_growth_plan_preserves_prefix_zeroes_suffix_and_cannot_replay_after_irq() {
     let code = image(

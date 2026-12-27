@@ -1,7 +1,10 @@
+//! Division helper layout, source attribution, and operand-stack preflight.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{Ty, branch_target, record_address};
 use c1_translate::{translate, translate_with_features};
 
+/// Give each expansion its own Wasm origin and reject a short stack before changing the call frame.
 #[test]
 fn nested_helpers_keep_distinct_call_site_origins_and_fit_their_declared_frames() {
     let bytes = wat::parse_str(
@@ -109,6 +112,7 @@ fn nested_helpers_keep_distinct_call_site_origins_and_fit_their_declared_frames(
     assert_eq!((cpu.pc, cpu.stack, cpu.fp, cpu.depth), before);
 }
 
+/// Ignore dirty upper input bits and return a zero-extended `i32` remainder in either profile.
 #[test]
 fn i32_remainders_produce_width_clean_slots() {
     for op in ["rem_s", "rem_u"] {

@@ -2,25 +2,49 @@
 use super::*;
 use ownership::{MappingVersion, MemoryId, Unavailable};
 
+/// Exact backing operation approved by the host, without exposing physical frame addresses.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Allocation {
-    Grow { old: u64, new: u64 },
-    Reacquire { page: u64 },
-    Remap { page: u64 },
+    /// Publish an ordinary memory's larger visible extent.
+    Grow {
+        /// Expected current extent in pages.
+        old: u64,
+        /// Approved new extent in pages.
+        new: u64,
+    },
+    /// Restore zeroed backing to one surrendered page.
+    Reacquire {
+        /// Logical page index within the owned memory.
+        page: u64,
+    },
+    /// Replace backing for one page under an expected mapping version.
+    Remap {
+        /// Logical page index whose backing is replaced.
+        page: u64,
+    },
 }
 
+/// One-use backing approval tied to an exact owner, memory, and mapping generation.
 #[derive(Clone, Copy)]
 struct Plan {
+    /// Context-domain lifetime allowed to consume the plan.
     owner: DomainId,
+    /// Owned memory object, not a local CPU memory index.
     memory: MemoryId,
+    /// Mapping version captured at approval and rechecked at issue.
     version: MappingVersion,
+    /// Exact extent or page operation the host approved.
     allocation: Allocation,
 }
 
+/// Host-defined permission operands and pending authoritative backing approvals.
 #[derive(Default)]
 pub(super) struct Management {
+    /// Immutable native power/scope operand meanings; registration grants no authority.
     permissions: BTreeMap<(u32, u64), Permission>,
+    /// Backing plans removed only after successful publication.
     plans: BTreeMap<u64, Plan>,
+    /// Monotonic plan identity counter.
     next: u64,
 }
 

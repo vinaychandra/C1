@@ -1,33 +1,58 @@
+//! Shared table descriptors separate backed capacity from published SIZE.
+//!
+//! A growth ticket owns one exact lease across all aliases. Backing reservation
+//! creates an uninstalled plan; commit compares capacity under the descriptor lock
+//! and preserves intervening entry writes. Publication requires every suffix entry
+//! initialized. Suspension retains the lease; only successful finish or confirmed
+//! termination releases it.
 use c1_isa::Table;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// Protected identity of an authoritative descriptor; cloning never copies entries.
 #[derive(Clone, Debug)]
-pub struct TableHandle(pub(super) Arc<Mutex<TableState>>);
+pub struct TableHandle(
+    /// One authoritative allocation and lifecycle lock shared by every alias.
+    pub(super) Arc<Mutex<TableState>>,
+);
 
+/// Descriptor state serialized with entry accesses, publication and retirement.
 #[derive(Debug)]
 pub(super) struct TableState {
+    /// False after explicit retirement; retained handles then reject access.
     pub live: bool,
+    /// Whether native table indices use all 64 bits rather than the low 32.
     pub wide: bool,
+    /// Optional declared maximum entry count.
     pub maximum: Option<u64>,
+    /// Owned backing; length is usable capacity, not necessarily visible SIZE.
     pub entries: Vec<u64>,
+    /// Published prefix length accessible to ordinary table operations.
     pub size: usize,
+    /// Exclusive grower state retained across suspension.
     growth: Option<Growth>,
 }
 
+/// Unpublished suffix and initialization evidence for one growth lease.
 #[derive(Debug)]
 struct Growth {
+    /// Non-reused identity that distinguishes this lease from later growers.
     identity: Arc<()>,
+    /// Published SIZE when the lease began.
     base: usize,
+    /// Exact SIZE this lease may publish.
     target: usize,
+    /// One bit per suffix entry, preventing publication across initialization gaps.
     initialized: Vec<bool>,
 }
 
 /// Opaque trusted-host receipt for one grower, not a guest capability.
 #[derive(Clone, Debug)]
 pub struct GrowthTicket {
+    /// Descriptor on which this ticket's lease was acquired.
     table: TableHandle,
+    /// Lease identity checked under the descriptor lock.
     identity: Arc<()>,
+    /// Original published SIZE returned to the grow operation's caller.
     old: u64,
 }
 
@@ -35,12 +60,16 @@ pub struct GrowthTicket {
 /// It cannot be cloned, redirected, or reused after successful installation.
 #[derive(Debug)]
 pub struct TableBackingPlan {
+    /// Exact table and lease authorized to consume this reservation.
     ticket: GrowthTicket,
+    /// Backed entry count that must still match at installation.
     expected: u64,
+    /// Reserved zeroed backing, taken once on successful commit.
     entries: Option<Vec<u64>>,
 }
 
 impl GrowthTicket {
+    /// Reserve zeroed backing after comparing the expected capacity, without publishing it.
     pub(super) fn reserve_backing(
         &self,
         expected: u64,
@@ -67,6 +96,7 @@ impl GrowthTicket {
         })
     }
 
+    /// Install a matching unconsumed plan while retaining writes made since reservation.
     pub(super) fn commit_backing(&self, plan: &mut TableBackingPlan) -> Result<(), String> {
         let mut state = self.table.lock()?;
         self.checked(&state)?;
@@ -86,10 +116,12 @@ impl GrowthTicket {
         Ok(())
     }
 
+    /// Return the published entry count captured when this lease began.
     pub fn old_size(&self) -> u64 {
         self.old
     }
 
+    /// Require this ticket's identity to match the currently locked growth lease.
     fn checked<'a>(&self, state: &'a TableState) -> Result<&'a Growth, String> {
         state
             .growth
@@ -98,6 +130,7 @@ impl GrowthTicket {
             .ok_or_else(|| "stale or foreign grower".into())
     }
 
+    /// Extend owned backing under the live lease without changing published SIZE.
     pub(super) fn install_backing(&self, capacity: usize) -> Result<(), String> {
         let mut state = self.table.lock()?;
         self.checked(&state)?;
@@ -137,6 +170,7 @@ impl GrowthTicket {
         Ok(())
     }
 
+    /// Publish the exact target only when its complete suffix is backed and initialized.
     pub(super) fn publish(&self, raw: u64) -> Result<(), String> {
         let mut state = self.table.lock()?;
         let size = if state.wide { raw } else { raw as u32 as u64 };
@@ -167,6 +201,7 @@ impl GrowthTicket {
         Ok(())
     }
 
+    /// Release a matching lease after successful publication, preserving visible entries.
     pub(super) fn finish(&self) -> Result<(), String> {
         let mut state = self.table.lock()?;
         if state.size != self.checked(&state)?.target {
@@ -209,6 +244,7 @@ impl TableHandle {
         })
     }
 
+    /// Allocate and initialize a descriptor within declared and simulator table limits.
     pub(super) fn new(layout: &Table) -> Result<Self, String> {
         let size = usize::try_from(layout.min).map_err(|_| "table extent overflow")?;
         if size > 1_000_000
@@ -238,6 +274,7 @@ impl TableHandle {
         }))))
     }
 
+    /// Acquire authoritative state only while the descriptor remains live.
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, TableState>, String> {
         let state = self.0.lock().map_err(|_| "poisoned table")?;
         if !state.live {
@@ -246,6 +283,7 @@ impl TableHandle {
         Ok(state)
     }
 
+    /// Check index width, minimum SIZE and maximum compatibility for an importing image.
     pub(super) fn compatible(&self, layout: &Table) -> Result<(), String> {
         let state = self.lock()?;
         if state.wide != layout.wide
@@ -260,10 +298,12 @@ impl TableHandle {
     }
 }
 
+/// Reservations must serialize without publishing capacity as visible entries.
 #[cfg(test)]
 mod backing_tests {
     use super::*;
 
+    /// Competing plans have one winner, and termination prevents either lease from using stale plans.
     #[test]
     fn reserved_plans_serialize_and_reject_terminated_grower() {
         let table = TableHandle::new(&Table {
@@ -294,6 +334,7 @@ mod backing_tests {
         assert_eq!(table.lock().unwrap().size, 1);
     }
 
+    /// Installing capacity preserves intervening writes but cannot publish an incomplete suffix.
     #[test]
     fn reserved_backing_compares_capacity_without_publishing_size() {
         let table = TableHandle::new(&Table {

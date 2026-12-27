@@ -1,5 +1,9 @@
 //! Native bulk steps commit at most 256 bytes without crossing either page.
 //! The owned-memory harness has no hidden aliases: same index uses memmove order.
+//! Whole logical ranges are checked before progress; page permissions are checked
+//! for each quantum. A later fault preserves earlier writes and the remaining
+//! range on the stack. External COPY delegates alias handling and opaque progress
+//! to the trusted port instead of assuming distinct bindings mean distinct bytes.
 use super::Cpu;
 use c1_isa::Fault;
 impl Cpu<'_> {

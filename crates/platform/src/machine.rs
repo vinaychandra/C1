@@ -1,5 +1,23 @@
-//! Serialized native execution adapter with one controller. Public provisioning and
-//! inspection fields are trusted host APIs, not guest capabilities.
+//! Select a context and advance its CPU to the next observable boundary.
+//!
+//! A *resident* is a context with its own [`Cpu`]. A switch leaves that CPU in
+//! place, so its private return frames and unfinished copies survive suspension.
+//! Use [`Machine::provision`] for private RAM or [`Machine::provision_mapped`]
+//! for memory managed by [`Ownership`].
+//!
+//! [`Machine::step`] first checks for an interrupt. If it accepts one, it returns
+//! [`Step::Interrupt`] without fetching a word. A pending wait can also keep the
+//! worker from fetching. Otherwise the machine validates the next instruction
+//! and runs it on the selected CPU.
+//!
+//! A successful `SWITCH` illustrates why the machine handles protected requests:
+//! it selects a new context but saves the result and the next PC on the **old**
+//! CPU. When that caller resumes, it sees the result just once.
+//!
+//! The host provisions and inspects the machine. Guests use checked requests.
+//! Core zero owns the controller; [`Machine::step_remote`] models selected worker
+//! operations on other cores by running them one at a time.
+
 use crate::ownership::{self, BindingId, Ownership};
 use crate::{
     contexts::*,
@@ -36,82 +54,144 @@ mod waits;
 
 /// Private instance lifetime, not a CPU address, context reference or image ID.
 #[derive(Clone, Copy)]
-struct InstanceId(u64);
+struct InstanceId(
+    /// Opaque lifetime drawn from the machine's descending counter.
+    u64,
+);
 
+/// A CPU and its immutable admission bindings, retained across protected dispatch.
 struct Resident<'a> {
+    /// Authoritative memory actor and image-indexed bindings; absent for private RAM.
     memory: Option<(ownership::DomainId, Vec<BindingId>)>,
+    /// Live registers, private frames, and any progressive instruction state.
     cpu: Cpu<'a>,
+    /// Distinguishes separate instantiations of the same image.
     instance: InstanceId,
+    /// Admitted code and descriptors used for native fetch.
     image: &'a Image,
+    /// Context authority domain, distinct from the ownership service's domain ID.
     domain: DomainId,
+    /// Operand capacity in eight-byte slots, updated after stack extension.
     capacity: usize,
+    /// Enabled instruction features used by predecode validation.
     features: u64,
+    /// Admitted role used by idle and debugger checks.
     role: Role,
 }
+/// One serialized boundary observation for trusted drivers, not a guest status ABI.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Step {
+    /// A native word or progressive instruction chunk completed without dispatch.
     Instruction {
+        /// Resident that issued the word.
         context: ContextId,
+        /// Byte PC before execution; a progressive chunk may leave it unchanged.
         pc: u64,
     },
+    /// An IRQ was accepted before any word executed.
     Interrupt {
+        /// Interrupted resident whose CPU remains intact.
         from: ContextId,
+        /// Selected IRQ handler resident.
         to: ContextId,
+        /// Controller source captured at acceptance.
         source: u32,
     },
-    Transition(Transition),
+    /// A native dispatch request or root return reached the context state machine.
+    Transition(
+        /// Protected dispatch result, including refusal or fatal containment.
+        Transition,
+    ),
+    /// A CPU or adapter fault was handed to protected recovery dispatch.
     Fault {
+        /// Resident whose instruction faulted.
         context: ContextId,
+        /// Fault-time PC and native diagnostic fields.
         fault: c1_isa::Fault,
+        /// Recovery handoff or containment result.
         transition: Transition,
     },
+    /// The controller is stopped or execution has been fatally contained.
     Stopped,
+    /// A runtime wait still prevents this resident from fetching.
     Waiting {
+        /// Resident retaining the authoritative wait ticket.
         context: ContextId,
     },
+    /// A trusted runtime wait or notify call produced a result without moving PC.
     WaitResult {
+        /// Resident receiving the runtime result.
         context: ContextId,
+        /// Wait code (0 notified, 1 mismatch, 2 timeout) or notify match count.
         result: u32,
     },
+    /// An idle WAIT word completed without parking a host thread.
     Wait {
+        /// Idle resident that advanced past WAIT.
         context: ContextId,
+        /// Current wake eligibility, independent of the interrupt-enable mask.
         ready: bool,
     },
 }
+/// Physical read failure associated with one pending fault occurrence.
 struct FailedRead {
+    /// Original resident, even when acceptance is deferred.
     id: ContextId,
+    /// Byte PC that must still match when repair is confirmed.
     pc: u64,
+    /// Fetch or operand-record source; evidence cannot cross between them.
     source: PhysicalSource,
+    /// Trusted repair confirmation, not merely a guest retry request.
     repaired: bool,
 }
 
+/// Physical-fault detail bits identifying a restartable operand-record bus error.
 const RECORD_BUS_ERROR: u64 = 1 | (3 << 3) | (1 << 6) | (0x12 << 8) | (3 << 16);
 
 /// Retains entire Cpu objects (including private frames/bulk progress) by lifetime
 /// identity; switching never reconstructs registers from a readable snapshot.
 pub struct Machine<'a> {
+    /// Protected dispatch and authority state; direct mutation is trusted setup only.
     pub contexts: Contexts,
+    /// Core-zero controller and banks; inject external events between step calls.
     pub devices: Devices,
+    /// Authoritative backing, grants, and wait outcomes for mapped residents.
     ownership: Ownership,
+    /// Registered permission meanings and one-use memory backing plans.
     management: management::Management,
+    /// Fully initialized CPUs awaiting approved context creation.
     creation: creation::Plans<'a>,
+    /// Discovered banks, owner approvals, and live assignment identities.
     banks: banks::Plans,
+    /// Approved launches and roots created by native domain requests.
     domains: domains::Plans<'a>,
+    /// Image admission, versioned bindings, and outstanding resolution leases.
     images: images::Plans,
+    /// Append-only stack plans and occurrence-bound repair evidence.
     stacks: stacks::Plans,
+    /// Table growth references and reserved backing awaiting publication.
     tables: tables::Plans,
+    /// Pending wait ticket and local memory index for each blocked resident.
     waits: BTreeMap<ContextId, (ownership::WaitId, u32)>,
+    /// Immutable bridge between context and ownership domain identity spaces.
     memory_domains: BTreeMap<DomainId, ownership::DomainId>,
+    /// Trusted send policy keyed by sender and raw recipient reference.
     grant_routes: BTreeMap<(DomainId, u64), (DomainId, ownership::Rights)>,
+    /// Resident CPUs, retained even after termination until explicit release.
     residents: BTreeMap<ContextId, Resident<'a>>,
+    /// Descending, never-reused instance identity for the next admitted CPU.
     next_instance: u64,
+    /// Persistent host-injected fetch failures keyed by resident and byte PC.
     fetch_failures: BTreeSet<(ContextId, u64)>,
+    /// Read failures and trusted repair confirmations keyed by fault occurrence.
     repairs: BTreeMap<u64, FailedRead>,
 }
 impl<'a> Machine<'a> {
+    /// Build an adapter with no authoritative page budget; private CPUs remain available.
     pub fn new(contexts: Contexts, devices: Devices) -> Self {
         Self::with_memory(contexts, devices, 0)
     }
+    /// Build an adapter with a bounded authoritative memory pool measured in pages.
     pub fn with_memory(contexts: Contexts, devices: Devices, page_budget: usize) -> Self {
         Self {
             ownership: Ownership::new(page_budget),
@@ -207,6 +287,7 @@ impl<'a> Machine<'a> {
         &mut self.ownership
     }
 
+    /// Construct the CPU before publishing its context, then retain its admission metadata.
     #[expect(
         clippy::too_many_arguments,
         reason = "shared provisioning implementation"
@@ -258,6 +339,7 @@ impl<'a> Machine<'a> {
         );
         Ok(id)
     }
+    /// Inspect a retained CPU without granting mutable access to its private continuation.
     pub fn cpu(&self, id: ContextId) -> Option<&Cpu<'a>> {
         self.residents.get(&id).map(|r| &r.cpu)
     }
@@ -270,15 +352,19 @@ impl<'a> Machine<'a> {
         (r.role == Role::Worker && r.memory.is_none() && !self.tables.attached.contains(&id))
             .then_some(&mut r.cpu)
     }
+    /// Edit operand values only for the active private worker with no wait or shared tables.
     pub fn debug_stack(&mut self, id: ContextId) -> Option<&mut [u64]> {
         Some(&mut self.debug_cpu_mut(id)?.stack)
     }
+    /// Edit globals under the same active-private-worker restriction as stack editing.
     pub fn debug_globals(&mut self, id: ContextId) -> Option<&mut [u64]> {
         Some(&mut self.debug_cpu_mut(id)?.globals)
     }
+    /// Edit a private memory bank's bytes; mapped and shared-table residents are excluded.
     pub fn debug_memory(&mut self, id: ContextId, bank: usize) -> Option<&mut [u8]> {
         Some(self.debug_cpu_mut(id)?.memories.get_mut(bank)?)
     }
+    /// Set debug page rights on an active private worker, never on authoritative backing.
     pub fn debug_page(
         &mut self,
         id: ContextId,
@@ -290,6 +376,7 @@ impl<'a> Machine<'a> {
             .ok_or("Worker is not active")?
             .debug_page(bank, page, rights)
     }
+    /// Resolve a raw reference only against retained context lifetimes.
     fn resident_id(&self, raw: u64) -> Option<ContextId> {
         self.residents.keys().copied().find(|id| id.raw() == raw)
     }
@@ -318,10 +405,12 @@ impl<'a> Machine<'a> {
             .map_err(str::to_owned)
     }
 
+    /// Clear an injected fetch failure for the exact currently accepted occurrence.
     pub fn confirm_fetch_repair(&mut self, event: u64) -> Result<(), String> {
         self.confirm_read(event, PhysicalSource::Fetch)
     }
 
+    /// Confirm a transient record-read repair only if the sealed encoding remains readable.
     pub fn confirm_record_repair(&mut self, event: u64) -> Result<(), String> {
         self.confirm_read(event, PhysicalSource::OperandRecord)
     }
@@ -354,6 +443,7 @@ impl<'a> Machine<'a> {
         Ok(())
     }
 
+    /// Raise a restartable physical read fault and bind future repair evidence to its occurrence.
     fn failed_read(&mut self, id: ContextId, source: PhysicalSource, info1: u64) -> Step {
         let pc = self.residents[&id].cpu.pc;
         let fault = c1_isa::Fault {
@@ -383,6 +473,7 @@ impl<'a> Machine<'a> {
             transition,
         }
     }
+    /// Report a native fault before dispatch; only a matching entry-stack deficit is retryable here.
     fn fault(&mut self, id: ContextId, cause: u16, info0: u64, info1: u64) -> Step {
         let fault = c1_isa::Fault {
             pc: self.residents[&id].cpu.pc,

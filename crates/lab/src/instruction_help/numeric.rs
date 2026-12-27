@@ -1,8 +1,11 @@
+//! Numeric instruction explanations constrained by the ISA decoder's legal selectors.
+
 use super::{Help, help};
 use std::{collections::BTreeMap, sync::OnceLock};
 
-// Use the decoder's selector allowlist, rather than recognizing arbitrary suffixes.
+/// Cache legal rendered numeric mnemonics and their operand arities from the decoder.
 fn selectors() -> &'static BTreeMap<String, usize> {
+    /// Shared allowlist so familiar-looking but illegal suffixes never receive invented help.
     static NAMES: OnceLock<BTreeMap<String, usize>> = OnceLock::new();
     NAMES.get_or_init(|| {
         let mut names = BTreeMap::new();
@@ -18,6 +21,7 @@ fn selectors() -> &'static BTreeMap<String, usize> {
     })
 }
 
+/// Describe a legal numeric operation's signedness, rounding, traps, and stack result type.
 pub(super) fn explain(name: &str) -> Option<Help> {
     let arity = *selectors().get(name)?;
     let (ty, op) = name.split_once('.')?;

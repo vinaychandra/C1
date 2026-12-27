@@ -1,6 +1,13 @@
+//! Shared global and table lifetimes on native instruction paths.
+//!
+//! An owner exports through [`SharedBindings`], and a CPU attaches the imported bindings
+//! with [`Cpu::attach_shared_resources`]. Re-export, retirement, and growth tests check
+//! what those aliases can see, including races where only one worker may publish.
+
 use c1_cpu::{Cpu, SharedBindings};
 use c1_isa::{Function, Image};
 
+/// Builds the common entry frame without declaring globals or tables by default.
 fn image(words: Vec<u32>) -> Image {
     let mut image = Image {
         words,
@@ -14,6 +21,7 @@ fn image(words: Vec<u32>) -> Image {
     image
 }
 
+/// Reuse publishes a fresh value without reviving old owner handles or redirecting a stale native load.
 #[test]
 fn stale_global_binding_never_falls_back_after_storage_reuse() {
     let mut source = image(vec![]);
@@ -43,6 +51,7 @@ fn stale_global_binding_never_falls_back_after_storage_reuse() {
     assert_eq!(replacement.read_global(0, true).unwrap(), 0);
 }
 
+/// Seeds a two-entry table with distinct values and a defining maximum of five entries.
 fn table_image(words: Vec<u32>) -> Image {
     let mut i = image(words);
     i.tables.push(c1_isa::Table {
@@ -54,6 +63,7 @@ fn table_image(words: Vec<u32>) -> Image {
     i
 }
 
+/// A re-export reads the owner's write and size, then faults when that same descriptor is retired.
 #[test]
 fn native_table_aliases_use_one_descriptor_and_reject_stale_identity() {
     let i = table_image(vec![0x29000000, 0x28000000, 0x2a000000]);
@@ -82,6 +92,7 @@ fn native_table_aliases_use_one_descriptor_and_reject_stale_identity() {
     assert_eq!(b.step().unwrap_err().cause, 0x60);
 }
 
+/// Installing backing is not enough: the owner still sees size two until both suffix entries are initialized and published.
 #[test]
 fn native_growth_requires_backing_and_complete_initialization_before_publish() {
     let i = table_image(vec![0x3e000000, 0x3f000000, 0x2a000000, 0x28000000]);
@@ -124,6 +135,7 @@ fn native_growth_requires_backing_and_complete_initialization_before_publish() {
     assert_eq!(owner.table_size(0).unwrap(), 4);
 }
 
+/// Confirming termination frees the lease, but only a published suffix survives for the next grower.
 #[test]
 fn grower_loss_before_and_after_publish_preserves_only_visible_prefix() {
     for published in [false, true] {
@@ -173,6 +185,7 @@ fn grower_loss_before_and_after_publish_preserves_only_visible_prefix() {
     }
 }
 
+/// Owner and alias attempt growth before either releases its lease; just one may add the visible entry.
 #[test]
 fn concurrent_growers_across_flattened_bindings_have_exactly_one_winner() {
     use std::sync::{Arc, Barrier};
@@ -224,6 +237,7 @@ fn concurrent_growers_across_flattened_bindings_have_exactly_one_winner() {
     assert_eq!(owner.read_table(0, 2).unwrap(), 987);
 }
 
+/// Trusted mode alone cannot write a prefix cell, and a lease still rejects invalid size or premature finish.
 #[test]
 fn trusted_growth_cannot_rewrite_prefix_or_publish_without_lease() {
     let i = table_image(vec![0x3e000000, 0x3f000000]);
@@ -257,6 +271,7 @@ fn trusted_growth_cannot_rewrite_prefix_or_publish_without_lease() {
     ticket.confirm_terminated().unwrap();
 }
 
+/// An alias outlives its definer, but dropping a grower does not unlock the table without a termination receipt.
 #[test]
 fn dropped_definer_keeps_bindings_alive_and_dropped_grower_keeps_exclusion() {
     let i = table_image(vec![0x3e000000, 0x3f000000, 0x28000000]);
@@ -287,6 +302,7 @@ fn dropped_definer_keeps_bindings_alive_and_dropped_grower_keeps_exclusion() {
     b.finish_table_growth(0).unwrap();
 }
 
+/// A high index bit is truncated only for narrow tables; attaching the opposite width is rejected.
 #[test]
 fn shared_table_index_width_and_layout_checks_are_authoritative() {
     for wide in [false, true] {
@@ -311,6 +327,7 @@ fn shared_table_index_width_and_layout_checks_are_authoritative() {
     }
 }
 
+/// Only the current retired owner can reuse the backing, and a different layout leaves it retired.
 #[test]
 fn global_reuse_requires_retirement_and_matching_layout() {
     let mut defining = image(vec![0x24800000]);
@@ -331,6 +348,7 @@ fn global_reuse_requires_retirement_and_matching_layout() {
     assert_eq!(last.read_global(0, true).unwrap(), 123);
 }
 
+/// Racing clones of a retired owner yield one readable replacement, while the old owner stays retired.
 #[test]
 fn concurrent_global_reuse_publishes_exactly_one_fresh_lifetime() {
     use std::sync::{Arc, Barrier};
@@ -362,6 +380,7 @@ fn concurrent_global_reuse_publishes_exactly_one_fresh_lifetime() {
     assert!(owner.retire_globals().is_err());
 }
 
+/// A fresh re-export updates the adjacent upper cell, while stale direct and indirect stores fault before writing.
 #[test]
 fn native_reexport_after_reuse_preserves_adjacency_and_faults_stale_store() {
     let mut defining = image(vec![0x25000000, 0x24800000]);
@@ -413,6 +432,7 @@ fn native_reexport_after_reuse_preserves_adjacency_and_faults_stale_store() {
     assert_eq!(owner.read_global(0, true).unwrap(), 0xcccc_dddd_8765_4321);
 }
 
+/// Direct and re-exported stores update separate halves of one shared value despite a poisoned local copy.
 #[test]
 fn native_reexport_updates_authoritative_adjacent_cells() {
     let mut defining = image(vec![0x25000000, 0x24800000]);

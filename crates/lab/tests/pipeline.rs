@@ -1,6 +1,9 @@
+//! A smoke test from Wasm text to native execution, without the debugger or server.
+
 use c1_cpu::Cpu;
 use c1_translate::translate;
 
+/// Checks the emitted local reads and add, then confirms that all-one `i32` bits are zero-extended in the result slot.
 #[test]
 fn addition_runs_as_c1_words_and_preserves_slot_width() {
     let wasm = wat::parse_str(

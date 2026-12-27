@@ -1,7 +1,10 @@
+//! Base-profile indirect dispatch: table lookups, structural type checks, and call-frame sizing.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{Fault, Image, validate_word};
 use c1_translate::translate_with_features;
 
+/// A second table with null, structurally matching, and incompatible slots in that order.
 const MODULE: &str = r#"(module
     (type $actual (func (param i32 i64) (result i64 i32)))
     (type $expected (func (param i32 i64) (result i64 i32)))
@@ -15,6 +18,7 @@ const MODULE: &str = r#"(module
       i32.const 42 i32.const 19 i64.const -7 local.get 0
       call_indirect $dispatch (type $expected)))"#;
 
+/// Compile a fixture, requiring only base words and one origin slot per word.
 fn image(source: &str) -> Image {
     let image = translate_with_features(&wat::parse_str(source).unwrap(), 0).unwrap();
     assert_eq!(image.required, 0);
@@ -23,6 +27,7 @@ fn image(source: &str) -> Image {
     image
 }
 
+/// Use the default CPU limits but disable every optional extension.
 fn base_config() -> Config {
     Config {
         features: 0,
@@ -30,6 +35,7 @@ fn base_config() -> Config {
     }
 }
 
+/// Collect all result slots or the first dispatch fault within a fixed step budget.
 fn run(cpu: &mut Cpu<'_>) -> Result<Vec<u64>, Fault> {
     for _ in 0..1000 {
         cpu.step()?;
@@ -40,6 +46,7 @@ fn run(cpu: &mut Cpu<'_>) -> Result<Vec<u64>, Fault> {
     panic!("dispatch did not finish");
 }
 
+/// Accept equal signatures with distinct type indices and keep one table read attributed to the call.
 #[test]
 fn indirect_call_uses_structural_signature_and_preserves_prefix_and_results() {
     let image = image(MODULE);
@@ -61,6 +68,7 @@ fn indirect_call_uses_structural_signature_and_preserves_prefix_and_results() {
     );
 }
 
+/// Distinguish null, type mismatch, and bounds faults while retaining the index, table, and origin.
 #[test]
 fn indirect_faults_identify_the_attempted_element_and_local_table() {
     let image = image(MODULE);
@@ -76,6 +84,7 @@ fn indirect_faults_identify_the_attempted_element_and_local_table() {
     }
 }
 
+/// Match the observed root stack peak exactly and reject entry with one slot fewer.
 #[test]
 fn exact_peak_accounts_for_dispatch_scratch_and_rejects_one_slot_less() {
     let image = image(MODULE);
@@ -102,6 +111,7 @@ fn exact_peak_accounts_for_dispatch_scratch_and_rejects_one_slot_less() {
     assert_eq!(observed, slots);
 }
 
+/// With no compatible target, trap before producing results and omit those slots from the peak.
 #[test]
 fn statically_empty_dispatch_bucket_never_reaches_the_result_stack() {
     let image = image(
@@ -128,6 +138,7 @@ fn statically_empty_dispatch_bucket_never_reaches_the_result_stack() {
     assert_eq!(run(&mut cpu).unwrap_err().cause, 0x42);
 }
 
+/// Observe a `table.set` between two identical calls and attribute each lookup to its own offset.
 #[test]
 fn dispatch_reloads_mutated_entries_on_each_site_and_keeps_origins_separate() {
     let image = image(
@@ -167,6 +178,7 @@ fn dispatch_reloads_mutated_entries_on_each_site_and_keeps_origins_separate() {
     }
 }
 
+/// Fault on index `2^32` in a wide table rather than truncating it to the valid index zero.
 #[test]
 fn wide_table_fault_preserves_full_index() {
     let image = image(

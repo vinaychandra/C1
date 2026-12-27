@@ -1,3 +1,12 @@
+//! Step one machine by C1 instruction, Wasm operation or source line.
+//!
+//! Start with [`Debugger::configured`]. [`Debugger::advance`] uses the source map
+//! and call depth to decide when to pause. [`Debugger::state`] reports the worker's
+//! position even while the interrupt handler owns the core.
+//!
+//! Follow [`rig`] to see an interrupt enter and return, [`data`] to inspect or
+//! change a value, and [`controls`] to see how stepping back rebuilds the machine.
+
 use crate::{Program, program::display};
 use anyhow::{Result, ensure};
 use c1_cpu::Cpu;
@@ -18,26 +27,41 @@ use data::{PAGE_SIZE, format_slot};
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
+    /// Stop after one machine boundary, including interrupt entry or handler work.
     Isa,
+    /// Enter calls and stop at the next mapped Wasm operation or back edge.
     Wasm,
+    /// Stop on a line or function change or a back edge. Without line data, use Wasm steps.
     Source,
+    /// Cross calls before stopping at a native boundary in the original frame or caller.
     IsaOver,
+    /// Cross calls before stopping at a mapped Wasm boundary in the original frame or caller.
     WasmOver,
+    /// Cross calls before stopping at a source boundary in the original frame or caller.
     SourceOver,
+    /// Run until an ordinary caller is reached, or return from an active IRQ handler.
     IsaOut,
+    /// Run until a mapped Wasm operation in an ordinary caller is reached.
     WasmOut,
+    /// Run until a mapped source position in an ordinary caller is reached.
     SourceOut,
+    /// Legacy source-level over mode, retaining its depth-based stopping behavior.
     Over,
+    /// Legacy ordinary-frame exit mode, without source-map filtering.
     Out,
+    /// Continue until a breakpoint, terminal state, or boundary budget is reached.
     Run,
+    /// Restore the original settings, including the compile-time timer. Discard edits and history.
     Reset,
 }
 
 /// Read-only view of the original worker, even while the handler owns the core.
-pub struct Worker<'p>(rig::Rig<'p>);
+pub struct Worker<'p>(/** Machine retaining the worker during IRQ execution. */ rig::Rig<'p>);
 
 impl<'p> std::ops::Deref for Worker<'p> {
+    /// CPU view of the retained worker rather than the currently scheduled context.
     type Target = Cpu<'p>;
+    /// Borrow the original worker without granting mutable machine access.
     fn deref(&self) -> &Self::Target {
         self.0
             .machine
@@ -46,23 +70,35 @@ impl<'p> std::ops::Deref for Worker<'p> {
     }
 }
 
+/// Interactive execution state and deterministic input history for one program.
 pub struct Debugger<'p> {
+    /// Read-only worker view, including when an IRQ handler owns the core.
     pub cpu: Worker<'p>,
+    /// Immutable translation, source map, entry point, and original arguments.
     pub program: &'p Program,
+    /// Completed worker instructions and transitions; excludes handler work and IRQ entry.
     pub steps: u64,
+    /// Last synchronous machine fault, which stops further forward execution.
     pub fault: Option<Fault>,
+    /// UI stop reason, such as a breakpoint, exhausted budget, or completed result.
     stop: &'static str,
+    /// Whether data or fault controls have diverged from the original program instance.
     edited: bool,
+    /// Validated construction settings retained across resets and replay.
     settings: Settings,
+    /// Boundary count, heat map, and user inputs needed for deterministic step-back.
     trace: controls::Trace,
+    /// Machine failure or unexpected scheduling outcome not represented by a CPU fault.
     pub error: Option<String>,
 }
 
 impl<'p> Debugger<'p> {
+    /// Instantiate a worker with the default CPU limits and no periodic timer.
     pub fn new(program: &'p Program) -> Result<Self> {
         Self::configured(program, Settings::default())
     }
 
+    /// Validate resource limits and provision a fresh worker, IRQ handler, and idle context.
     pub fn configured(program: &'p Program, settings: Settings) -> Result<Self> {
         settings.validate()?;
         let pages = program
@@ -88,6 +124,7 @@ impl<'p> Debugger<'p> {
         })
     }
 
+    /// Resolve the worker's byte PC to a Wasm operation and source line; zero means no line.
     fn position(&self) -> (Option<usize>, u32) {
         let op = self
             .program
@@ -99,15 +136,18 @@ impl<'p> Debugger<'p> {
         (op, op.map_or(0, |i| self.program.lines[i]))
     }
 
+    /// Report a result, CPU fault, or machine error that prevents forward execution.
     pub fn finished(&self) -> bool {
         self.error.is_some() || self.fault.is_some() || self.cpu.result.is_some()
     }
 
+    /// Copy the settings used to construct this session and its replay instances.
     pub fn settings(&self) -> Settings {
         self.settings
     }
 
-    /// Bound even a single source step: a one-line loop may never change lines.
+    /// Run to the selected stop or reset the session, then return the worker and handler state.
+    /// A `budget` stop means the step used all 25,000 machine boundaries.
     pub fn advance(&mut self, mode: Mode, breakpoints: &[u64]) -> Result<Value> {
         if mode == Mode::Reset {
             *self = Self::configured(self.program, self.settings)?;
@@ -117,8 +157,8 @@ impl<'p> Debugger<'p> {
         Ok(self.state())
     }
 
-    /// All three views advance the same CPU. Origins, source lines and call depth determine only
-    /// where to stop.
+    /// Advance at most `budget` machine boundaries, using mappings and call depth only to stop.
+    /// Breakpoints are worker byte PCs; use [`Self::advance`] rather than passing [`Mode::Reset`].
     pub fn execute(&mut self, mode: Mode, breakpoints: &[u64], budget: usize) {
         if self.finished() {
             return;
@@ -259,6 +299,8 @@ impl<'p> Debugger<'p> {
         }
     }
 
+    /// Serialize a bounded worker snapshot plus machine, interrupt, and replay diagnostics.
+    /// Stack pointers are bytes; stack values preserve all bits as hexadecimal strings.
     pub fn state(&self) -> Value {
         let c = &self.cpu;
         let (op, line) = self.position();

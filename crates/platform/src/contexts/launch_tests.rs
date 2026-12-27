@@ -1,4 +1,7 @@
+//! One-shot launch publication, empty initial authority, and refusal atomicity.
+
 use super::*;
+/// A launch creates a fresh suspended root without inheriting its creator's management powers.
 #[test]
 fn postboot_domain_launch_is_fresh_ceiling_bound_and_noninheriting() {
     let mut m = Contexts::new([0]);
@@ -36,6 +39,7 @@ fn postboot_domain_launch_is_fresh_ceiling_bound_and_noninheriting() {
         Transition::Transferred { from: w, to: root }
     );
 }
+/// Stack conflicts and surrendered creation power leave the launch plan and object counts intact.
 #[test]
 fn denied_or_invalid_launch_publishes_nothing() {
     let mut m = Contexts::new([0]);

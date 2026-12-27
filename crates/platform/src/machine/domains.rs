@@ -1,17 +1,27 @@
 //! Native launch and routing requests; host approval captures executable state.
 use super::*;
 
+/// A protected domain launch paired with an already initialized root CPU.
 struct LaunchPlan<'a> {
+    /// Context service's one-use launch identity.
     launch: LaunchId,
+    /// Root worker manifest and exclusive stack identity.
     spec: ContextSpec,
+    /// Root CPU moved into the resident map only after domain publication.
     cpu: Cpu<'a>,
+    /// Admitted native image for root instruction fetch.
     image: &'a Image,
+    /// Root operand capacity in eight-byte slots.
     capacity: usize,
+    /// Enabled CPU features used for native validation.
     features: u64,
 }
+/// Launch approvals and trusted root lookup for domains created through native requests.
 #[derive(Default)]
 pub(super) struct Plans<'a> {
+    /// Unconsumed launch plans indexed by raw launch ID.
     pending: BTreeMap<u64, LaunchPlan<'a>>,
+    /// Raw created-domain identity to its original root context.
     roots: BTreeMap<u64, ContextId>,
 }
 
@@ -74,6 +84,7 @@ impl<'a> Machine<'a> {
         .then_some(id)
     }
 
+    /// Publish an approved root or bind a future dispatch route after live identity checks.
     pub(super) fn domains_request(
         &mut self,
         id: ContextId,

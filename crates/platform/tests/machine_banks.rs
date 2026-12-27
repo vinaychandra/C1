@@ -1,9 +1,13 @@
+//! Native device-bank requests, from one-shot approval to register access and withdrawal.
+//! The timer's frequency register provides a direct check of which assignment is live.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{contexts::*, devices::*, machine::*};
 #[path = "support/irq.rs"]
 mod irq;
 
+/// Builds a native `run` entry with one 64-bit slot per request argument.
 fn image(words: &[u32], params: usize) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -19,6 +23,7 @@ fn image(words: &[u32], params: usize) -> Image {
     image
 }
 
+/// A timer read returns the modeled frequency until withdrawal, with IRQs around assignment and withdrawal.
 #[test]
 fn native_assignment_uses_real_timer_and_withdraws_access() {
     let code = image(
@@ -85,6 +90,7 @@ fn native_assignment_uses_real_timer_and_withdraws_access() {
     );
 }
 
+/// Grants device management across domains so the caller can act for a separate bank owner.
 fn management() -> Permission {
     Permission {
         power: Power::Devices,
@@ -92,6 +98,7 @@ fn management() -> Permission {
     }
 }
 
+/// Retiring the owner denies both an existing boot assignment and a pending approval for that owner.
 #[test]
 fn native_domain_retirement_closes_boot_assignments_and_stales_approval() {
     let code = image(
@@ -141,6 +148,7 @@ fn native_domain_retirement_closes_boot_assignments_and_stales_approval() {
     );
 }
 
+/// Bad operands or missing authority return a null handle and leave the timer assignable.
 #[test]
 fn native_assign_rejects_denied_high_bits_and_mismatched_owner_without_reserving_bank() {
     let code = image(&[0x20000000, 0x20000001, 0x20000002, 0xe0300060], 3);
@@ -208,6 +216,7 @@ fn native_assign_rejects_denied_high_bits_and_mismatched_owner_without_reserving
     }
 }
 
+/// Adding high bits to an assignment handle leaves the genuine handle readable until exact withdrawal.
 #[test]
 fn native_high_assignment_bits_do_not_withdraw_low_reference() {
     let code = image(
@@ -255,6 +264,7 @@ fn native_high_assignment_bits_do_not_withdraw_low_reference() {
     );
 }
 
+/// A spent approval cannot issue twice, and the issued handle permits only its owner's approved read range.
 #[test]
 fn native_approval_is_one_shot_and_rights_extent_remain_exact() {
     let code = image(
@@ -313,6 +323,7 @@ fn native_approval_is_one_shot_and_rights_extent_remain_exact() {
     );
 }
 
+/// Neither a timed-out write nor loss of device authority allows withdrawal of a still-readable bank.
 #[test]
 fn native_withdraw_refuses_uncertain_write_and_dropped_authority() {
     let code = image(
@@ -364,6 +375,7 @@ fn native_withdraw_refuses_uncertain_write_and_dropped_authority() {
     }
 }
 
+/// Clean withdrawal resets the timer and lets a new owner access it without reviving the old handle.
 #[test]
 fn native_clean_withdrawal_allows_new_owner_but_not_old_reference() {
     let code = image(

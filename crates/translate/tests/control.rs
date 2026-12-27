@@ -1,6 +1,9 @@
+//! Structured Wasm control tested by executing the emitted C1 words in an independent harness.
+
 mod support;
 use c1_translate::translate;
 
+/// Move 70 results in three extended chunks without disturbing their order past 1,100 locals.
 #[test]
 fn wide_placement_is_chunked_and_extended_without_reordering() {
     let results = "i32 ".repeat(70);
@@ -18,6 +21,7 @@ fn wide_placement_is_chunked_and_extended_without_reordering() {
     assert!(image.words.contains(&0x17000046));
 }
 
+/// Feed the updated value into a loop back edge and preserve two results across a dead nested block.
 #[test]
 fn loop_carried_parameters_and_unreachable_nested_markers() {
     check(
@@ -36,10 +40,14 @@ fn loop_carried_parameters_and_unreachable_nested_markers() {
         &[7, 8],
     );
 }
+
+/// Translate a WAT fixture and compare all returned slots in the independent interpreter.
 fn check(wat: &str, args: &[u64], expected: &[u64]) {
     let image = translate(&wat::parse_str(wat).unwrap()).unwrap();
     assert_eq!(support::run(&image, args), expected);
 }
+
+/// Check zero-trip and repeated loops, cleanup on a taken branch, and the false-arm join value.
 #[test]
 fn loops_branch_cleanup_and_joins() {
     let source = r#"(module (func (export "run") (param i32) (result i32) (local i32)
@@ -63,6 +71,8 @@ fn loops_branch_cleanup_and_joins() {
         &[20],
     );
 }
+
+/// Distinguish indexed and default branch targets while keeping two results in order.
 #[test]
 fn multivalue_loop_parameters_br_table_and_returns() {
     let source = r#"(module (func (export "run") (param i32) (result i32 i32)
@@ -82,6 +92,8 @@ fn multivalue_loop_parameters_br_table_and_returns() {
         &[2, 3],
     );
 }
+
+/// Exercise recursive return values and require both a preflight and a tail-call word.
 #[test]
 fn recursion_and_tail_preflight() {
     check(

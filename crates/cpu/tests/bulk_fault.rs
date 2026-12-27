@@ -1,5 +1,9 @@
+//! Fault precision at a bulk fill's chunk boundary.
+
 use c1_cpu::{Config, Cpu, MemoryPolicy, PageState};
 use c1_isa::{Function, Image, Memory};
+
+/// An unmapped second page leaves the first six bytes written and the retry operands intact.
 #[test]
 fn bulk_fault_preserves_confirmed_progress() {
     let mut i = Image {

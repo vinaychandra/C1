@@ -1,23 +1,42 @@
-//! One-shot, host-authenticated append-only backing plans for real entry faults.
+//! Extend a worker's stacks without replaying the call that ran out of space.
+//!
+//! The handler must name the accepted fault and a matching one-use plan. Adding
+//! space leaves the instruction paused until a separate request approves retry.
+
 use super::*;
 
+/// Exact append-only stack limits approved for one resident incarnation.
 struct Plan {
+    /// Worker whose backing may grow.
     worker: ContextId,
+    /// Private instance lifetime prevents reuse for another instantiation.
     instance: u64,
+    /// Domain lifetime shared by the worker and accepting recovery handler.
     domain: DomainId,
+    /// Expected operand and control capacities in bytes before extension.
     previous: (usize, usize),
+    /// Approved operand and control capacities in bytes after extension.
     limits: (usize, usize),
 }
+/// Successful extension evidence bound to a fault occurrence and unchanged continuation.
 struct Completed {
+    /// Worker whose entry deficit was repaired.
     worker: ContextId,
+    /// Private instance lifetime at extension.
     instance: u64,
+    /// Faulting byte PC, still unchanged by backing publication.
     pc: u64,
+    /// Published operand and control capacities in bytes.
     limits: (usize, usize),
 }
+/// One-use extension approvals and repair evidence awaiting fault resolution.
 #[derive(Default)]
 pub(super) struct Plans {
+    /// Monotonic counter for tagged extension handles.
     next: u64,
+    /// Host approvals retained until a matching extension succeeds.
     pending: BTreeMap<u64, Plan>,
+    /// Completed repairs keyed by their accepted fault occurrence.
     completed: BTreeMap<u64, Completed>,
 }
 
@@ -64,6 +83,7 @@ impl Machine<'_> {
         Ok(handle)
     }
 
+    /// Extend a suspended worker only for its accepted, still-matching entry-stack deficit.
     pub(super) fn stacks_request(
         &mut self,
         id: ContextId,
@@ -121,6 +141,7 @@ impl Machine<'_> {
         Ok(0)
     }
 
+    /// Revalidate occurrence, instance, PC, and published limits before permitting retry evidence.
     pub(super) fn stack_repaired(&self, event: u64) -> bool {
         self.stacks.completed.get(&event).is_some_and(|repair| {
             self.contexts.event_read(0, EventField::Occurrence) == EventRead::success(event)
@@ -134,6 +155,7 @@ impl Machine<'_> {
         })
     }
 
+    /// Discard extension evidence once the accepted occurrence has been resolved.
     pub(super) fn clear_stack_repair(&mut self, event: u64) {
         self.stacks.completed.remove(&event);
     }

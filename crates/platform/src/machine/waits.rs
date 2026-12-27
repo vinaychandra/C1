@@ -83,6 +83,7 @@ impl Machine<'_> {
             .map_err(|_| "clock moved backwards".into())
     }
 
+    /// Convert authoritative wait completion into a runtime result or a native revocation fault.
     fn wait_outcome(&mut self, id: ContextId, index: u32, outcome: WaitOutcome) -> Step {
         let result = match outcome {
             WaitOutcome::Notified => 0,

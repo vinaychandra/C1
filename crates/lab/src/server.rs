@@ -1,3 +1,10 @@
+//! Loopback-only HTTP transport for one live debugger session.
+//!
+//! `serve` decodes guarded JSON requests, compiles a replacement session or
+//! dispatches an action against the current one, then replies with fresh state.
+//! Compilation IDs distinguish sessions; monotonic revisions distinguish pauses
+//! even when execution returns to the same PC. Stale requests receive HTTP 409.
+
 use anyhow::{Result, anyhow, bail, ensure};
 use c1_lab::{Control, Debugger, Mode, Program, Settings, verify_configured};
 use serde::Deserialize;
@@ -5,70 +12,105 @@ use serde_json::{Value, json};
 use std::io::{Read, Write};
 use tiny_http::{Header, Method, Request, Response, Server};
 
+/// Tagged JSON protocol for compilation, execution, comparison, and data access.
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 enum Action {
+    /// Loading errors keep the old session. If the new program loads but machine setup fails,
+    /// the server clears the session.
     Compile {
+        /// Frontend selector: `rust`, `wat`, or hexadecimal `wasm`.
         language: String,
+        /// Source text or hexadecimal module bytes, subject to the request-size limit.
         source: String,
+        /// Whether the Rust frontend should optimize its generated Wasm.
         #[serde(default)]
         optimized: bool,
+        /// Export to invoke; an empty name selects `run`.
         #[serde(default)]
         entry: String,
+        /// Typed argument strings parsed using the selected export's signature.
         #[serde(default)]
         args: Vec<String>,
+        /// CPU features, resource limits, and timer cadence for the new session.
         #[serde(default)]
         config: Settings,
     },
+    /// Apply a host control to an exactly identified pause.
     Control {
+        /// Compilation identity returned by the server.
         id: String,
+        /// Required current pause token, encoded as a decimal string.
         revision: String,
+        /// Flattened host command such as interrupt injection or deterministic step-back.
         #[serde(flatten)]
         command: Control,
     },
+    /// Advance or reset the current debugger with a bounded execution budget.
     Step {
+        /// Compilation identity to guard against another tab replacing the session.
         id: String,
+        /// Optional pause token retained for compatibility with older step clients.
         revision: Option<String>,
+        /// Granularity and call traversal policy, or reset/run command.
         mode: Mode,
+        /// Worker byte PCs at which to stop; at most 256 are accepted.
         #[serde(default)]
         breakpoints: Vec<u64>,
     },
+    /// Compare fresh engine instances only if the session has not been edited.
     Verify {
+        /// Compilation identity whose original module should be compared.
         id: String,
+        /// Optional pause token; comparison does not advance the live session.
         revision: Option<String>,
     },
+    /// Modify existing worker data without executing an instruction.
     Edit {
+        /// Exact session, pause, and location to change.
         #[serde(flatten)]
         access: DataAccess,
+        /// Raw integer slot text or hexadecimal byte pairs, depending on the target.
         value: String,
     },
+    /// Read a bounded window of worker data without changing its revision.
     Inspect {
+        /// Exact session, pause, and starting data location to inspect.
         #[serde(flatten)]
         access: DataAccess,
     },
 }
 
+/// Shared location and freshness guard for data reads and writes.
 #[derive(Deserialize)]
 struct DataAccess {
+    /// Identity of the compilation that owns the requested data.
     id: String,
+    /// Required pause token; a matching PC alone is insufficient.
     revision: String,
+    /// Data pane selector: `stack`, `global`, or `memory`.
     target: String,
+    /// Absolute slot index for stack/globals, or memory-bank index for memory.
     index: usize,
+    /// Byte offset for memory; must be zero for slot-based targets.
     offset: usize,
 }
 
+/// Distinct error marker used to turn missing or stale sessions into HTTP conflicts.
 #[derive(Debug)]
 struct StaleSession;
 
 impl std::fmt::Display for StaleSession {
+    /// Explain how a client can obtain a fresh session after a conflict.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("The session changed. Compile again before continuing.")
     }
 }
 impl std::error::Error for StaleSession {}
 
+/// Monotonic pause counter shared across compilations within one server process.
 #[derive(Default)]
-struct Revision(u64);
+struct Revision(/** Last successfully issued pause counter. */ u64);
 
 impl Revision {
     /// The ID identifies a compilation; the revision distinguishes pauses within it, even after a
@@ -80,8 +122,8 @@ impl Revision {
         Ok(())
     }
 
-    // Mint a new token for every successful state transition, including no-ops.
-    // Check availability before invoking anything that can mutate the CPU.
+    /// Mint a token for every successful transition, including no-ops.
+    /// Check counter capacity before invoking an update that can mutate the CPU.
     fn change(&mut self, update: impl FnOnce() -> Result<Value>) -> Result<Value> {
         let next = self
             .0
@@ -94,6 +136,7 @@ impl Revision {
     }
 }
 
+/// Read the first matching HTTP header using case-insensitive field-name comparison.
 fn header<'r>(req: &'r Request, name: &'static str) -> Option<&'r str> {
     req.headers()
         .iter()
@@ -101,7 +144,8 @@ fn header<'r>(req: &'r Request, name: &'static str) -> Option<&'r str> {
         .map(|h| h.value.as_str())
 }
 
-/// Require loopback Host and an explicit same-origin POST, never accept forms or CORS.
+/// Require the bound loopback Host and guarded JSON POSTs, rejecting a mismatched Origin.
+/// A root GET returns the page; API bodies are capped at two million bytes.
 fn decode(req: &mut Request, addr: &str) -> Result<Option<Action>> {
     ensure!(header(req, "Host") == Some(addr), "Invalid host");
     if req.method() == &Method::Get && req.url() == "/" {
@@ -127,6 +171,7 @@ fn decode(req: &mut Request, addr: &str) -> Result<Option<Action>> {
     Ok(Some(serde_json::from_slice(&bytes)?))
 }
 
+/// Send the workbench page, JSON result, or typed error with no-cache and browser safety headers.
 fn reply(req: Request, result: Result<Option<Value>>) {
     let (status, mime, body) = match result {
         Ok(None) => match std::fs::read_to_string(concat!(
@@ -224,6 +269,7 @@ pub fn serve(port: u16) -> Result<()> {
     Ok(())
 }
 
+/// Enforce session freshness before executing non-compile actions against the live debugger.
 fn dispatch(
     action: Action,
     debugger: Option<&mut Debugger<'_>>,

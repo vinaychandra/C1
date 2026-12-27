@@ -1,7 +1,11 @@
-//! Internal integration probe can inspect the sealed image, not mutate it.
+//! Interrupt preservation probe over an admitted image's translated stack moves.
+//!
+//! Private access locates native move boundaries; a trusted test-only IRQ stub
+//! exercises return without becoming an untrusted native admission route.
 use super::*;
 use crate::devices::{Bank, BankRights};
 
+/// IRQ entry and return preserve every overlapping move's PC, stack and private call state.
 #[test]
 fn s2_irq_after_each_translated_overlapping_move_preserves_private_state() {
     let a = Admission::new();

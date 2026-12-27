@@ -1,5 +1,14 @@
+//! Prepare snippets without shifting the user's source lines beyond one prelude.
+//!
+//! The lightweight token scan finds export candidates, not valid Rust syntax.
+//! Keeping the panic handler in a separate file prevents its DWARF locations
+//! from being mistaken for user code; rustc remains the syntax checker.
+
+/// Separate runtime module whose panic handler traps instead of unwinding.
 pub(crate) const RUNTIME: &str = "#[panic_handler]\nfn panic(_: &core::panic::PanicInfo<'_>) -> ! { core::arch::wasm32::unreachable() }\n";
 
+/// Add the one-line prelude, inline export attributes, and runtime declaration.
+/// Only unrestricted top-level public functions receive `no_mangle` attributes.
 pub(crate) fn wrap(source: &str) -> String {
     let mut wrapped = String::from("#![no_std]\n");
     let mut tokens = Tokens(source);
@@ -22,6 +31,7 @@ pub(crate) fn wrap(source: &str) -> String {
     wrapped
 }
 
+/// Recognize `fn` after optional qualifiers, rejecting restricted visibility.
 fn public_function(tokens: Tokens<'_>) -> bool {
     for token in tokens {
         match token {
@@ -34,13 +44,15 @@ fn public_function(tokens: Tokens<'_>) -> bool {
     false
 }
 
-// Only locate function qualifiers; let rustc parse and check the actual Rust.
+/// Borrowed token scan for function qualifiers, leaving Rust validation to rustc.
 #[derive(Clone)]
-struct Tokens<'a>(&'a str);
+struct Tokens<'a>(/** Unconsumed source; returned tokens borrow this string. */ &'a str);
 
 impl<'a> Iterator for Tokens<'a> {
+    /// Original source slice for one word, literal, or punctuation character.
     type Item = &'a str;
 
+    /// Skip whitespace and comments, then consume one token without allocating.
     fn next(&mut self) -> Option<Self::Item> {
         loop {
             self.0 = self.0.trim_start();
@@ -66,10 +78,12 @@ impl<'a> Iterator for Tokens<'a> {
     }
 }
 
+/// Group identifier-like characters without attempting full Unicode validation.
 fn word(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_' || !c.is_ascii() && !c.is_whitespace()
 }
 
+/// Return the byte length of a nested block comment, or the remainder if unclosed.
 fn block_comment(source: &str) -> usize {
     let mut depth = 1;
     let mut i = 2;
@@ -92,6 +106,8 @@ fn block_comment(source: &str) -> usize {
     source.len()
 }
 
+/// Find a literal or raw identifier's byte extent so its contents cannot export code.
+/// Character literals are distinguished from lifetimes; rustc diagnoses malformed input.
 fn literal(source: &str) -> Option<usize> {
     let bytes = source.as_bytes();
     let prefix = usize::from(matches!(bytes.first(), Some(b'b' | b'c')));

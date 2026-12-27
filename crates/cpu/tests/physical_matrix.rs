@@ -1,8 +1,13 @@
 //! Deterministic host-side backing failures on real Cpu instruction paths.
-//! These are simulator transfer boundaries, not a hardware bus/radix-walker test.
+//!
+//! Follow a failed transfer through [`Cpu::step`]: the fault reports the transfer class
+//! without leaking its backing address. Retry controls distinguish unissued operations
+//! from uncertain writes at simulator boundaries, not on a hardware bus or page walker.
+
 use c1_cpu::{Cpu, PhysicalFailure, PhysicalSource};
 use c1_isa::{Function, Image};
 
+/// Exposes the supplied words as `run` with space to seed operand sentinels.
 fn image(words: &[u32]) -> Image {
     Image {
         words: words.to_vec(),
@@ -15,6 +20,7 @@ fn image(words: &[u32]) -> Image {
     }
 }
 
+/// Retrying a redacted fetch fault executes the branch target, not the skipped instruction.
 #[test]
 fn fetch_failure_is_redacted_and_preserves_completed_branch() {
     let i = image(&[0x10000002, 0x04000063, 0x04000007]);
@@ -35,6 +41,7 @@ fn fetch_failure_is_redacted_and_preserves_completed_branch() {
     assert_eq!(cpu.pc, 12);
 }
 
+/// Gives the supplied instructions one zeroed memory page for transfer probes.
 fn memory_image(words: &[u32]) -> Image {
     let mut i = image(words);
     i.memories.push(c1_isa::Memory {
@@ -44,6 +51,7 @@ fn memory_image(words: &[u32]) -> Image {
     i
 }
 
+/// After an uncertain write, neither stepping path may overwrite a host edit by replaying the store.
 #[test]
 fn uncertain_ram_store_is_nonrestartable_and_cannot_be_replayed() {
     let i = memory_image(&[0x4e000000]); // i32.store
@@ -66,6 +74,7 @@ fn uncertain_ram_store_is_nonrestartable_and_cannot_be_replayed() {
     assert_eq!(cpu.pc, 0);
 }
 
+/// A retried stack read sees the completed move once; a replay would change the overlapping values.
 #[test]
 fn stack_read_failure_does_not_replay_a_completed_overlapping_move() {
     // MOVE d=3,s=4,n=3: [11,22,33,44] -> [11,11,22,33].
@@ -86,6 +95,7 @@ fn stack_read_failure_does_not_replay_a_completed_overlapping_move() {
     assert_eq!(cpu.stack, [11, 11, 22, 33, 33]);
 }
 
+/// Missing binding or value backing reports a redacted fault at its own width, unlike a provisioned control.
 #[test]
 fn missing_global_binding_and_value_are_redacted_native_backing_faults() {
     // Malformed host provisioning, not guest-authored physical diagnostics.
@@ -122,6 +132,7 @@ fn missing_global_binding_and_value_are_redacted_native_backing_faults() {
     }
 }
 
+/// Atomic faults retain access flags; a pre-issue retry completes, but an uncertain add never runs twice.
 #[test]
 fn atomic_ram_failure_flags_and_post_issue_non_replay() {
     for (word, rights) in [(0x82000000, 1), (0x89000000, 2), (0x90000000, 3)] {
@@ -158,6 +169,7 @@ fn atomic_ram_failure_flags_and_post_issue_non_replay() {
     assert_eq!(&cpu.memories[0][24..28], &7u32.to_le_bytes());
 }
 
+/// A pre-issue store fault reports its transfer width and leaves all bytes untouched until retry.
 #[test]
 fn preissue_stores_report_original_width_and_never_commit_denied_bytes() {
     for (word, width, log_width) in [
@@ -185,6 +197,7 @@ fn preissue_stores_report_original_width_and_never_commit_denied_bytes() {
     }
 }
 
+/// Failed metadata backing redacts the address, while an unmapped page reports the guest address before RAM access.
 #[test]
 fn failed_page_metadata_read_is_physical_but_invalid_entry_is_logical() {
     let i = memory_image(&[0x40000000]);
@@ -212,6 +225,7 @@ fn failed_page_metadata_read_is_physical_but_invalid_entry_is_logical() {
     }
 }
 
+/// An illegal opcode and a missing instruction record both leave the armed module-header fault pending.
 #[test]
 fn invalid_word_and_failed_record_read_precede_resource_access() {
     for (word, cause, info0, info1) in [
@@ -234,6 +248,7 @@ fn invalid_word_and_failed_record_read_precede_resource_access() {
     }
 }
 
+/// Installs a memory policy so loads pass through the simulated page-walk boundary.
 fn paged_config() -> c1_cpu::Config {
     c1_cpu::Config {
         memory_policy: vec![c1_cpu::MemoryPolicy::default()],
@@ -241,6 +256,7 @@ fn paged_config() -> c1_cpu::Config {
     }
 }
 
+/// Header, page-walk, and RAM failures report their own widths; each retry loads the same seeded word.
 #[test]
 fn load_backing_failure_matrix_preserves_operands_and_diagnostics() {
     let i = memory_image(&[0x40000000]);
@@ -271,6 +287,7 @@ fn load_backing_failure_matrix_preserves_operands_and_diagnostics() {
     }
 }
 
+/// Invalid guest accesses keep their logical fault even when the page walk or RAM would fail physically.
 #[test]
 fn logical_bounds_alignment_and_binding_denial_precede_page_walk_and_ram() {
     for source in [PhysicalSource::PageWalk, PhysicalSource::Ram] {

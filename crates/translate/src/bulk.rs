@@ -1,23 +1,36 @@
 //! Interruptible scalar lowering for private Wasm linear memories.
+//!
+//! Without BULK, `Helpers::lower` reserves calls and `Helpers::finish` appends
+//! per-site byte loops. Copy preflights source then destination before touching
+//! data; overlapping rightward copies run backward. Each store retires separately,
+//! so later scalar faults may leave earlier stores committed.
 use super::{Emitter, Function, Operator, Result, Signature, Ty, ensure};
 use std::collections::BTreeSet;
 
+/// Pending fill/copy sites and memory exports that disqualify the private fallback.
 #[derive(Default)]
 pub(super) struct Helpers {
+    /// Memory indices visible outside the instance.
     exported: BTreeSet<u32>,
+    /// Placeholder call word indices paired with their memory operands.
     sites: Vec<(usize, Transfer)>,
 }
 
+/// Static memory operands of one fill or copy operation.
 struct Transfer {
+    /// Destination memory index.
     dst: u32,
+    /// Source memory index for copy; absent when the second operand is a fill byte.
     src: Option<u32>,
 }
 
 impl Helpers {
+    /// Mark a memory as externally visible before lowering function bodies.
     pub(super) fn memory_export(&mut self, mem: u32) {
         self.exported.insert(mem);
     }
 
+    /// Reserve a helper call for fill/copy and require owned memory for reachable sites.
     pub(super) fn lower(&mut self, e: &mut Emitter, op: &Operator<'_>) -> Result<bool> {
         let transfer = match *op {
             Operator::MemoryFill { mem } => Transfer {
@@ -41,6 +54,7 @@ impl Helpers {
         Ok(true)
     }
 
+    /// Reject shared or exported operands whose visibility breaks the fallback contract.
     fn require_private(&self, e: &Emitter, mem: u32) -> Result<()> {
         ensure!(
             !e.image.memories[mem as usize].shared && !self.exported.contains(&mem),
@@ -49,6 +63,7 @@ impl Helpers {
         Ok(())
     }
 
+    /// Append typed helper bodies and patch calls, retaining each site's Wasm origin.
     pub(super) fn finish(self, e: &mut Emitter) -> Result<()> {
         for (call, transfer) in self.sites {
             ensure!(
@@ -99,33 +114,46 @@ impl Helpers {
     }
 }
 
+/// Direct-call opcode with a zero function-index placeholder.
 const CALL: u32 = 0x18000000;
+/// Branch-on-zero opcode with a deferred displacement.
 const JZ: u32 = 0x11000000;
+/// Branch-on-nonzero opcode with a deferred displacement.
 const JNZ: u32 = 0x12000000;
+/// Parameter slot containing the destination byte offset.
 const DST: u64 = 0;
+/// Parameter slot containing a source byte offset or fill value.
 const VALUE: u64 = 1;
+/// Parameter slot containing the remaining byte count.
 const LEN: u64 = 2;
+/// Scratch local containing an exclusive range end during preflight.
 const END: u64 = 3;
 
-struct Body<'a>(&'a mut Emitter);
+/// Byte-loop builder borrowing the shared image emitter.
+struct Body<'a>(/** Helper code and origin destination. */ &'a mut Emitter);
 
 impl Body<'_> {
+    /// Push a helper parameter or scratch local onto the operand stack.
     fn get(&mut self, slot: u64) {
         self.0.index(0x20, 0x30, slot);
     }
 
+    /// Pop the next helper state value into a local slot.
     fn set(&mut self, slot: u64) {
         self.0.index(0x21, 0x31, slot);
     }
 
+    /// Emit a base integer operation selected by its Wasm opcode byte.
     fn int(&mut self, selector: u8) {
         self.0.emit(0x08000000 | u32::from(selector) << 16);
     }
 
+    /// Push a full-width byte-count, address or diagnostic constant.
     fn constant(&mut self, bits: u64) {
         self.0.constant(bits, false);
     }
 
+    /// Normalize an i32 parameter to an unsigned 64-bit value in place.
     fn widen(&mut self, slot: u64, ty: Ty) {
         if ty == Ty::I32 {
             self.get(slot);
@@ -134,10 +162,12 @@ impl Body<'_> {
         }
     }
 
+    /// Resolve a helper branch to the next instruction word.
     fn jump_here(&mut self, jump: usize) -> Result<()> {
         self.0.patch_jump(jump, self.0.image.words.len())
     }
 
+    /// Emit a logical bounds trap carrying the native bulk access diagnostics.
     fn bounds_trap(&mut self, slot: u64, mem: u32, write: bool, overflow: bool) {
         self.get(slot);
         let rights = if write { 2 } else { 1 };
@@ -145,6 +175,8 @@ impl Body<'_> {
         self.0.emit(0x1f000020); // TRAP memory bounds, matching native bulk diagnostics
     }
 
+    /// Check unsigned range addition and current byte extent without accessing data.
+    /// Empty ranges allow one-past-end but still reject an offset beyond the extent.
     fn preflight(&mut self, slot: u64, mem: u32, write: bool) -> Result<()> {
         // Widened slots use unsigned byte indices. The owned-memory profile
         // bounds the current page count, so pages << 16 is representable.
@@ -172,6 +204,7 @@ impl Body<'_> {
         self.jump_here(valid)
     }
 
+    /// Increment or decrement a loop-state slot by one byte using the supplied selector.
     fn advance(&mut self, slot: u64, selector: u8) {
         self.get(slot);
         self.constant(1);
@@ -179,6 +212,7 @@ impl Body<'_> {
         self.set(slot);
     }
 
+    /// Build preflight, overlap-direction selection and the returning transfer loop.
     fn emit(&mut self, transfer: Transfer, [dst_ty, value_ty, len_ty]: [Ty; 3]) -> Result<()> {
         self.0.emit(0x3c000000); // PUSH.ZERO for END
         self.widen(LEN, len_ty);
@@ -214,6 +248,7 @@ impl Body<'_> {
         Ok(())
     }
 
+    /// Emit a nonempty checked byte loop whose stores retire independently.
     fn transfer_loop(&mut self, transfer: &Transfer, backward: bool) -> Result<()> {
         let start = self.0.image.words.len();
         if backward {

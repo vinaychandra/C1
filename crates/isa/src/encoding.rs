@@ -1,3 +1,11 @@
+//! Word transport, candidate encoding checks and record-aware disassembly.
+//!
+//! [`decode_words_le`] only unpacks bytes; [`validate_word`] checks selectors and
+//! feature bits before operand access. [`validate_encoding`] additionally checks
+//! producer-owned records, while [`disassemble`] renders them for inspection.
+//! PCs and record keys are byte addresses: branch displacements scale by four,
+//! whereas P24 record displacements scale by eight from the PC rounded down to eight.
+
 use std::collections::BTreeMap;
 
 /// Format a raw word as eight lowercase hex digits with a `0x` prefix.
@@ -30,33 +38,41 @@ pub fn decode_words_le(bytes: &[u8]) -> Option<Vec<u32>> {
         .then(|| words.iter().copied().map(u32::from_le_bytes).collect())
 }
 
+/// Build contiguous mnemonic tables with a shared type prefix.
 macro_rules! family {
     ($ty:literal; $($op:ident),+ $(,)?) => {
         &[$(concat!($ty, ".", stringify!($op))),+]
     };
 }
 
+/// List integer comparisons in their assigned selector order.
 macro_rules! comparisons {
     ($ty:literal) => { family!($ty; eqz, eq, ne, lt_s, lt_u, gt_s, gt_u, le_s, le_u, ge_s, ge_u) };
 }
+/// List integer arithmetic and bit operations in selector order.
 macro_rules! integer_ops {
     ($ty:literal) => { family!($ty; clz, ctz, popcnt, add, sub, mul, div_s, div_u, rem_s, rem_u, and, or, xor, shl, shr_s, shr_u, rotl, rotr) };
 }
+/// List floating-point operations in selector order for either precision.
 macro_rules! float_ops {
     ($ty:literal) => { family!($ty; abs, neg, ceil, floor, trunc, nearest, sqrt, add, sub, mul, div, min, max, copysign) };
 }
+/// List trapping conversions by source precision, then signedness.
 macro_rules! truncs {
     ($ty:literal) => { family!($ty; trunc_f32_s, trunc_f32_u, trunc_f64_s, trunc_f64_u) };
 }
+/// List saturating conversions in the same source order as trapping conversions.
 macro_rules! saturating_truncs {
     ($ty:literal) => { family!($ty; trunc_sat_f32_s, trunc_sat_f32_u, trunc_sat_f64_s, trunc_sat_f64_u) };
 }
 
-// The tables are also the selector allowlists; gaps do not inherit Wasm opcodes.
+/// Resolve a contiguous selector table without admitting values below its base.
+/// These tables are allowlists; gaps do not inherit WebAssembly opcodes.
 fn lookup(value: u16, first: u16, names: &[&'static str]) -> Option<&'static str> {
     names.get(usize::from(value.checked_sub(first)?)).copied()
 }
 
+/// Resolve an assigned numeric selector only when its required features are enabled.
 fn numeric_name(op: u16, selector: u16, features: u64) -> Option<&'static str> {
     if op != 8 && features & crate::FP == 0 {
         return None;
@@ -106,6 +122,7 @@ fn numeric_name(op: u16, selector: u16, features: u64) -> Option<&'static str> {
     }
 }
 
+/// Name assigned checked-request forms without accepting reserved gaps.
 fn request_name(form: u16) -> Option<&'static str> {
     match form {
         0x01..=0x04 => lookup(
@@ -161,6 +178,7 @@ fn request_name(form: u16) -> Option<&'static str> {
     }
 }
 
+/// Resolve system selectors together with their permitted low-word forms.
 fn system_name(selector: u16, form: u16) -> Option<&'static str> {
     match (selector, form) {
         (0, 0) => Some("wait"),
@@ -203,6 +221,7 @@ fn system_name(selector: u16, form: u16) -> Option<&'static str> {
     }
 }
 
+/// Binding-operation order shared by inline and record-based encodings.
 const BINDINGS: &[&str] = &[
     "local.get",
     "local.set",
@@ -217,6 +236,7 @@ const BINDINGS: &[&str] = &[
     "table.size",
     "memory.size",
 ];
+/// Scalar load/store order shared by inline and extended memory operands.
 const SCALAR: &[&str] = &[
     "i32.load",
     "i64.load",
@@ -242,26 +262,33 @@ const SCALAR: &[&str] = &[
     "i64.store16",
     "i64.store32",
 ];
+/// Bulk memory operation order used by both operand forms.
 const BULK_MEMORY: &[&str] = &["memory.fill", "memory.copy", "memory.init"];
+/// Low 24 instruction bits, excluding the primary opcode byte.
 const PAYLOAD: u32 = 0xff_ffff;
 
+/// Sign-extend the low 24 bits for immediate constants and relative displacements.
 fn signed_payload(word: u32) -> i64 {
     i64::from(((word << 8) as i32) >> 8)
 }
 
+/// Size in bytes of a narrow or wide global value.
 fn global_width(wide: bool) -> u64 {
     if wide { 8 } else { 4 }
 }
 
+/// Require value-width alignment for direct globals and eight-byte alignment for pointers.
 fn global_aligned(indirect: bool, wide: bool, offset: u64) -> bool {
     offset.is_multiple_of(global_width(indirect || wide))
 }
 
+/// Admit only synchronous causes that software TRAP is allowed to raise.
 fn trap_cause(cause: u32) -> bool {
     // Assigned synchronous causes only; a software trap cannot forge a physical fault.
     matches!(cause, 0 | 2..=3 | 0x10..=0x12 | 0x20..=0x24 | 0x30..=0x31 | 0x40..=0x42)
 }
 
+/// Validate word-local fields and select a base mnemonic without reading operands.
 fn mnemonic(word: u32, features: u64) -> Option<&'static str> {
     let op = (word >> 24) as u16;
     let p = word & PAYLOAD;
@@ -311,6 +338,8 @@ fn mnemonic(word: u32, features: u64) -> Option<&'static str> {
     })
 }
 
+/// Name an atomic variant in the validated range 0 through 62.
+/// Each operation has seven width forms, including unsigned narrow loads and RMWs.
 fn atomic_name(variant: usize) -> String {
     let operation = variant / 7;
     let (ty, suffix) = [
@@ -339,6 +368,7 @@ pub fn validate_word(word: u32, features: u64) -> bool {
 }
 
 /// Resolve a signed instruction-unit displacement from an aligned byte PC, without wrapping.
+/// Displacement zero targets `pc` itself, not the following instruction.
 pub fn branch_target(pc: u64, displacement: i64) -> Option<u64> {
     if pc & 3 != 0 {
         return None;
@@ -346,6 +376,7 @@ pub fn branch_target(pc: u64, displacement: i64) -> Option<u64> {
     u64::try_from(i128::from(pc) + i128::from(displacement) * 4).ok()
 }
 
+/// Record span in bytes for extended primaries, or `None` for inline operands.
 fn record_bytes(op: u32) -> Option<u64> {
     match op {
         0x2e | 0x60..=0x76 | 0xbf => Some(16),
@@ -355,6 +386,7 @@ fn record_bytes(op: u32) -> Option<u64> {
 }
 
 /// Resolve a P24 word's record address, checking PC alignment and the last byte of the record.
+/// The signed low 24 bits count eight-byte cells from `pc` rounded down to eight bytes.
 /// Check target feature support separately with [`validate_word`] before fetching a record.
 pub fn record_address(word: u32, pc: u64) -> Option<u64> {
     let bytes = record_bytes(word >> 24)?;
@@ -366,6 +398,7 @@ pub fn record_address(word: u32, pc: u64) -> Option<u64> {
     Some(address)
 }
 
+/// Preserve the raw word in the diagnostic for an invalid encoding.
 fn illegal(word: u32) -> String {
     format!(".word {} ; illegal", encode_hex_word(word))
 }
@@ -397,8 +430,11 @@ pub fn validate_encoding(word: u32, pc: u64, features: u64, records: &BTreeMap<u
     valid_record(op, pc, lo, hi)
 }
 
+/// Mask for a 34-bit stack-slot depth in an extended stack move record.
 const DEPTH: u64 = (1 << 34) - 1;
 
+/// Check record fields and producer padding, including extended branch address range.
+/// `lo` and `hi` are successive eight-byte cells; `hi` is zero for one-cell records.
 fn valid_record(op: u32, pc: u64, lo: u64, hi: u64) -> bool {
     match op {
         0x07 => lo != 0,
@@ -412,6 +448,7 @@ fn valid_record(op: u32, pc: u64, lo: u64, hi: u64) -> bool {
     }
 }
 
+/// Render checked record operands, using byte offsets for memory and slot depths for moves.
 fn extended_operands(op: u32, name: &str, pc: u64, lo: u64, hi: u64) -> Option<String> {
     if !valid_record(op, pc, lo, hi) {
         return None;
@@ -439,6 +476,7 @@ fn extended_operands(op: u32, name: &str, pc: u64, lo: u64, hi: u64) -> Option<S
     })
 }
 
+/// Fetch record cells for display, distinguishing an absent cell from invalid contents.
 fn disassemble_record(
     word: u32,
     name: &str,

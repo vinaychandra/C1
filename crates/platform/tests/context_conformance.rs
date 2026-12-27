@@ -1,3 +1,8 @@
+//! Native dispatch, retirement and fault-event lifetimes.
+//!
+//! Compare restricted IRQ return with ordinary scheduling, then follow latched
+//! and pending faults through a recovery context's yield or death.
+
 use c1_cpu::Config;
 use c1_isa::{DEFAULT_FEATURES, Function, Image, Ty};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
@@ -19,8 +24,7 @@ const RETRY: u32 = 0x04000001; // CONST 1 (FAULT.RESOLVE mode)
 const ILLEGAL_B: u32 = 0xffffffff;
 const ILLEGAL_C: u32 = 0xfffffffe;
 
-// Q4 adds an eligibility control to the existing stale-return witnesses:
-// ordinary dispatch consumes the very suspension that restricted return refused.
+/// Ordinary dispatch consumes the very suspension that restricted IRQ return refused.
 #[test]
 fn q4_later_suspension_remains_eligible_for_ordinary_dispatch() {
     let worker = image(&[NOP, NOP], 0);
@@ -81,6 +85,7 @@ fn q4_later_suspension_remains_eligible_for_ordinary_dispatch() {
     native(&mut m, w, &[4]);
 }
 
+/// Packages raw words as `run` with I64 arguments and room for event reads.
 fn image(words: &[u32], params: usize) -> Image {
     let mut root = Function {
         peak: 12,
@@ -95,6 +100,7 @@ fn image(words: &[u32], params: usize) -> Image {
     }
 }
 
+/// Provisions a context in the given role with distinct stack IDs across residents.
 fn resident<'a>(
     m: &mut Machine<'a>,
     domain: DomainId,
@@ -114,6 +120,7 @@ fn resident<'a>(
     .unwrap()
 }
 
+/// Grants scheduling authority over just the named domain.
 fn schedule(domain: DomainId) -> Permission {
     Permission {
         power: Power::Schedule,
@@ -121,16 +128,19 @@ fn schedule(domain: DomainId) -> Permission {
     }
 }
 
+/// Installs a route through trusted setup rather than a guest request.
 fn bind(m: &mut Machine<'_>, route: Route, target: ContextId) {
     m.contexts.provision_route(route, target).unwrap();
 }
 
+/// Checks a run of native instructions by resident and byte PC.
 fn native(m: &mut Machine<'_>, context: ContextId, pcs: &[u64]) {
     for &pc in pcs {
         assert_eq!(m.step().unwrap(), Step::Instruction { context, pc });
     }
 }
 
+/// Expects the next guest instruction to transfer between these exact residents.
 fn transfer(m: &mut Machine<'_>, from: ContextId, to: ContextId) {
     assert_eq!(
         m.step().unwrap(),
@@ -138,6 +148,7 @@ fn transfer(m: &mut Machine<'_>, from: ContextId, to: ContextId) {
     );
 }
 
+/// Checks both the native fault diagnostic and the context it dispatches to.
 fn fault(m: &mut Machine<'_>, from: ContextId, to: ContextId, cause: u16, info0: u64) {
     let Step::Fault {
         context,
@@ -152,6 +163,7 @@ fn fault(m: &mut Machine<'_>, from: ContextId, to: ContextId, cause: u16, info0:
     assert_eq!(transition, Transition::Transferred { from, to });
 }
 
+/// Both retirement paths bypass an occupied scheduler, but only root return produces results.
 #[test]
 fn c2_nested_exit_and_root_return_skip_running_scheduler_or_contain_core() {
     let mut nested = image(&[0x0400002a, 0x18000001, NOP, EXIT, NOP], 0);
@@ -222,6 +234,7 @@ fn c2_nested_exit_and_root_return_skip_running_scheduler_or_contain_core() {
     }
 }
 
+/// Domain authority permits a switch without replacing the worker's bound yield route.
 #[test]
 fn c7_unbound_authorized_scheduler_can_use_suspension_denied_to_unauthorized_domain() {
     let worker = image(&[YIELD, DROP, YIELD], 0);
@@ -262,6 +275,7 @@ fn c7_unbound_authorized_scheduler_can_use_suspension_denied_to_unauthorized_dom
     native(&mut m, s1, &[4]);
 }
 
+/// Reads retain A's diagnostics after B faults and show B only after explicit acceptance.
 #[test]
 fn c6_native_event_reads_remain_latched_across_preemption_and_pending_fault() {
     let worker_a = image(&[NOP], 0);
@@ -323,6 +337,7 @@ fn c6_native_event_reads_remain_latched_across_preemption_and_pending_fault() {
     );
 }
 
+/// Handler death retires the worker whose fault it accepted, but leaves queued faults and committed retry intact.
 #[test]
 fn c3_native_handler_death_preserves_pending_and_committed_retry() {
     const ILLEGAL_A: u32 = 0xfffffffd;

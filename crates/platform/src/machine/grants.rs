@@ -1,6 +1,9 @@
+//! Native grant requests resolve the actor from the resident, never from guest operands.
+//! Send policy limits new issue and delegation; ownership validates mappings and revocation.
 use super::{ContextId, DomainId, Machine};
 use crate::ownership::{GrantId, MemoryId, Rights, Unavailable, WindowId};
 
+/// Reject noncanonical or undefined rights bits before consulting ownership state.
 fn rights(slot: u64) -> Result<Rights, Unavailable> {
     u32::try_from(slot)
         .ok()

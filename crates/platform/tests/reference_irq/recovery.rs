@@ -1,5 +1,9 @@
-//! Small recovery protocol model. Opaque event identity is supplied by the adapter;
-//! allocation of capability numbers is not modeled. Outcomes never come from native execution.
+//! Reference transitions for recovering from a handler fetch fault.
+//!
+//! The native adapter supplies the opaque event identity, not the expected
+//! outcomes. The recovery program first tries to resolve and return without
+//! repair; after external repair evidence arrives it repeats both requests.
+/// Recovery context state with separate repair, resolution and return milestones.
 #[derive(Debug)]
 pub struct Recovery {
     pub pc: u64,
@@ -10,6 +14,7 @@ pub struct Recovery {
     pub event: u64,
 }
 impl Recovery {
+    /// Starts at the recovery entry with an unresolved occurrence and no repair evidence.
     pub fn new(event: u64) -> Self {
         Self {
             pc: 0,
@@ -20,6 +25,7 @@ impl Recovery {
             event,
         }
     }
+    /// Executes one recovery instruction: resolution needs repair, and return needs resolution.
     pub fn step(&mut self) {
         assert!(!self.returned);
         match self.pc {

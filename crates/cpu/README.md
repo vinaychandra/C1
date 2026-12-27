@@ -1,106 +1,106 @@
-# C1 native CPU harness
+# C1 native CPU
 
-`Cpu::new(image, export, args)` instantiates owned resources, starts the optional
-start function, then enters the requested export. Each `step()` executes one
-native C1 word or one progressive bulk quantum. `result` is harness-only root
-result capture. There is no Wasm decoder, Wasm interpreter, or Wasm dependency
-(including dev dependencies) in this crate. Numeric execution uses
-`c1_isa::numeric`, not debug/source metadata.
+`c1-cpu` executes C1 words. The translator has already handled Wasm. Start with
+`Cpu::new(image, export, args)`, then call `step()` until `result` contains the
+root return values. An optional start function runs before the selected export.
+Numeric operations use `c1_isa::numeric`; source/debug metadata never supplies
+execution results.
 
-## Implemented execution surface
+## Follow an instruction
 
-- Whole-word/feature validation before records or inputs; checked PC-relative
-  record extents; physical record/fetch faults with suppressed physical address.
-- Constants, selection, numeric groups, conditional/unconditional branches,
-  locals, zero/reserve, counted drops and overlap-safe bounded moves, including
-  extended forms. Reserve uses safe zeroed host storage; admitted code must still
-  obey the architecture's initialization-before-observation proof.
-- Private ordinary call frames, in-place arguments, initialization at callee
-  entry, exact operand/control byte preflight, ordinary/placed returns, root
-  return and start ordering. Local and configured STACK calls; tail preflight,
-  exact checked pair matching, frame reuse and bounded placement of large arities.
-- Direct/indirect globals, translated width/byte-offset semantics, table accesses,
-  table/memory size, separately backed capacity and restricted size publication.
-- All 23 scalar memory shapes and all 63 atomic variants, inline and extended;
-  natural atomic alignment, narrow wrap/zero extension and compare-exchange.
-  Each owned-memory atomic is one uninterrupted simulator step. FENCE uses a
-  sequentially consistent host fence.
-- All six progressive FILL/COPY/INIT forms, complete logical preflight,
-  source-before-destination stages, zero-length endpoints, low-byte fill,
-  overlap-safe backward copy, at most 256 bytes per quantum and page boundaries.
-  Faults preserve prior committed quanta and remaining operand progress.
-- Precise arithmetic/trap diagnostics, breakpoint/unreachable, feature rejection,
-  binding permissions, ascending per-page checks, unmapped and revoked pages.
-- CPU.INFO. Other SYSTEM forms are **not** synthesized or silently successful.
+1. `Cpu::step` checks the byte PC and fetches a four-byte word from the image.
+2. `step_word_inner` validates the word and enabled features before reading
+   operands. Extended instructions read checked PC-relative operand records.
+3. The selected operation checks its inputs. For a scalar store, `memory.rs`
+   checks address arithmetic, bounds, binding rights and every touched page.
+   Atomics additionally check natural alignment before permissions.
+4. The operation commits bytes and stack effects. Ordinary fallthrough advances
+   the PC by four; branches and calls select another PC. A bulk operation can
+   commit one quantum while keeping the PC on the same instruction.
 
-## Trusted integration APIs
+Calls preflight both operand and private control capacity before installing a
+return record. Tail calls reuse the current frame and must match the exact
+preflighted target. Returns cannot treat missing private backing as root exit.
+`extension.rs` supplies trusted backing growth for a genuine entry deficit,
+without consuming arguments or changing the pending call identity.
 
-- `Cpu::with_config` supplies features, independent resident operand/control
-  capacities, local protected function bindings, indirect global bindings,
-  memory policy and backed table capacities. This is trusted provisioning, not
-  an instruction or a guest-accessible bound setter.
-- A function binding indexes a local function. Its pair representation is a
-  simulator handle plus the single instance identity; it is not a host pointer.
-  A global binding maps its translated binding offset to an authoritative value
-  offset in this instance. No binding follows arbitrary guest/global bits.
-- `step_word(word)` executes an already-fetched native word at the current PC,
-  still enforcing decode and record checks. A platform adapter must establish
-  fetch authority, sealed image association and eligible execution before use.
-  It may intercept SYSTEM words through its protected services rather than
-  using the core's explicit illegal-instruction result for unsupported services.
-- `drop_data_segment(index)` is a trusted runtime adapter for per-instance
-  effective segment length. It is not a new native opcode.
-- `MemoryPolicy` defaults to R/W and accessible pages. Overrides model binding
-  rights, page rights, holes and revocation; physical backing remains owned dense
-  host memory. `trusted_table_growth` is only for admitted sealed growth code.
+## Read a fault before retrying
 
-## Explicit limits and trust boundary
+- A four-byte store at byte 65534 in a two-page memory with page one unmapped
+  reports cause `0x22` at byte 65536. All bytes, operands and the PC are unchanged.
+  Bounds and atomic alignment are checked before page permissions.
+- An entry needing 16 more operand bytes and 24 more control bytes reports
+  cause `0x30` with those two deficits. Supplying insufficient backing changes
+  neither limit. Sufficient backing repairs the shortage; the recovery handler
+  must still approve a retry.
+- Bulk FILL/COPY/INIT preflight complete logical ranges but commit bounded
+  quanta, at most 256 bytes on the local path without crossing either relevant
+  page. A later page fault retains earlier writes and the remaining range.
+- `PhysicalFailure::before` rejects the next matching transfer before issue.
+  `PhysicalFailure::after_ram_write` instead leaves the write in backing and
+  permanently stops the CPU. Repeating a step returns the latched fault rather
+  than replaying an unconfirmed write.
 
-This implements the **single-instance development Image contract**, not the
-entire protected platform. The public PC/stack/global/memory fields are the lab's
-inspection interface; they must not be exposed to production guest code or an
-untrusted scheduler. `Image` is assumed to be the approved sealed product of
-validation/translation. Static types, reference provenance/non-forgeability,
-legal trusted-template entry paths, local liveness and promised stack peaks are
-admission obligations. Raw-word tests intentionally exercise dynamic checks;
-they do not turn this API into a native-image admission verifier.
+## Resources and integration
 
-No cross-image/MCP call binding, shared storage across Cpu objects, hidden memory
-aliases, general radix walker, physical bus/device fault injection, protected
-context/IRQ scheduling, authority/lifetime management, or wait/notify service is
-implemented here. Those require the separate platform adapter. Dense independent
-memories cannot represent hidden aliases, so the native copy strategy is only
-used in the model where it preserves original source semantics. Do not claim
-cross-core atomic ordering merely from this single-core harness's atomic steps.
+`Config` provisions stack limits, features, local function bindings, global
+binding offsets, owned-memory policy and table backing. This is trusted host
+setup, not a guest-accessible bound setter. Owned memories are dense independent
+byte arrays; `MemoryPolicy` supplies binding rights and sparse page overrides.
 
-Default operand capacity is 1 MiB and control capacity 24 KiB. Owned linear
-memory allocation is capped at 256 MiB per instance; table capacity at one million
-entries per table. These are simulator resource limits, not ISA limits. Memory64
-address arithmetic is checked even though backing cannot approach its full
-architectural range. Unsupported SYSTEM execution faults; it is never emulated
-by executing Wasm or injecting a host result.
+For platform-owned memory, construct with `Cpu::with_external_memory` and pass a
+`MemoryAccess` port to `step_word_with_memory`. The platform initializes bytes,
+checks transfers and handles hidden aliases during COPY. The CPU retains opaque
+bulk continuation state; teardown must release it through `abandon_bulk`.
+Already-fetched execution requires the platform to establish fetch authority
+and immutable image association. It must not silently fall back to local RAM.
 
-## Verification
+`SharedBindings` makes global/table operations use authoritative shared objects
+instead of the CPU's local copies. Re-exported globals retain the defining
+allocation and lifetime, not a chain through an intermediary. Dropping an owner
+does not revoke exports; explicit retirement does. Reusing retired global
+backing creates a fresh identity that stale handles cannot follow.
 
-Tests use independently constructed raw words and record maps, not the
-translator's encoder. They cover every scalar and atomic shape (both forms),
-large-arity tail placement, simultaneous stack deficits, exact tail identity,
-start ordering, numeric traps, width-preserving globals, table publication,
-feature gating, physical record/fetch failures, address/PC/record overflow,
-permissions/alignment/bounds ordering, split-store all-page preflight, bulk
-progress/faults/overlap and per-instance segment drops.
+Shared table growth separates capacity from visible SIZE: acquire a lease,
+install backing, initialize every suffix entry, publish the exact target, then
+finish. Reservations compare capacity again at commit and preserve intervening
+writes. Suspension never releases a growth lease; confirmed termination is a
+distinct trusted teardown operation. See `resources/shared.rs` and
+`resources/tables.rs` for the lifecycle checks.
 
-Commands:
+## Trust boundary and limits
+
+The public PC, stack, globals and memories are development inspection state,
+not a production guest interface. The image is assumed validated and sealed:
+static types, reference provenance, legal trusted-template entry, local liveness
+and promised stack peaks remain admission obligations.
+
+The core supports scalar/atomic memory, progressive bulk operations, locals,
+globals, tables, calls, branches and numeric instructions. CPU.INFO is supported;
+other SYSTEM services require the platform adapter and otherwise fault. This
+crate does not provide cross-image calls, protected scheduling/IRQ management,
+authority management, wait/notify, a general radix walker or a physical bus.
+Deterministic physical failures model selected local transfer boundaries, not
+all stack traffic or external devices. Single-core atomic steps alone do not
+establish cross-core ordering.
+
+Defaults are 1 MiB operand capacity and 24 KiB control capacity. Trusted stack
+extension caps each at 8 MiB. Owned linear memory is capped at 256 MiB per
+instance and tables at one million entries each. These are simulator budgets,
+not ISA limits; memory64 arithmetic remains checked independently of backing size.
+
+## Explore and verify
+
+The crate rustdoc follows execution and resource lifetimes, including private
+helpers when requested. Raw-word tests exercise architectural checks without
+using the translator's encoder; unit tests cover private call state, stack
+extension and shared backing/lifetime invariants.
 
 ```sh
+cargo doc -p c1-cpu --no-deps --document-private-items --locked
 cargo test -p c1-cpu --locked
 cargo clippy -p c1-cpu --all-targets --locked -- -D warnings
 cargo fmt -p c1-cpu -- --check
 cargo test -p c1-lab --test pipeline --locked
 cargo tree -p c1-cpu --locked
 ```
-
-Core feature slices were added using failing raw-image tests followed by passing
-implementation. Additional shape matrices exercise the implemented families.
-The separate numeric crate supplies the detailed numeric selector conformance
-suite. No commits were made and CPU work is confined to this package.

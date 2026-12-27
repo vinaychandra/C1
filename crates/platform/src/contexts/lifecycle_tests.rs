@@ -1,7 +1,11 @@
+//! Retirement destinations, released lifetimes, and withdrawal-gated domain teardown.
+
 use super::*;
+/// Build a feature-free worker with distinct nonzero admission tokens.
 fn spec(n: u64) -> ContextSpec {
     ContextSpec::worker(n, n, n, 0)
 }
+/// Bind fixture lifecycle authority to one exact domain.
 fn p(power: Power, d: DomainId) -> Permission {
     Permission {
         power,
@@ -9,6 +13,7 @@ fn p(power: Power, d: DomainId) -> Permission {
     }
 }
 
+/// Retirement selects scheduler then idle, while explicit release prevents stale identity reuse.
 #[test]
 fn c2_c4_yield_exit_idle_fatal_and_released_identity() {
     let mut m = Contexts::new([0]);
@@ -68,6 +73,7 @@ fn c2_c4_yield_exit_idle_fatal_and_released_identity() {
     );
 }
 
+/// A worker cannot resume after EXIT even when no mandatory destination is available.
 #[test]
 fn c2_exit_without_destination_is_fatal_not_refusal() {
     let mut m = Contexts::new([0]);
@@ -80,6 +86,7 @@ fn c2_exit_without_destination_is_fatal_not_refusal() {
     assert_eq!(m.switch(0, w), Transition::Stayed(Status::Unavailable));
 }
 
+/// Pending withdrawal leaves workers intact; completed withdrawal permits authorized retirement.
 #[test]
 fn domain_retirement_requires_current_scope_and_completed_withdrawal() {
     let mut m = Contexts::new([0]);

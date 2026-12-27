@@ -1,9 +1,15 @@
+//! Step boundaries across native words, Wasm operations and Rust source lines.
+//! The fixtures drive [`c1_lab::Debugger::advance`] from a call or branch to its next stop,
+//! separating mapping changes from call depth, tail replacement and breakpoints.
+
 use c1_lab::{Debugger, Mode, Program};
 
+/// Loads a parameterless WAT fixture through the same `run` export used by the debugger.
 fn program(wat: &str) -> Program {
     Program::load("wat", wat, false, "run", &[]).unwrap()
 }
 
+/// Matches step-over with step-into followed by step-out at the caller PC and checks the returned operand.
 #[test]
 fn nested_call_steps_use_native_stack_depth() {
     let p = program(
@@ -23,6 +29,7 @@ fn nested_call_steps_use_native_stack_depth() {
     assert_eq!(end, d.advance(Mode::Isa, &[]).unwrap());
 }
 
+/// Breaks before a divide by zero, then resumes through the same breakpoint to fault with both operands intact.
 #[test]
 fn breakpoints_stop_before_target_and_allow_continuation() {
     let p =
@@ -38,6 +45,7 @@ fn breakpoints_stop_before_target_and_allow_continuation() {
     assert_eq!(d.advance(Mode::Reset, &[]).unwrap()["steps"], 0);
 }
 
+/// Uses branch stack cleanup to distinguish a Wasm step from a single native instruction.
 #[test]
 fn one_wasm_step_can_cross_multiple_c1_words() {
     let p = program(
@@ -60,10 +68,12 @@ fn one_wasm_step_can_cross_multiple_c1_words() {
     assert!(crossed);
 }
 
+/// Decodes a step-mode name using the JSON API's deserialization rules.
 fn mode(name: &str) -> Mode {
     serde_json::from_value(serde_json::json!(name)).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
+/// Sets three distinct stopping PCs to catch a mode that uses the wrong granularity for step-over.
 #[test]
 fn over_groups_a_word_a_lowering_or_a_line() {
     let mut p = program(
@@ -108,6 +118,7 @@ fn over_groups_a_word_a_lowering_or_a_line() {
     assert_eq!(s["stack"][1], "0x0000000000000002");
 }
 
+/// Removes the first return origin to separate native, Wasm and source stops, then lets a breakpoint override mapping.
 #[test]
 fn out_stops_at_the_first_caller_word_op_or_line() {
     let mut p = program(
@@ -144,6 +155,7 @@ fn out_stops_at_the_first_caller_word_op_or_line() {
     }
 }
 
+/// Runs through a tail-call replacement without mistaking its unchanged depth for a return.
 #[test]
 fn over_skips_a_tail_replacement_at_the_same_depth() {
     let mut p = program(
@@ -175,6 +187,7 @@ fn over_skips_a_tail_replacement_at_the_same_depth() {
     }
 }
 
+/// Places an unmapped second call at the return PC and checks mapped stepping stops after it, not inside it.
 #[test]
 fn mapped_steps_do_not_enter_another_call_at_an_unmapped_return_address() {
     let mut p = program(
@@ -195,6 +208,7 @@ fn mapped_steps_do_not_enter_another_call_at_an_unmapped_return_address() {
     }
 }
 
+/// Hits the same call PC at a deeper recursion level and checks that step-out and uninterrupted step-over rejoin.
 #[test]
 fn recursive_over_and_out_use_depth_not_function_identity() {
     let mut p = Program::load(
@@ -243,6 +257,7 @@ fn recursive_over_and_out_use_depth_not_function_identity() {
     }
 }
 
+/// Distinguishes step-over stopping on a back edge from step-out exhausting its budget when no frame returns.
 #[test]
 fn over_breaks_on_a_back_edge_and_out_keeps_its_budget() {
     let mut p = program(r#"(module (func (export "run") (loop br 0)))"#);
@@ -263,6 +278,7 @@ fn over_breaks_on_a_back_edge_and_out_keeps_its_budget() {
     }
 }
 
+/// Checks reset after a run hits its budget and rejects a missing export and malformed Wasm hex at load time.
 #[test]
 fn loops_are_resumable_and_bad_inputs_are_not_executed() {
     let p = program(r#"(module (func (export "run") (loop br 0)))"#);
@@ -273,6 +289,7 @@ fn loops_are_resumable_and_bad_inputs_are_not_executed() {
     assert!(Program::load("wasm", "aa00f", false, "run", &[]).is_err());
 }
 
+/// Compiles a Rust snippet and checks that source stepping reaches both executable lines before returning 42.
 #[test]
 fn source_stepping_visits_real_rust_lines() {
     let rust =

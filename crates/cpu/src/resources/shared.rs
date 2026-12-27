@@ -1,21 +1,33 @@
 //! Trusted host resource bindings. Handles are identities, never guest addresses.
+//!
+//! Global re-exports retain the defining allocation and lifetime directly, so an
+//! intermediary can disappear without breaking an import. Explicit retirement
+//! invalidates access; reuse installs a fresh identity under the same storage lock.
+//! Table aliases likewise share one descriptor, including its growth exclusion.
 use super::tables::{GrowthTicket, TableHandle};
 use c1_isa::Image;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+/// Defining global allocation whose contents and lifetime change under one lock.
 #[derive(Debug)]
 struct Globals {
+    /// Identity of the current allocation lifetime, compared by pointer equality.
     lifetime: Arc<()>,
+    /// Whether this lifetime still authorizes access.
     live: bool,
+    /// Eight-byte global cells, including independently addressable narrow halves.
     words: Vec<u64>,
 }
 
 /// Flattened reference to one defining storage allocation and byte offset.
 #[derive(Clone, Debug)]
 pub struct GlobalHandle {
+    /// Shared defining allocation, never an intermediary binding chain.
     storage: Arc<Mutex<Globals>>,
+    /// Lifetime captured at export; old aliases cannot follow reuse.
     lifetime: Arc<()>,
+    /// Byte offset of the defining cell or narrow half-cell.
     offset: u64,
 }
 
@@ -23,14 +35,20 @@ pub struct GlobalHandle {
 /// Dropping a defining instance does not invalidate its exported bindings.
 #[derive(Debug)]
 pub struct SharedBindings {
+    /// This instance's defining global allocation.
     globals: Arc<Mutex<Globals>>,
+    /// Definer identity required to access, retire or reuse that allocation.
     lifetime: Arc<()>,
+    /// Aligned binding-slot byte offsets mapped to flattened defining handles.
     imports: BTreeMap<u64, GlobalHandle>,
+    /// Authoritative descriptors selected by instance table index.
     tables: Vec<TableHandle>,
+    /// Growth leases held by this binding set, deliberately omitted when cloned.
     pub(super) growers: BTreeMap<usize, GrowthTicket>,
 }
 
 impl Clone for SharedBindings {
+    /// Alias global/table storage without inheriting any active growth authority.
     fn clone(&self) -> Self {
         // An alias may compete for a lease, but never inherits its authority.
         Self {
@@ -44,6 +62,7 @@ impl Clone for SharedBindings {
 }
 
 impl SharedBindings {
+    /// Initialize defining storage and tables from an image, with no imported bindings.
     pub fn from_image(image: &Image) -> Result<Self, String> {
         let lifetime = Arc::new(());
         Ok(Self {
@@ -85,6 +104,7 @@ impl SharedBindings {
         Ok(handle)
     }
 
+    /// Install a live defining handle at an eight-byte-aligned import binding offset.
     pub fn bind_global(&mut self, slot: u64, handle: GlobalHandle) -> Result<(), String> {
         if !slot.is_multiple_of(8) {
             return Err("unaligned global binding".into());
@@ -148,6 +168,7 @@ impl SharedBindings {
         .access(wide, None)
     }
 
+    /// Resolve a direct or imported cell and access it under its defining lifetime check.
     pub(super) fn global_access(
         &self,
         offset: u64,
@@ -158,22 +179,26 @@ impl SharedBindings {
         self.export_global(offset, indirect)?.access(wide, value)
     }
 
+    /// Export a live descriptor alias without copying entries or growth state.
     pub fn export_table(&self, index: usize) -> Result<TableHandle, String> {
         let handle = self.tables.get(index).ok_or("missing table binding")?;
         drop(handle.lock()?);
         Ok(handle.clone())
     }
 
+    /// Replace an existing binding slot with a live shared descriptor.
     pub fn bind_table(&mut self, index: usize, handle: TableHandle) -> Result<(), String> {
         drop(handle.lock()?);
         *self.tables.get_mut(index).ok_or("missing table binding")? = handle;
         Ok(())
     }
 
+    /// Read the published entry count rather than the allocated backing extent.
     pub fn table_size(&self, index: usize) -> Result<u64, String> {
         Ok(self.export_table(index)?.lock()?.size as u64)
     }
 
+    /// Inspect a live published entry without exposing an uninitialized growth suffix.
     pub fn read_table(&self, index: usize, element: usize) -> Result<u64, String> {
         let handle = self.export_table(index)?;
         let state = handle.lock()?;
@@ -183,11 +208,13 @@ impl SharedBindings {
         Ok(state.entries[element])
     }
 
+    /// Invalidate the shared descriptor so every alias rejects subsequent access.
     pub fn retire_table(&self, index: usize) -> Result<(), String> {
         self.export_table(index)?.lock()?.live = false;
         Ok(())
     }
 
+    /// Check live global layout and table import compatibility before CPU attachment.
     pub(super) fn validate(&self, image: &Image) -> Result<(), String> {
         if self.tables.len() != image.tables.len() {
             return Err("incompatible table count".into());
@@ -232,10 +259,12 @@ impl GlobalHandle {
     }
 }
 
+/// Lifetime reuse checks distinguish an allocation address from access authority.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Reused bytes stay inaccessible through stale aliases even at the same allocation address.
     #[test]
     fn retired_globals_reuse_the_same_cleared_allocation() {
         let image = Image {

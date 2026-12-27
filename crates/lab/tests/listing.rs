@@ -1,6 +1,10 @@
+//! Data from [`c1_lab::Program::listing`] consumed by the debugger's Wasm and C1 panes.
+//! Checks display names, shared help indices and metadata for words without Wasm origins.
+
 use c1_lab::Program;
 use serde_json::Value;
 
+/// Loads the same bytes both ways to check that demangling is enabled only for Rust input.
 #[test]
 fn rust_private_calls_show_readable_names_without_changing_wat() {
     let wasm =
@@ -15,6 +19,7 @@ fn rust_private_calls_show_readable_names_without_changing_wat() {
     assert_eq!(rust.image.functions[0].name, "snippet::double");
 }
 
+/// Checks that duplicate rows reuse help and that synthetic setup has no Wasm input count.
 #[test]
 fn documentation_covers_erased_ops_and_synthetic_words_and_is_shared() {
     let program = Program::load(

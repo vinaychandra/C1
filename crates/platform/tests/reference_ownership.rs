@@ -1,22 +1,26 @@
-//! Independent finite oracle for DRAFT2-ISA §§5.3–5.4.
-//! Expected state uses logical pages, integer rights and grant ancestry only;
-//! production handles exist exclusively in the driver. No production predicate
-//! supplies an expected outcome. Host management commits are serialized, not
-//! concurrent hardware/DMA tests. Native endpoint probes replay every prefix.
+//! Compare native memory views and grant lifetimes with a finite ownership oracle.
 //!
-//! Evidence scope: two logical pages, three live domains, four bindings, two
-//! borrowed slots per recipient, and the first aligned u32 of each page. Eight
-//! fixed seeds combine a lifecycle spine with randomized accepted/refused
-//! operations; every event checks all read views and SIZE. Every prefix also
-//! probes native load/store through a resident admitted BEFORE its transitions,
-//! checking bytes, fault fields, PC and operand preservation. Stores observe
-//! shared backing through every alias, not a copied local CPU memory.
-//! Management events use the trusted ownership API (not native SYSTEM decode).
-//! Wait/notify use Machine's software runtime, all six serialized orders against
-//! revoke/timeout, every prefix, and replacement-slot delivery. No termination,
-//! reclamation, growth/remap, bulk copy, allocation failure, split/unaligned
-//! access, multiwaiter fairness, multicore races or physical coherence claimed.
-//! Reproduce: cargo test -p c1-platform --test reference_ownership -- --nocapture
+//! In the seeded sequences, the owner issues a grant, a recipient delegates
+//! narrower rights, and both recipients can map the same page. A store through
+//! one alias changes the shared word; revoking its root invalidates descendants
+//! but leaves independent grants usable. The model uses logical pages, integer
+//! rights and grant ancestry from DRAFT2-ISA §§5.3–5.4; only the driver holds
+//! production handles.
+//!
+//! Each transition checks all four read views and `SIZE`. Each prefix is also
+//! replayed with a resident admitted before the transitions, then probed with
+//! one native load and one native store in separate fixtures. That detects stale
+//! bindings and incorrect fault fields even if management calls report success.
+//! The fixture samples the first aligned `u32` of two pages across three domains
+//! with two borrowed slots per recipient.
+//!
+//! Management events use the trusted ownership API, not guest request decoding.
+//! The wait tests use the software runtime and a separate first-commit model
+//! for serialized notify, revoke and timeout. Neither campaign covers hardware
+//! races or coherence, termination, reclamation, growth, bulk or unaligned
+//! access, allocation failure, or multiwaiter fairness.
+//!
+//! Run `cargo test -p c1-platform --test reference_ownership -- --nocapture`.
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Memory, Ty};
 use c1_platform::{
@@ -38,6 +42,7 @@ const SEEDS: [u64; 8] = [
     u64::MAX,
 ];
 
+/// Stimulus shared by the model and driver, expressed without native handles.
 #[derive(Clone, Copy, Debug)]
 enum Event {
     Issue {
@@ -86,6 +91,7 @@ enum Event {
     },
 }
 
+/// Logical grant range and rights; all descendants consult the root's liveness.
 #[derive(Clone, Debug)]
 struct Grant {
     root: usize,
@@ -95,12 +101,14 @@ struct Grant {
     rights: u8,
     live: bool,
 }
+/// Borrowed alias that keeps its grant identity even after revocation.
 #[derive(Clone, Copy, Debug)]
 struct Slot {
     grant: usize,
     page: usize,
     rights: u8,
 }
+/// Authoritative word per backed page, plus the grants and slots that expose it.
 #[derive(Clone, Debug)]
 struct Model {
     pages: [Option<u32>; 2],
@@ -108,10 +116,11 @@ struct Model {
     slots: [[Option<Slot>; 2]; 2],
 }
 
-// Fault (cause, page reason). Addresses and width are supplied by the driver.
+/// Sampled word or fault `(cause, page reason)`; the driver supplies address and width.
 type Access = Result<u32, (u16, u64)>;
 
 impl Model {
+    /// Starts with two zeroed pages and no grants or borrowed mappings.
     fn new() -> Self {
         Self {
             pages: [Some(0); 2],
@@ -119,9 +128,11 @@ impl Model {
             slots: [[None; 2]; 2],
         }
     }
+    /// Treats unknown grants and every descendant of a revoked root as dead.
     fn live(&self, g: usize) -> bool {
         self.grants.get(g).is_some_and(|g| self.grants[g.root].live)
     }
+    /// Resolves a binding view in fault order: bounds, rights or slot checks, then backing.
     fn access(&self, view: usize, page: usize, write: bool) -> Access {
         if page >= 2 {
             return Err((0x20, 0));
@@ -146,6 +157,7 @@ impl Model {
         };
         self.pages[page].ok_or((0x22, 0))
     }
+    /// Predicts acceptance and updates logical state only on a successful event.
     fn apply(&mut self, event: Event) -> bool {
         match event {
             Event::Issue {
@@ -274,6 +286,7 @@ impl Model {
     }
 }
 
+/// Translates logical indices into the fixture's actual domains, bindings and grants.
 struct Driver<'a> {
     machine: Machine<'a>,
     domains: [DomainId; 3],
@@ -284,6 +297,7 @@ struct Driver<'a> {
     grants: Vec<GrantId>,
 }
 
+/// Converts the oracle's nonempty read/write bitsets at the native API boundary.
 fn rights(bits: u8) -> Rights {
     match bits {
         1 => Rights::READ,
@@ -292,11 +306,13 @@ fn rights(bits: u8) -> Rights {
         _ => panic!("test rights"),
     }
 }
+/// Assigns both direct views to the owner and one window view to each recipient.
 fn actor_for(view: usize) -> usize {
     if view < 2 { 0 } else { view - 1 }
 }
 
 impl<'a> Driver<'a> {
+    /// Provisions shared owner backing, a read-only owner alias and two empty recipient windows.
     fn new() -> Self {
         let mut contexts = Contexts::new([c1_isa::DEFAULT_FEATURES]);
         let domains = std::array::from_fn(|_| contexts.provision_domain([]).unwrap());
@@ -323,6 +339,7 @@ impl<'a> Driver<'a> {
             grants: vec![],
         }
     }
+    /// Submits an event through the ownership API and records handles only for successful grants.
     fn apply(&mut self, event: Event) -> bool {
         let o = self.machine.ownership_mut();
         match event {
@@ -425,6 +442,7 @@ impl<'a> Driver<'a> {
                 .is_ok(),
         }
     }
+    /// Checks binding sizes and reads both pages plus the first out-of-bounds page in each view.
     fn snapshot(&mut self) -> Vec<Access> {
         let mut result = vec![];
         for view in 0..4 {
@@ -455,11 +473,13 @@ impl<'a> Driver<'a> {
     }
 }
 
+/// Predicts the four views' read results in binding order, then ascending page order.
 fn expected_snapshot(m: &Model) -> Vec<Access> {
     (0..4)
         .flat_map(|v| (0..3).map(move |p| m.access(v, p, false)))
         .collect()
 }
+/// Retains both read snapshots in the error so a replay can identify the divergent view.
 fn compare(actual: &[Access], expected: &[Access]) -> Result<(), String> {
     if actual == expected {
         Ok(())
@@ -470,6 +490,7 @@ fn compare(actual: &[Access], expected: &[Access]) -> Result<(), String> {
     }
 }
 
+/// Restoring only the model's revoked grant must turn a matching snapshot into a mismatch.
 #[test]
 fn negative_control_detects_resurrected_revoked_alias() {
     let mut model = Model::new();
@@ -502,17 +523,20 @@ fn negative_control_detects_resurrected_revoked_alias() {
 
 struct Random(u64);
 impl Random {
+    /// Advances the fixture's xorshift state so a failed seed can be replayed exactly.
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0
     }
+    /// Picks an index below `n` from the deterministic stream.
     fn pick(&mut self, n: usize) -> usize {
         (self.next() % n as u64) as usize
     }
 }
 
+/// Starts with a fixed alias lifecycle, then selects grants for seeded events from model state alone.
 fn sequence(seed: u64) -> Vec<Event> {
     use Event::*;
     let mut random = Random(seed);
@@ -702,6 +726,7 @@ fn sequence(seed: u64) -> Vec<Event> {
     events
 }
 
+/// Builds one native word load or store against memory binding zero.
 fn image(store: bool) -> Image {
     let mut code = Image {
         words: vec![if store { 0x4e000000 } else { 0x40000000 }],
@@ -721,6 +746,7 @@ fn image(store: bool) -> Image {
     code
 }
 
+/// Replays a prefix under an admitted resident, then checks exact fault fields or shared bytes.
 fn native_probe(events: &[Event], model: &Model, view: usize, page: usize, store: bool) {
     let code = image(store);
     let mut driver = Driver::new();
@@ -792,6 +818,7 @@ fn native_probe(events: &[Event], model: &Model, view: usize, page: usize, store
     compare(&driver.snapshot(), &expected_snapshot(&after)).unwrap();
 }
 
+/// Indexes coverage by operation, independently of acceptance or refusal.
 fn kind(event: Event) -> usize {
     match event {
         Event::Issue { .. } => 0,
@@ -805,6 +832,7 @@ fn kind(event: Event) -> usize {
     }
 }
 
+/// Checks every prefix for view and endpoint agreement, requiring both outcomes for each operation.
 #[test]
 fn deterministic_ownership_sequences_match_after_every_commit() {
     let mut coverage = [[0usize; 2]; 8];
@@ -860,13 +888,13 @@ enum Commit {
     Timeout,
 }
 
-// Separate tiny reference: the first serialized commitment wins. It neither
-// inspects production wait records nor uses a production outcome enum.
+/// Latches the first serialized wait commitment without reading native wait records.
 #[derive(Default)]
 struct WaitModel {
     winner: Option<Commit>,
 }
 impl WaitModel {
+    /// Records the first outcome and counts a notify match only if no event has won yet.
     fn apply(&mut self, event: Commit) -> u32 {
         let matches = u32::from(self.winner.is_none() && event == Commit::Notify);
         if self.winner.is_none() {
@@ -876,6 +904,8 @@ impl WaitModel {
     }
 }
 
+/// Checks delivery to a waiter parked on a borrowed slot after the chosen prefix.
+/// Prefix four runs all three events and then installs a replacement mapping.
 fn wait_prefix(order: [Commit; 3], prefix: usize, mutate_to_last_commit: bool) {
     use c1_platform::contexts::{Route, Transition};
     use c1_platform::ownership::WaitWidth;
@@ -1064,6 +1094,7 @@ fn wait_prefix(order: [Commit; 3], prefix: usize, mutate_to_last_commit: bool) {
     }
 }
 
+/// Checks all six event orders and verifies that replacing a mapping cannot rewrite the outcome.
 #[test]
 fn all_serialized_wait_commit_orders_match_every_prefix() {
     let mut cases = 0;
@@ -1088,6 +1119,7 @@ fn all_serialized_wait_commit_orders_match_every_prefix() {
     println!("wait order/prefix cases={cases}");
 }
 
+/// A faulty last-wins reference expects cancellation where native delivery still reports notification.
 #[test]
 #[should_panic(expected = "cancelled wait: WaitResult")]
 fn negative_control_detects_last_commit_wins_wait_mutation() {

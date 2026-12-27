@@ -1,5 +1,9 @@
+//! Negative controls for the proof carried from tail-call preflight to placed entry.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{Function, Image};
+
+/// Swapping to another binding for the same function is rejected without consuming the pair.
 #[test]
 fn tail_must_enter_exact_checked_pair() {
     let mut i = Image {
@@ -33,6 +37,8 @@ fn tail_must_enter_exact_checked_pair() {
     assert_eq!(c.pc, 8);
     assert_eq!(c.stack, vec![2, 1]);
 }
+
+/// Returning from an intervening ordinary call does not restore the old tail-entry proof.
 #[test]
 fn tail_proof_cannot_survive_unrelated_call() {
     let mut i = Image {

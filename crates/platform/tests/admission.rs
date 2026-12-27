@@ -1,9 +1,15 @@
+//! Public admission regressions for exact policy, immutable versions and reset revocation.
+//!
+//! These tests submit portable bytes through the real translator and observe native
+//! execution, including pending returns and ownership-backed boot memory faults.
 use c1_isa::{Signature, Ty};
 use c1_platform::admission::*;
 
+/// Encode readable Wasm fixtures without bypassing the admission translator.
 fn bytes(source: &str) -> Vec<u8> {
     wat::parse_str(source).unwrap()
 }
+/// Approve exact fixture bytes and identities for a no-argument `run` returning i32.
 fn requirement(a: &Admission, p: &Provider, wasm: &[u8]) -> Requirement {
     Requirement {
         package: wasm.to_vec(),
@@ -16,6 +22,7 @@ fn requirement(a: &Admission, p: &Provider, wasm: &[u8]) -> Requirement {
         },
     }
 }
+/// Collect native results within a bounded step budget, failing if execution stalls.
 fn finish(e: &mut Execution<'_>) -> Vec<u64> {
     for _ in 0..1000 {
         if let Some(result) = e.result() {
@@ -25,6 +32,7 @@ fn finish(e: &mut Execution<'_>) -> Vec<u64> {
     }
     panic!("execution did not finish")
 }
+/// Identity and contract mismatches are refused before a trapping initializer can run.
 #[test]
 fn rejects_substitution_before_start_and_rejects_imports() {
     let a = Admission::new();
@@ -63,6 +71,7 @@ fn rejects_substitution_before_start_and_rejects_imports() {
     ));
 }
 
+/// Both reset labels revoke old capabilities while fresh provider lifetimes remain usable.
 #[test]
 fn reset_invalidates_old_execution_launch_provider_and_artifact() {
     for kind in [Reset::Cold, Reset::Warm] {
@@ -88,6 +97,7 @@ fn reset_invalidates_old_execution_launch_provider_and_artifact() {
     }
 }
 
+/// Publishing a new launch leaves an in-flight native return and old resolutions intact.
 #[test]
 fn replacement_keeps_old_native_call_and_return_live() {
     let a = Admission::new();
@@ -136,6 +146,7 @@ fn replacement_keeps_old_native_call_and_return_live() {
     assert_eq!(binding.version(), 2);
 }
 
+/// Replacing the linked provider preserves the old callee's return into the unchanged caller.
 #[test]
 fn linked_provider_replacement_preserves_outstanding_native_return() {
     let a = Admission::new();
@@ -186,12 +197,14 @@ fn linked_provider_replacement_preserves_outstanding_native_return() {
     assert_eq!(finish(&mut resolved.start().unwrap()), [42]);
 }
 
+/// Build the exact anonymous caller template with its replaceable slot and add-one wrapper.
 fn linked_caller() -> Vec<u8> {
     bytes(
         "(module (func (result i32) unreachable) (func (export \"run\") (result i32) call 0 i32.const 1 i32.add))",
     )
 }
 
+/// Compatible signatures cannot bypass identity policy or alter a binding after refusal.
 #[test]
 fn linked_approval_rejects_compatible_substitution_transactionally() {
     let a = Admission::new();
@@ -246,6 +259,7 @@ fn linked_approval_rejects_compatible_substitution_transactionally() {
     );
 }
 
+/// Authorized but unsupported package shapes leave the old linked image executable.
 #[test]
 fn linked_profile_rejects_starts_resources_and_non_template_callers() {
     let a = Admission::new();
@@ -283,6 +297,7 @@ fn linked_profile_rejects_starts_resources_and_non_template_callers() {
     );
 }
 
+/// Composition preserves real local arithmetic and revokes every linked execution on reset.
 #[test]
 fn linked_nonconstant_provider_and_reset_freshness() {
     for kind in [Reset::Cold, Reset::Warm] {
@@ -320,6 +335,7 @@ fn linked_nonconstant_provider_and_reset_freshness() {
     }
 }
 
+/// Boot snapshots enforce native read-only faults, writable RAM and reset freshness.
 #[test]
 fn bootstrap_uses_checked_owned_read_only_bindings_and_reset_freshness() {
     use c1_platform::devices::boot::BootProvision;
@@ -447,10 +463,12 @@ fn bootstrap_uses_checked_owned_read_only_bindings_and_reset_freshness() {
     warm_inputs.firmware[0] = 99; // cannot substitute the approved snapshot
     assert_eq!(finish(&mut warm.start().unwrap()), [8]);
 }
+/// Populate one little-endian 64-bit boot-format field at a byte offset.
 fn put(bytes: &mut [u8], offset: usize, value: u64) {
     bytes[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
 }
 
+/// Invalid stack/local use and native words fail admission; valid locals begin zeroed.
 #[test]
 fn unproved_stack_reads_are_rejected_before_publication_and_locals_are_zeroed() {
     let a = Admission::new();
@@ -473,6 +491,7 @@ fn unproved_stack_reads_are_rejected_before_publication_and_locals_are_zeroed() 
     assert_eq!(finish(&mut launch.start().unwrap()), [0]);
 }
 
+/// Reusing unsigned source staging cannot change a retained approved image or its result.
 #[test]
 fn offline_unsigned_bytes_are_owned_and_execute_standard_translation() {
     let a = Admission::new();

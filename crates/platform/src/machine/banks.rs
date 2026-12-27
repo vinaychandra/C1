@@ -3,18 +3,28 @@ use super::*;
 use crate::devices::{Bank, BankRights};
 use std::ops::Range;
 
+/// Owner-approved slice of a discovered bank, consumed only by successful assignment.
 struct Approval {
+    /// Stable discovery reference, not a live assignment ID.
     bank: u64,
+    /// Exact context-domain lifetime receiving access.
     owner: DomainId,
+    /// Approved half-open byte range within the physical bank.
     extent: Range<u64>,
+    /// Approved read and write directions.
     rights: BankRights,
 }
 
+/// Protected bank discovery, pending approvals, and native assignment bookkeeping.
 #[derive(Default)]
 pub(super) struct Plans {
+    /// Monotonic approval counter within the tagged 48-bit identity space.
     next: u64,
+    /// Discovery reference to built-in physical bank.
     banks: BTreeMap<u64, Bank>,
+    /// Unconsumed approvals keyed by opaque reference.
     approvals: BTreeMap<u64, Approval>,
+    /// Assignment owner retained for withdrawal authority checks.
     assignments: BTreeMap<u64, DomainId>,
 }
 
@@ -62,6 +72,7 @@ impl<'a> Machine<'a> {
         Ok(reference)
     }
 
+    /// Assign or withdraw a bank only after checking the issuing domain's current device power.
     pub(super) fn banks_request(
         &mut self,
         id: ContextId,

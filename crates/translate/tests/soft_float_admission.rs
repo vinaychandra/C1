@@ -1,6 +1,9 @@
+//! Software FP admission and its interaction with other base-profile helpers.
+
 use c1_cpu::{Config, Cpu};
 use c1_translate::{translate, translate_with_features};
 
+/// Swap FP, DIV, and BULK profiles without renumbering exports, losing caller values, or merging origins.
 #[test]
 fn mixed_helpers_keep_indices_origins_and_caller_values() {
     let bytes = wat::parse_str(
@@ -78,6 +81,7 @@ fn mixed_helpers_keep_indices_origins_and_caller_values() {
     }
 }
 
+/// Refuse a one-slot-short call without changing caller state and map NaN traps back to the conversion.
 #[test]
 fn exact_helper_frame_preflight_and_conversion_trap_origin() {
     let bytes = wat::parse_str(
@@ -147,6 +151,7 @@ fn exact_helper_frame_preflight_and_conversion_trap_origin() {
     }
 }
 
+/// Reject expanded helper bodies beyond the word budget even when native FP fits.
 #[test]
 fn helper_expansion_obeys_the_native_code_limit() {
     let one =
@@ -168,6 +173,7 @@ fn helper_expansion_obeys_the_native_code_limit() {
     );
 }
 
+/// Require FP for live operations without a fallback, and emit no helpers or requirements for dead FP.
 #[test]
 fn remaining_fp_operations_require_extension_but_dead_code_does_not() {
     let mut sources = Vec::new();

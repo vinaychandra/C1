@@ -1,15 +1,28 @@
+//! Pending fault occurrences, handler-local diagnostics, and checked disposition.
+//!
+//! [`Contexts::raise_fault`] records a trusted CPU report and routes it to recovery
+//! or leaves it pending. [`Contexts::accept_fault`] claims deferred work;
+//! [`Contexts::resolve_fault`] consumes the exact occurrence without dispatching.
+//! A retry needs both immutable restart classification and trusted repair evidence.
+
 use super::*;
 
 /// A CPU/resource-subsystem report, not guest-provided restart authorization.
 #[derive(Clone, Debug)]
 pub struct Fault {
+    /// Synchronous architectural cause code supplied by the trusted adapter.
     cause: u16,
+    /// Cause-specific diagnostic word, redacted for physical faults.
     info0: u64,
+    /// Cause-specific diagnostic flags or payload.
     info1: u64,
+    /// Original linear instance identity, present only for applicable causes.
     instance: Option<u64>,
+    /// Immutable classification permitting retry after completed repair.
     retryable: bool,
 }
 impl Fault {
+    /// Capture a nonretryable language outcome; the CPU must validate the cause first.
     pub fn language(cause: u16, info0: u64, info1: u64) -> Self {
         Self {
             cause,
@@ -19,6 +32,8 @@ impl Fault {
             retryable: false,
         }
     }
+    /// Capture a trusted implementation fault, restricting safe restart to supported causes.
+    /// Linear instance identity is retained only for linear-memory cause codes.
     pub fn implementation(
         cause: u16,
         info0: u64,
@@ -36,6 +51,7 @@ impl Fault {
             retryable,
         }
     }
+    /// Redact the physical address and normalize INFO_1 bit 6 to trusted restart evidence.
     pub fn physical(_address: u64, info1: u64, safe_restart: bool) -> Self {
         Self::implementation(
             0x60,
@@ -46,17 +62,26 @@ impl Fault {
         )
     }
 }
+/// Encoded selector for non-consuming, current-handler event inspection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EventField {
+    /// Synchronous cause code or the asynchronous IRQ marker.
     Cause,
+    /// First diagnostic word, or the captured IRQ source.
     Info0,
+    /// Second diagnostic word; zero for IRQ events.
     Info1,
+    /// Exact synchronous occurrence identity used for disposition.
     Occurrence,
+    /// Original faulting context lifetime, unavailable for IRQ events.
     Worker,
+    /// Original linear instance identity when the cause supports one.
     Instance,
 }
 impl TryFrom<u16> for EventField {
+    /// Unknown selector; the CPU adapter maps this to illegal instruction.
     type Error = ();
+    /// Decode selectors zero through five without accessing an event or operand.
     fn try_from(value: u16) -> Result<Self, ()> {
         Ok(match value {
             0 => Self::Cause,
@@ -69,18 +94,23 @@ impl TryFrom<u16> for EventField {
         })
     }
 }
+/// Diagnostic value paired with status so valid zero differs from absent data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct EventRead {
+    /// Selected scalar, or zero when unavailable.
     pub value: u64,
+    /// Whether the selected field was available to this handler.
     pub status: Status,
 }
 impl EventRead {
+    /// Preserve a valid diagnostic value, including zero.
     pub fn success(value: u64) -> Self {
         Self {
             value,
             status: Status::Success,
         }
     }
+    /// Return an absent field without leaking a previous event's value.
     pub fn unavailable() -> Self {
         Self {
             value: 0,
@@ -88,20 +118,29 @@ impl EventRead {
         }
     }
 }
+/// Recovery disposition requested for one accepted synchronous occurrence.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolution {
+    /// Irreversibly terminate the faulting context.
     Retire,
+    /// Unblock the preserved operation after classification and repair checks.
     Retry,
 }
 /// Trusted completed-repair evidence, never a guest boolean.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Repair {
+    /// Repair is incomplete, so retry must refuse.
     Pending,
+    /// The trusted resource adapter completed the required repair.
     Complete,
 }
+/// One synchronous occurrence with optional exclusive recovery ownership.
 pub(super) struct PendingFault {
+    /// Original context blocked by this occurrence.
     pub worker: ContextId,
+    /// Recovery handler that accepted the event, if any.
     pub handler: Option<ContextId>,
+    /// Immutable diagnostics and restart classification.
     fault: Fault,
 }
 
@@ -111,6 +150,8 @@ impl Contexts {
         self.contexts.get(&worker)?.pending
     }
 
+    /// Read only the current handler's event without consuming or claiming anything.
+    /// IRQ handlers expose cause and info words, not synchronous occurrence identities.
     pub fn event_read(&self, core: usize, field: EventField) -> EventRead {
         if self.actor(core).is_none() {
             return EventRead::unavailable();
@@ -148,10 +189,13 @@ impl Contexts {
                 .unwrap_or_else(EventRead::unavailable),
         }
     }
+    /// Bind a prevalidated pending event and handler in both directions.
     fn associate(&mut self, event: u64, handler: ContextId) {
         self.faults.get_mut(&event).unwrap().handler = Some(handler);
         self.contexts.get_mut(&handler).unwrap().accepted = Some(event);
     }
+    /// Let the currently registered recovery handler accept one deferred same-domain fault.
+    /// An already occupied handler or accepted occurrence is left unchanged.
     pub fn accept_fault(&mut self, core: usize, worker: ContextId) -> Status {
         self.boot = false;
         let Some(domain) = self.actor(core) else {
@@ -179,6 +223,8 @@ impl Contexts {
         self.associate(event, h);
         Status::Success
     }
+    /// Consume the current handler's exact occurrence by retiring or unblocking its worker.
+    /// Retry requires completed trusted repair; losing an IRQ handler contains the core.
     pub fn resolve_fault(
         &mut self,
         core: usize,
@@ -227,7 +273,8 @@ impl Contexts {
         }
         Status::Success
     }
-    /// CPU has already preserved the faulting PC and all committed effects.
+    /// Deliver a trusted synchronous fault, defer it behind busy recovery, or retire the worker.
+    /// The CPU must already have preserved the faulting PC and all committed effects.
     pub fn raise_fault(&mut self, core: usize, fault: Fault) -> Transition {
         self.boot = false;
         let Some(domain) = self.actor(core) else {

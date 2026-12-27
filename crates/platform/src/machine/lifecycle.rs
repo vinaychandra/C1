@@ -1,3 +1,5 @@
+//! Serialized teardown across dispatch, ownership, image leases, and resident CPUs.
+//! Retirement withdraws access; explicit context release discards retained execution state.
 use super::*;
 
 impl Machine<'_> {

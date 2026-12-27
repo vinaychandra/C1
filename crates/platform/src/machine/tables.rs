@@ -2,27 +2,43 @@
 use super::*;
 use c1_cpu::{SharedBindings, TableBackingPlan};
 
+/// Exact resident table participating in a trusted growth episode.
 #[derive(Clone, Copy)]
 struct TableRef {
+    /// Resident holding the table growth lease.
     context: ContextId,
+    /// Private instantiation identity checked before every publication.
     instance: InstanceId,
+    /// Owner domain against which table authority is scoped.
     domain: DomainId,
+    /// Local table index in the resident CPU.
     index: usize,
 }
+/// Reserved storage tied to an actor and one expected backed capacity.
 struct Backing {
+    /// Domain authorized when storage was reserved, rechecked at commit.
     actor: DomainId,
+    /// Opaque table-growth reference, not a local table index.
     table: u64,
+    /// Expected backed capacity in entries, distinct from published table size.
     expected: u64,
+    /// Actual reserved storage consumed by a successful backing commit.
     reserved: TableBackingPlan,
 }
+/// Shared-resource attachments, live grower references, and one-use backing reservations.
 #[derive(Default)]
 pub(super) struct Plans {
+    /// Residents with attached resources, excluded from mutable debugger access.
     pub(super) attached: BTreeSet<ContextId>,
+    /// Table-growth handle to its exact resident incarnation and local index.
     tables: BTreeMap<u64, TableRef>,
+    /// Pending storage reservations keyed by native backing handle.
     backing: BTreeMap<u64, Backing>,
+    /// Shared monotonic counter for tagged table and backing handles.
     next: u64,
 }
 impl Plans {
+    /// Allocate a nonreused handle for a table reference or backing reservation.
     fn key(&mut self) -> Result<u64, String> {
         let next = self
             .next
@@ -47,6 +63,7 @@ impl Machine<'_> {
         }
     }
 
+    /// Cancel a retired domain's reservations and release its attached residents' growth leases.
     pub(super) fn withdraw_tables(&mut self, owner: DomainId) {
         self.tables.backing.retain(|_, plan| plan.actor != owner);
         let retired: Vec<_> = self
@@ -130,6 +147,7 @@ impl Machine<'_> {
     }
 
     /// Reserve actual owned storage now; commit still rechecks rights and lifetime.
+    /// `expected` and `capacity` count backed entries, not the published table size.
     pub fn reserve_table_backing(
         &mut self,
         actor: DomainId,
@@ -165,6 +183,7 @@ impl Machine<'_> {
         Ok(key)
     }
 
+    /// Reject stale instances, retired domains, and contexts no longer eligible for growth.
     fn check_table_ref(&self, t: TableRef) -> Result<(), Status> {
         let r = self.residents.get(&t.context).ok_or(Status::Unavailable)?;
         if r.instance.0 != t.instance.0
@@ -180,6 +199,7 @@ impl Machine<'_> {
         Ok(())
     }
 
+    /// Commit reserved table backing after rechecking authority and exact plan operands.
     pub(super) fn tables_request(
         &mut self,
         id: ContextId,

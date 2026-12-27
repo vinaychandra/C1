@@ -1,10 +1,14 @@
+//! Width-aware help for scalar loads, stores, and atomic read-modify-write operations.
+
 use super::{Help, help};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::OnceLock,
 };
 
+/// Recognize memory mnemonics emitted by the native decoder rather than guessing suffixes.
 pub(super) fn known(name: &str) -> bool {
+    /// Cached rendered names for scalar and atomic memory opcode ranges.
     static NAMES: OnceLock<BTreeSet<String>> = OnceLock::new();
     NAMES
         .get_or_init(|| {
@@ -22,6 +26,7 @@ pub(super) fn known(name: &str) -> bool {
         .contains(name)
 }
 
+/// Explain access width, stack order, extension, and alignment for a known memory operation.
 pub(super) fn explain(name: &str, native: bool) -> Option<Help> {
     if !known(name) {
         return None;

@@ -1,15 +1,26 @@
-//! Base-C1 lowering: private ordinary local calls, with one static origin per site.
+//! Integer division and remainder implemented with base-C1 shifts and subtraction.
+//!
+//! `Op::decode` identifies the eight Wasm forms. `Helpers::lower` reserves a
+//! private call and `Helpers::finish` emits its body after the original functions.
+//! The loop tests a shifted dividend before shifting the divisor, avoiding lost
+//! high bits. Explicit traps preserve native arithmetic diagnostics.
 use super::{Emitter, Function, Result, Signature, Ty, ensure};
 
+/// Width, signedness and result selection for one integer division family operation.
 #[derive(Clone, Copy)]
 pub(super) struct Op {
+    /// Original Wasm opcode used in arithmetic trap diagnostics.
     selector: u8,
+    /// Select 32-bit arithmetic rather than 64-bit arithmetic.
     narrow: bool,
+    /// Normalize signed operands to magnitudes and restore the result sign.
     signed: bool,
+    /// Return the residual dividend rather than accumulating a quotient.
     remainder: bool,
 }
 
 impl Op {
+    /// Recognize signed and unsigned i32/i64 division and remainder selectors.
     pub(super) fn decode(selector: u8) -> Option<Self> {
         let (narrow, form) = match selector {
             0x6d..=0x70 => (true, selector - 0x6d),
@@ -24,6 +35,7 @@ impl Op {
         })
     }
 
+    /// Locate the saved sign after any quotient slot needed by this operation.
     fn sign_slot(self) -> u64 {
         if self.remainder {
             QUOTIENT
@@ -33,10 +45,12 @@ impl Op {
     }
 }
 
+/// Division bodies reserved in the same order as their private function indices.
 #[derive(Default)]
-pub(super) struct Helpers(Vec<(usize, Op)>);
+pub(super) struct Helpers(/** Pending origins and operations. */ Vec<(usize, Op)>);
 
 impl Helpers {
+    /// Reserve the next helper index and emit an ordinary call at a reachable site.
     pub(super) fn lower(&mut self, e: &mut Emitter, op: Op) {
         // The Wasm function section was read in full before any bodies. Reserve
         // indices after that prefix; append bodies only after all Wasm code.
@@ -45,6 +59,7 @@ impl Helpers {
         e.index(0x18, 0x1c, target as u64);
     }
 
+    /// Append reserved bodies before other helper families, preserving their call indices.
     pub(super) fn finish(self, e: &mut Emitter) -> Result<()> {
         for (origin, op) in self.0 {
             ensure!(
@@ -73,27 +88,39 @@ impl Helpers {
     }
 }
 
+/// Dividend parameter, updated to the remaining unsigned magnitude.
 const A: u64 = 0;
+/// Divisor parameter, normalized to an unsigned magnitude for signed forms.
 const B: u64 = 1;
+/// Scratch slot holding the descending bit position.
 const BIT: u64 = 2;
+/// Quotient accumulator slot, reused for the sign in remainder-only helpers.
 const QUOTIENT: u64 = 3;
+/// Branch-on-zero opcode awaiting its word displacement.
 const JZ: u32 = 0x11000000;
+/// Branch-on-nonzero opcode awaiting its word displacement.
 const JNZ: u32 = 0x12000000;
 
+/// Width-specialized builder for one division or remainder helper.
 struct Body<'a> {
+    /// Shared code and source-mapping destination.
     e: &'a mut Emitter,
+    /// Arithmetic form controlling emitted instructions and traps.
     op: Op,
 }
 
 impl Body<'_> {
+    /// Push one arithmetic state slot.
     fn get(&mut self, slot: u64) {
         self.e.index(0x20, 0x30, slot);
     }
 
+    /// Store the next arithmetic state value into a local slot.
     fn set(&mut self, slot: u64) {
         self.e.index(0x21, 0x31, slot);
     }
 
+    /// Push a constant truncated to the operation's integer width.
     fn constant(&mut self, bits: u64) {
         let bits = if self.op.narrow {
             bits & u32::MAX as u64
@@ -103,6 +130,7 @@ impl Body<'_> {
         self.e.constant(bits, self.op.narrow);
     }
 
+    /// Select the 32-bit or 64-bit base instruction for this helper.
     fn int(&mut self, i32_selector: u8, i64_selector: u8) {
         let selector = if self.op.narrow {
             i32_selector
@@ -112,6 +140,7 @@ impl Body<'_> {
         self.e.emit(0x08000000 | u32::from(selector) << 16);
     }
 
+    /// Emit an arithmetic trap with the original native DIV word as diagnostic data.
     fn trap(&mut self, cause: u32) {
         // Match the native arithmetic diagnostics. The selector is data in a
         // CONST record, never an executable DIV instruction.
@@ -121,10 +150,12 @@ impl Body<'_> {
         self.e.emit(0x1f000000 | cause);
     }
 
+    /// Resolve a forward arithmetic branch to the next word.
     fn jump_here(&mut self, jump: usize) -> Result<()> {
         self.e.patch_jump(jump, self.e.image.words.len())
     }
 
+    /// Replace a negative signed operand with its wrapping unsigned magnitude.
     fn magnitude(&mut self, slot: u64) -> Result<()> {
         self.get(slot);
         self.constant(0);
@@ -137,6 +168,7 @@ impl Body<'_> {
         self.jump_here(nonnegative)
     }
 
+    /// Build zero/overflow checks, unsigned long division and signed result restoration.
     fn emit(&mut self, locals: u32) -> Result<()> {
         let width = if self.op.narrow { 32 } else { 64 };
         self.e.emit(0x3c000000 | (locals - 1)); // PUSH.ZERO

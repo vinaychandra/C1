@@ -1,22 +1,34 @@
 //! Dispatch local funcref handles using only sealed branches and direct calls.
+//!
+//! `Dispatch::lower` captures one table lookup, checks null, then searches only
+//! structurally compatible functions. References must belong to this image:
+//! zero denotes null and function index plus one denotes a local function.
 use super::{Emitter, Result, ensure};
 use std::collections::BTreeMap;
 use wasmparser::types::{CoreTypeId, TypesRef};
 
+/// Module-wide limit on emitted candidate comparisons across all indirect sites.
 const MAX_ARMS: usize = 250_000;
 
+/// Lazily built signature index and cumulative dispatch expansion budget.
 #[derive(Default)]
 pub(super) struct Dispatch {
+    /// Shared structural-signature lookup, built at the first reachable call site.
     index: Option<Index>,
+    /// Candidate arms emitted so far, including repeated candidates at distinct sites.
     arms: usize,
 }
 
+/// Function candidates grouped by parameter and result sequences, not type-ID identity.
 struct Index {
+    /// Validated type IDs mapped to structural-signature buckets.
     by_type: BTreeMap<CoreTypeId, usize>,
+    /// Local function indices in each compatible signature group.
     buckets: Vec<Vec<u32>>,
 }
 
 impl Index {
+    /// Intern structural signatures once and assign each function to its candidate group.
     fn new(types: TypesRef<'_>) -> Self {
         let mut signatures = BTreeMap::new();
         let mut by_type = BTreeMap::new();

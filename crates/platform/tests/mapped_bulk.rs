@@ -1,7 +1,13 @@
+//! Progressive bulk instructions over authoritative memory and mapped windows.
+//!
+//! Compare published operand progress with backing bytes at each boundary.
+//! Aliasing and revocation distinguish source staging from committed writes.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Memory, Ty};
 use c1_platform::{contexts::*, devices::Devices, machine::*, ownership::*};
 
+/// Supplies one bulk word, its three I64 operands, a record and passive data for init.
 fn image(op: u32) -> Image {
     let mut i = Image {
         words: vec![op],
@@ -23,6 +29,7 @@ fn image(op: u32) -> Image {
     i
 }
 
+/// Crossing either operand's page boundary leaves a one-byte prefix and an unretired PC.
 #[test]
 fn native_bulk_stops_before_either_page_boundary() {
     for (op, args, remaining, stage_steps) in [
@@ -65,6 +72,7 @@ fn native_bulk_stops_before_either_page_boundary() {
     }
 }
 
+/// The final I64 address passes extent validation and faults only because it is unmapped.
 #[test]
 fn full_width_window_checks_last_byte_without_extent_overflow() {
     let mut code = image(0xc1000000);
@@ -99,6 +107,7 @@ fn full_width_window_checks_last_byte_without_extent_overflow() {
     );
 }
 
+/// Empty ranges at the endpoint need no write access; invalid sources win simultaneous failures.
 #[test]
 fn native_bulk_empty_ranges_and_source_first_failures() {
     for (op, args, rights, expected) in [
@@ -173,7 +182,7 @@ fn native_bulk_empty_ranges_and_source_first_failures() {
     }
 }
 
-// Real mapped aliases: source [P,Q], destination [Q,P] or [P,P].
+/// With source `[P,Q]` and destination `[Q,P]` or `[P,P]`, every write uses pre-copy bytes.
 #[test]
 fn native_copy_permuted_and_duplicate_destinations_use_original_sources() {
     for duplicate in [false, true] {
@@ -250,6 +259,7 @@ fn native_copy_permuted_and_duplicate_destinations_use_original_sources() {
     }
 }
 
+/// Revocation faults at the next destination byte without rolling back the first 256 bytes.
 #[test]
 fn revoked_destination_preserves_confirmed_copy_prefix() {
     let code = image(0xc2000000);
@@ -329,6 +339,7 @@ fn revoked_destination_preserves_confirmed_copy_prefix() {
     }
 }
 
+/// A one-byte forward overlap exposes corruption if either encoding copies before staging.
 #[test]
 fn native_copy_stages_before_overlapping_writes() {
     for op in [0xc2000000, 0xc5000001] {
@@ -381,6 +392,7 @@ fn native_copy_stages_before_overlapping_writes() {
     }
 }
 
+/// At the first 256-byte boundary, backing bytes confirm progress while the opcode stays live.
 #[test]
 fn native_fill_and_init_commit_one_quantum_to_authoritative_bytes() {
     for op in [0xc1000000, 0xc3000000, 0xc4000001, 0xc6000001] {

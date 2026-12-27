@@ -1,3 +1,9 @@
+//! Load frontend inputs into a native image while retaining Wasm for comparison.
+//!
+//! [`Program::load_for`] chooses the frontend and translation feature set.
+//! [`Program::listing`] joins native byte PCs to Wasm operations and optional Rust
+//! source lines, including Wasm operations that emit no native word.
+
 use crate::instruction_help::{Help, explain};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use c1_isa::{Image, Signature, Ty};
@@ -7,13 +13,19 @@ use std::fmt::Write;
 
 /// Original bytes are retained for comparison, not for CPU execution.
 pub struct Program {
+    /// Executable native words, descriptors, and native-to-Wasm origins.
     pub image: Image,
+    /// Original Wasm module supplied to the independent execution oracle.
     pub bytes: Vec<u8>,
+    /// Validated exported function selected for activation.
     pub entry: String,
+    /// Arguments encoded as raw slots according to the entry signature.
     pub args: Vec<u64>,
+    /// Source line for each Wasm operation; zero denotes missing line information.
     pub lines: Vec<u32>,
 }
 
+/// Encode module bytes as lowercase hexadecimal for the oracle's JSON input.
 pub fn hex(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 2);
     for byte in bytes {
@@ -22,6 +34,7 @@ pub fn hex(bytes: &[u8]) -> String {
     out
 }
 
+/// Decode hexadecimal module input, ignoring ASCII whitespace but requiring complete bytes.
 fn unhex(source: &str) -> Result<Vec<u8>> {
     let digits: Vec<_> = source
         .bytes()
@@ -37,6 +50,7 @@ fn unhex(source: &str) -> Result<Vec<u8>> {
         .collect()
 }
 
+/// Parse one typed argument into slot bits, accepting only null for reference types.
 fn argument(ty: Ty, s: &str) -> Result<u64> {
     let s = s.trim();
     Ok(match ty {
@@ -67,6 +81,7 @@ fn argument(ty: Ty, s: &str) -> Result<u64> {
     })
 }
 
+/// Display slot bits using the declared result type without exposing reference identities.
 pub fn display(ty: Ty, v: u64) -> String {
     match ty {
         Ty::I32 => (v as i32).to_string(),
@@ -79,6 +94,12 @@ pub fn display(ty: Ty, v: u64) -> String {
 }
 
 impl Program {
+    /// Prepare a function call for the default CPU without running it.
+    ///
+    /// Set `language` to `"rust"` for a snippet, `"wat"` for Wasm text or `"wasm"`
+    /// for hex bytes. Only Rust uses `optimized`. An empty `entry` selects `run`.
+    /// Supply one string per argument in the exported function's parameter order.
+    /// Use [`Self::from_bytes`] if you already have the binary module.
     pub fn load(
         language: &str,
         source: &str,
@@ -114,10 +135,12 @@ impl Program {
         Self::translate(bytes, language == "rust", entry, args, features)
     }
 
+    /// Translate existing Wasm bytes, optionally reading Rust names and source-line metadata.
     pub fn from_bytes(bytes: Vec<u8>, rust: bool, entry: &str, args: &[String]) -> Result<Self> {
         Self::translate(bytes, rust, entry, args, c1_isa::DEFAULT_FEATURES)
     }
 
+    /// Enforce interactive size limits, validate entry arguments, and align source lines to Wasm.
     fn translate(
         bytes: Vec<u8>,
         rust: bool,
@@ -182,6 +205,7 @@ impl Program {
         })
     }
 
+    /// Return the selected export's validated parameter and result types.
     pub fn signature(&self) -> &Signature {
         &self.image.functions[self.image.exports[&self.entry]].sig
     }

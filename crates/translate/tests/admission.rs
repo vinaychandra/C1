@@ -1,5 +1,8 @@
+//! Wasm admission, resource ceilings, and the debug view of accepted code.
+
 use c1_translate::{translate, translate_with_features};
 
+/// Keep the NaN sign and payload visible instead of printing a generic `nan`.
 #[test]
 fn nan_debug_text_preserves_sign_and_payload() {
     let bytes = wat::parse_str(
@@ -11,6 +14,7 @@ fn nan_debug_text_preserves_sign_and_payload() {
     assert_eq!(i.wasm[2].text, "f64.const nan:0x123456789");
 }
 
+/// Charge signature slots per function even when all functions share one type.
 #[test]
 fn repeated_large_signatures_have_an_amplification_limit() {
     let params = "i32 ".repeat(1000);
@@ -23,6 +27,7 @@ fn repeated_large_signatures_have_an_amplification_limit() {
     assert!(error.to_string().contains("signature slot limit"));
 }
 
+/// Show the memory index, byte offset, and byte alignment for scalar and atomic loads.
 #[test]
 fn debug_memory_immediates_and_atomic_wat_spelling() {
     let bytes = wat::parse_str("(module (memory 1 1 shared) (func i32.const 0 i32.atomic.load offset=8 drop i32.const 0 i32.load offset=17 align=1 drop))").unwrap();
@@ -38,6 +43,8 @@ fn debug_memory_immediates_and_atomic_wat_spelling() {
             .any(|o| o.text == "i32.load 0 offset=17 align=1")
     );
 }
+
+/// Derive requirements from live lowering, not from dead operators or the target mask alone.
 #[test]
 fn target_feature_gate_checks_actual_emitted_words() {
     let bytes =
@@ -87,6 +94,7 @@ fn target_feature_gate_checks_actual_emitted_words() {
     assert_eq!(image.functions.len(), 1);
 }
 
+/// Restrict scalar bulk lowering only when an actual source or destination is exposed.
 #[test]
 fn software_bulk_rejects_shared_and_exported_operands_but_native_still_accepts_them() {
     for source in [
@@ -110,6 +118,8 @@ fn software_bulk_rejects_shared_and_exported_operands_but_native_still_accepts_t
     ).unwrap();
     assert_eq!(translate_with_features(&wasm, 0).unwrap().required, 0);
 }
+
+/// Reject unsupported resources and invalid types; probe every truncated prefix for panics.
 #[test]
 fn unsupported_and_malformed_modules_never_publish_images() {
     for source in [
@@ -139,6 +149,8 @@ fn unsupported_and_malformed_modules_never_publish_images() {
         translate(&wat::parse_str("(module (func (result i32) i64.const 1))").unwrap()).is_err()
     );
 }
+
+/// Keep the function name and structured branch text at offsets inside the original binary.
 #[test]
 fn debug_preserves_names_labels_and_erased_instructions() {
     let bytes = wat::parse_str(
@@ -155,6 +167,7 @@ fn debug_preserves_names_labels_and_erased_instructions() {
     }
 }
 
+/// Accept 250 sites with 1,000 candidate arms each, then reject the next site.
 #[test]
 fn indirect_dispatch_limits_total_arms_across_sites() {
     let targets = "(func (type $sig))".repeat(1000);

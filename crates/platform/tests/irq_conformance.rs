@@ -1,8 +1,13 @@
-//! Serialized native evidence, not simultaneous hardware-core execution.
+//! Interrupt delivery, latched event reads and stale return targets.
+//!
+//! The remote-core adapter executes selected worker instructions in serialized
+//! steps, not simultaneously with the core that owns the controller.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image};
 use c1_platform::{contexts::*, devices::*, machine::*};
 
+/// Wraps a raw, zero-argument handler or worker with spare stack capacity.
 fn image(words: &[u32]) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -15,6 +20,7 @@ fn image(words: &[u32]) -> Image {
     image.exports.insert("run".into(), 0);
     image
 }
+/// Configures two logical cores and a domain that may enable IRQs on core 0.
 fn base<'a>() -> (Machine<'a>, DomainId) {
     let mut contexts = Contexts::new([c1_isa::DEFAULT_FEATURES; 2]);
     let domain = contexts
@@ -31,6 +37,7 @@ fn base<'a>() -> (Machine<'a>, DomainId) {
         .unwrap();
     (Machine::new(contexts, Devices::new(2, 0).unwrap()), domain)
 }
+/// Provisions a zero-argument resident with the selected role and stack IDs.
 fn resident<'a>(
     m: &mut Machine<'a>,
     d: DomainId,
@@ -48,6 +55,7 @@ fn resident<'a>(
     )
     .unwrap()
 }
+/// Assigns the controller bank, enables both sources and returns its handle.
 fn controller(m: &mut Machine<'_>, d: DomainId) -> u64 {
     let token = m
         .devices
@@ -65,12 +73,14 @@ fn controller(m: &mut Machine<'_>, d: DomainId) -> u64 {
     }
     token
 }
+/// Reads the source's enabled, pending and servicing bits without claiming it.
 fn state(m: &mut Machine<'_>, d: DomainId, token: u64, source: u64) -> u64 {
     m.devices
         .read(d.raw(), token, 0x10004 + source * 16, 4)
         .unwrap()
 }
 
+/// Only successful dispatch opens delivery; faults in the IRQ path leave its claim active.
 #[test]
 fn q1_masked_refusal_successful_dispatch_and_nested_fault_keep_controller_state() {
     let worker = image(&[0x04000000, 0xe0030000, 0xe0310000]);
@@ -126,6 +136,7 @@ fn q1_masked_refusal_successful_dispatch_and_nested_fault_keep_controller_state(
     assert_eq!(m.cpu(s).unwrap().pc, 0);
 }
 
+/// Unsupported remote steps leave PC, stack, residency and interrupt masks untouched.
 #[test]
 fn remote_adapter_rejects_out_of_scope_issue_without_changing_resident() {
     for (word, role) in [
@@ -151,6 +162,7 @@ fn remote_adapter_rejects_out_of_scope_issue_without_changing_resident() {
     }
 }
 
+/// A feature mismatch retires the switch with status but leaves the target suspended.
 #[test]
 fn remote_switch_checks_core_features_and_preserves_mask_on_refusal() {
     let target_code = image(&[0x04000055]);
@@ -192,6 +204,7 @@ fn remote_switch_checks_core_features_and_preserves_mask_on_refusal() {
     assert_eq!(m.cpu(scheduler).unwrap().pc, 8);
 }
 
+/// A real remote underflow transfers to recovery without activating or stopping core 0.
 #[test]
 fn remote_cpu_fault_is_routed_on_remote_core_without_touching_controller() {
     let code = image(&[0x02000001]); // real Cpu operand underflow
@@ -220,6 +233,7 @@ fn remote_cpu_fault_is_routed_on_remote_core_without_touching_controller() {
     assert!(m.step_remote(1).is_err()); // recovery execution outside this adapter
 }
 
+/// Back-to-back claims resume the handler after its return, without advancing the worker.
 #[test]
 fn q5_pending_before_final_dispatch_runs_saved_handler_successor() {
     let worker = image(&[0x04000001, 0xe0010000, 0x02000001, 0x04000055]);
@@ -276,6 +290,7 @@ fn q5_pending_before_final_dispatch_runs_saved_handler_successor() {
     assert_eq!(m.cpu(w).unwrap().stack, [0x55]);
 }
 
+/// Re-pending the completed source exposes even a same-source claim during an event read.
 #[test]
 fn q6_event_reads_have_no_claim_or_completion_effects() {
     let worker = image(&[0x04000001, 0xe0010000, 0x02000001, 0x04000055]);
@@ -330,6 +345,7 @@ fn q6_event_reads_have_no_claim_or_completion_effects() {
     assert_eq!(m.cpu(w).unwrap().pc, 12);
 }
 
+/// Remote execution invalidates the IRQ return target, even if that worker later suspends again.
 #[test]
 fn q4_native_remote_activation_and_resuspension_stale_return() {
     let worker = image(&[

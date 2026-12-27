@@ -1,7 +1,9 @@
 //! Small independent test interpreter for the emitted control/stack subset.
 //! It deliberately does not read Wasm debug metadata.
+
 use c1_isa::Image;
 
+/// Execute the `run` export directly from C1 words and return its ordered result slots.
 pub fn run(image: &Image, args: &[u64]) -> Vec<u64> {
     assert!(
         image

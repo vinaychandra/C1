@@ -1,5 +1,10 @@
+//! Checks the results of each scalar opcode shape and each record-backed atomic variant.
+//! Wide-memory cases distinguish effective-address overflow from transfer-end overflow.
+
 use c1_cpu::Cpu;
 use c1_isa::{Function, Image, Memory};
+
+/// Gives an isolated memory instruction one page with a selectable address width.
 fn image(word: u32, wide: bool) -> Image {
     let mut i = Image {
         words: vec![word],
@@ -17,6 +22,8 @@ fn image(word: u32, wide: bool) -> Image {
     });
     i
 }
+
+/// Both encodings apply the byte offset and produce the same extension or exact-width write.
 #[test]
 fn every_scalar_shape_inline_and_extended() {
     let shapes = [
@@ -88,6 +95,8 @@ fn every_scalar_shape_inline_and_extended() {
         }
     }
 }
+
+/// The record selects all 63 operation/shape combinations; check the old value and resulting byte.
 #[test]
 fn every_extended_atomic_variant() {
     for v in 0..63u64 {
@@ -118,6 +127,8 @@ fn every_extended_atomic_variant() {
         );
     }
 }
+
+/// Offset overflow reports no effective address; end-of-transfer overflow retains the computed start.
 #[test]
 fn wide_address_and_last_byte_overflow_diagnostics() {
     for (offset, width_opcode, address, reason, start) in [

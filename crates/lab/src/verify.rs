@@ -1,3 +1,7 @@
+//! Compare fresh C1 and Node WebAssembly instances without touching a paused session.
+//! [`verify_configured`] disables host timer injection for the comparison, while
+//! preserving CPU limits. Execution budgets and a subprocess deadline bound both sides.
+
 use crate::{Debugger, Mode, Program, Settings, program::hex};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
@@ -5,18 +9,21 @@ use std::io::{Read, Seek};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Compare fresh instances, never mutate the user's debugger session.
+/// Compare the program’s return bits or trap with Node, without advancing the debugger.
+/// The reply contains `status` (`match`, `mismatch` or `unavailable`) and a readable `detail`.
 pub fn verify(program: &Program) -> Value {
     verify_configured(program, Settings::default())
 }
 
-/// The oracle has no host IRQs. Keep the selected CPU limits and translation profile.
+/// Compare fresh runs with the chosen CPU limits. Disable the timer because Node cannot
+/// reproduce platform interrupts. Neither run replays the user’s edits.
 pub fn verify_configured(program: &Program, mut settings: Settings) -> Value {
     settings.timer = 0;
     compare(program, settings)
         .unwrap_or_else(|e| json!({"status":"unavailable","detail":format!("{e:#}")}))
 }
 
+/// Run both engines and compare raw result slots or trap causes, rejecting incomplete runs.
 fn compare(p: &Program, settings: Settings) -> Result<Value> {
     let mut native = Debugger::configured(p, settings)?;
     native.execute(Mode::Run, &[], 2_000_000);

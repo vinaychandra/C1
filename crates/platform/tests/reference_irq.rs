@@ -1,19 +1,21 @@
-//! Serialized native differential tests; not hardware concurrency or a full ISA oracle.
+//! Compare native interrupt handling against independent transition tables.
 //!
-//! The reference modules use only Rust primitives and explicit fixture transitions:
-//! no production decoding, stepping, arbitration or context operations. Native
-//! images and the reference transition tables are deliberately separate.
+//! Start with `native_call_and_persistent_handler_match_each_boundary`. The native
+//! fixture and model pend the same source; at acceptance the worker's byte PC and
+//! private frames stay put while the handler takes over. The handler reads the
+//! captured source, completes it, then returns to the worker. The comparison
+//! checks both contexts and the controller before and after each step.
 //!
-//! Coverage: two equal-priority software-pended sources, coalescing, enable masks,
-//! IE/IA, round-robin acceptance, non-consuming captured-source reads, explicit
-//! completion, persistent IRQ return/cleanup, worker CALL/RET private frames and
-//! operands, null dispatch refusal, serialized remote IRQ-role migration refusal,
-//! and an injected IRQ fetch fault with repair/resolve/retry.
+//! Seeded schedules vary pending and enable bits for two equal-priority sources
+//! and check the interrupt-enable (IE) and interrupt-active (IA) bits separately
+//! from source servicing. A serialized second core probes remote migration
+//! refusal. A separate case follows a handler fetch fault through repair,
+//! resolution and retry to the next pending IRQ.
 //!
-//! Limits: not a full ISA model, physical timer/edge/priority model, simultaneous
-//! multicore execution, worker migration/stale-return model, or general fault
-//! recovery oracle. Host provisioning and fetch-repair evidence are trusted inputs;
-//! recovery capability-number allocation is deliberately outside the oracle.
+//! The models never call the native decoder, stepper or arbiter. They cover the
+//! fixture programs, not general ISA execution, physical interrupt sources,
+//! concurrent cores, worker migration or stale returns. Host provisioning and
+//! repair evidence are trusted; event capability allocation is not modeled.
 #[path = "reference_irq/model.rs"]
 mod model;
 #[path = "reference_irq/recovery.rs"]
@@ -23,6 +25,7 @@ use c1_isa::{Function, Image, Signature, Ty};
 use c1_platform::{contexts::*, devices::*, machine::*};
 use model::{Model, Outcome};
 
+/// Wraps literal instruction words in an image with a `run` entry at byte PC zero.
 fn image(words: &[u32]) -> Image {
     let mut code = Image {
         words: words.to_vec(),
@@ -35,6 +38,7 @@ fn image(words: &[u32]) -> Image {
     code.exports.insert("run".into(), 0);
     code
 }
+/// Builds the worker that toggles IE, calls an increment callee, and tries a null dispatch.
 fn worker() -> Image {
     let mut code = image(&[
         0x04000001, 0xe0010000, 0x02000001, 0x04000063, 0x04000029, 0x18000001, 0x02000001,
@@ -53,12 +57,14 @@ fn worker() -> Image {
     });
     code
 }
+/// Builds the handler that reads and completes the captured source, returns, and loops on reentry.
 fn handler() -> Image {
     image(&[
         0x04000001, 0x04000008, 0xe0320001, 0x02000001, 0xe0330006, 0x02000001, 0xe0310002,
         0x02000001, 0x10fffff8,
     ])
 }
+/// Native fixture whose worker and handler indices match the reference CPU slots.
 struct Native<'a> {
     m: Machine<'a>,
     ids: [ContextId; 2],
@@ -66,6 +72,7 @@ struct Native<'a> {
     ctl: u64,
 }
 impl<'a> Native<'a> {
+    /// Boots the worker on core zero and routes two enabled controller sources to its handler.
     fn new(worker: &'a Image, handler: &'a Image) -> Self {
         let mut contexts = Contexts::new([c1_isa::DEFAULT_FEATURES; 2]);
         let domain = contexts
@@ -120,6 +127,7 @@ impl<'a> Native<'a> {
             ctl,
         }
     }
+    /// Samples both CPUs, controller bits and masks; also checks the native frame count.
     fn observed(&self) -> Snapshot {
         Snapshot {
             cpus: self.ids.map(|id| {
@@ -149,6 +157,7 @@ impl<'a> Native<'a> {
             }),
         }
     }
+    /// Reduces a native step to the reference outcome, checking transfer direction.
     fn step(&mut self) -> Outcome {
         match self.m.step().unwrap() {
             Step::Instruction { .. } => Outcome::Instruction,
@@ -165,6 +174,7 @@ impl<'a> Native<'a> {
         }
     }
 }
+/// State compared at a boundary; active index two means neither modeled CPU runs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Snapshot {
     cpus: [model::Cpu; 2],
@@ -174,6 +184,7 @@ struct Snapshot {
     source: Option<usize>,
     bits: [u64; 2],
 }
+/// Packs the oracle's source flags into controller register bits and derives IA from capture.
 fn expected(m: &Model) -> Snapshot {
     let masks = (m.ie, m.source.is_some());
     Snapshot {
@@ -189,6 +200,7 @@ fn expected(m: &Model) -> Snapshot {
         }),
     }
 }
+/// Checks boundary state, context residency and that repeated event reads do not consume the source.
 fn compare(native: &Native<'_>, model: &Model, label: &str) {
     assert_eq!(native.observed(), expected(model), "{label}");
     if let Some(source) = model.source {
@@ -218,6 +230,7 @@ fn compare(native: &Native<'_>, model: &Model, label: &str) {
     }
 }
 
+/// Finds the first divergent step even if a later return would hide the bad PC, frame or stack.
 #[test]
 fn native_call_and_persistent_handler_match_each_boundary() {
     let w = worker();
@@ -236,6 +249,8 @@ fn native_call_and_persistent_handler_match_each_boundary() {
     }
 }
 
+/// Requires IRQs at worker call boundaries, including under varied masks and re-pends.
+/// Serialized remote dispatch must leave the IRQ role on core zero.
 #[test]
 fn seeded_adversarial_schedules_and_remote_migration_refusal() {
     use std::collections::BTreeSet;
@@ -347,6 +362,8 @@ fn seeded_adversarial_schedules_and_remote_migration_refusal() {
     );
 }
 
+/// A changed native operand must disagree even when the step outcome matches.
+/// Isolated mutations also check that each sampled dimension affects equality.
 #[test]
 fn negative_control_rejects_native_operand_and_snapshot_corruption() {
     let mut w = worker();
@@ -380,6 +397,8 @@ fn negative_control_rejects_native_operand_and_snapshot_corruption() {
     }
 }
 
+/// Worker and handler stay frozen until repair and resolution permit retry.
+/// The retried handler returns before the preserved pending IRQ is delivered.
 #[test]
 fn precise_irq_fetch_fault_requires_repair_resolve_and_retry() {
     let w = worker();
@@ -518,6 +537,7 @@ fn precise_irq_fetch_fault_requires_repair_resolve_and_retry() {
     compare(&n, &r, "pending after recovery");
 }
 
+/// A pending source survives disabled IE and is claimed without advancing the newly enabled worker.
 #[test]
 fn reference_claim_waits_for_enable_and_preserves_interrupted_pc() {
     let mut m = Model::default();

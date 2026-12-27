@@ -1,7 +1,12 @@
+//! Bit-for-bit checks of the floating-point subset that lowers to base C1.
+//!
+//! Exercise native FP and base words against the same inputs and Rust reference calculations.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{FP, Image};
 use c1_translate::{translate, translate_with_features};
 
+/// Build native and base images for one operator and verify helper signatures and source origins.
 fn images(width: u32, op: &str, binary: bool, result: &str) -> (Image, Image) {
     let bytes = wat::parse_str(format!(
         "(module (func (export \"run\") (param f{width} {}) (result {result})
@@ -30,6 +35,7 @@ fn images(width: u32, op: &str, binary: bool, result: &str) -> (Image, Image) {
     (native, base)
 }
 
+/// Return result bits or the trap payload while checking live frame bounds and fault attribution.
 fn execute(image: &Image, features: u64, args: &[u64]) -> Result<u64, (u32, u64, u64)> {
     let mut cpu = Cpu::with_config(
         image,
@@ -60,6 +66,7 @@ fn execute(image: &Image, features: u64, args: &[u64]) -> Result<u64, (u32, u64,
     panic!("helper did not terminate");
 }
 
+/// Supply both signs of IEEE boundary values and a reproducible sample of raw bit patterns.
 fn values(width: u32) -> Vec<u64> {
     let mut v = if width == 32 {
         vec![
@@ -96,6 +103,7 @@ fn values(width: u32) -> Vec<u64> {
     v
 }
 
+/// Check every comparison against Rust, including equal signed zeros and unordered NaN operands.
 #[test]
 fn comparisons_order_finite_values_and_treat_nan_as_unordered() {
     for width in [32, 64] {
@@ -132,6 +140,7 @@ fn comparisons_order_finite_values_and_treat_nan_as_unordered() {
     }
 }
 
+/// Require a canonical NaN, negative zero for min, and positive zero for max on mixed-zero inputs.
 #[test]
 fn min_max_canonicalize_nan_and_choose_signed_zero() {
     for width in [32, 64] {
@@ -173,6 +182,7 @@ fn min_max_canonicalize_nan_and_choose_signed_zero() {
     }
 }
 
+/// Compare trap payloads and distinguish saturation from trapping on NaNs and out-of-range integers.
 #[test]
 fn truncations_match_at_integer_boundaries_and_nan() {
     for width in [32, 64] {
@@ -241,6 +251,7 @@ fn truncations_match_at_integer_boundaries_and_nan() {
     }
 }
 
+/// Compare exact rounded bits near half-integers and large values, including signed zero and NaNs.
 #[test]
 fn integral_rounding_handles_ties_subnormals_and_large_values() {
     for width in [32, 64] {
@@ -302,6 +313,7 @@ fn integral_rounding_handles_ties_subnormals_and_large_values() {
     }
 }
 
+/// Limit `abs`, `neg`, and `copysign` to the sign bit without quieting or replacing NaN payloads.
 #[test]
 fn bit_operations_preserve_nan_payloads_and_zero_signs() {
     for width in [32, 64] {

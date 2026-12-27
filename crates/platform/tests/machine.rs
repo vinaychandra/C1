@@ -1,7 +1,12 @@
+//! Native machine boundaries between instruction commit, scheduling, IRQ delivery
+//! and fault recovery. The tests observe the returned step together with each
+//! context's saved PC, operand stack and protected event state.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image};
 use c1_platform::{contexts::*, devices::*, machine::*};
 
+/// Builds a zero-argument native entry with generous stack headroom for boundary tests.
 fn image(words: &[u32]) -> Image {
     let mut i = Image {
         words: words.to_vec(),
@@ -14,6 +19,7 @@ fn image(words: &[u32]) -> Image {
     i.exports.insert("run".into(), 0);
     i
 }
+/// Boots a worker, installs a separate core-zero handler and returns the controller and timer assignments.
 fn fixture<'a>(
     worker: &'a Image,
     irq: &'a Image,
@@ -74,6 +80,7 @@ fn fixture<'a>(
     }
     (m, w, h, ctl, timer, d)
 }
+/// A null worker handle yields a refusal at the successor PC and preserves the sentinel beneath it.
 #[test]
 fn fault_accept_refuses_null_without_fault_or_operand_leak() {
     let worker = image(&[0x04000007, 0x04000000, 0xe0300050]);
@@ -86,6 +93,7 @@ fn fault_accept_refuses_null_without_fault_or_operand_leak() {
     assert_eq!(m.cpu(w).unwrap().pc, 12);
 }
 
+/// Faults at the same PC in shared code still identify different instances, including after delayed acceptance.
 #[test]
 fn m7_two_instances_sharing_code_survive_delayed_acceptance() {
     for mapped in [false, true] {
@@ -93,6 +101,7 @@ fn m7_two_instances_sharing_code_survive_delayed_acceptance() {
     }
 }
 
+/// Runs two identical load faults with private or mapped RAM while recovery keeps the first event across a yield.
 fn m7_case(mapped: bool) {
     let mut code = image(&[0x04010000, 0x40000000]);
     code.memories.push(c1_isa::Memory {
@@ -201,6 +210,7 @@ fn m7_case(mapped: bool) {
     );
 }
 
+/// An unknown selector faults as illegal even with an empty stack, and reports the raw instruction word.
 #[test]
 fn invalid_system_selector_precedes_stack_access() {
     let worker = image(&[0xe0330008]);
@@ -215,6 +225,7 @@ fn invalid_system_selector_precedes_stack_access() {
     assert!(m.cpu(w).unwrap().stack.is_empty());
 }
 
+/// A pending IRQ runs before the out-of-range fetch, which still faults at the saved worker PC after return.
 #[test]
 fn pending_irq_precedes_next_fetch_fault() {
     let worker = image(&[0x04000001, 0xe0010000]);
@@ -237,6 +248,7 @@ fn pending_irq_precedes_next_fetch_fault() {
     assert_eq!((fault.pc, fault.cause), (8, 0x60));
 }
 
+/// A foreign worker cannot use the previous domain's bank handle or change interrupt enable without authority.
 #[test]
 fn device_owner_is_actual_current_context_domain() {
     let worker = image(&[0x01000000]);
@@ -271,6 +283,7 @@ fn device_owner_is_actual_current_context_domain() {
     assert_eq!(m.cpu(f).unwrap().pc, 16);
 }
 
+/// With no room for yield status, the worker faults at yield and the scheduler never starts.
 #[test]
 fn status_space_is_checked_before_handoff() {
     let mut worker = image(&[0xe0310000]);
@@ -325,6 +338,7 @@ fn status_space_is_checked_before_handoff() {
     assert_eq!(m.cpu(s).unwrap().pc, 0);
 }
 
+/// A handler fetch failure reports an instruction-bus fault and keeps the IRQ active when retry is refused.
 #[test]
 fn injected_fetch_reports_instruction_bus_source_and_requires_repair() {
     let worker = image(&[0x04000001, 0xe0010000, 0x02000001]);
@@ -362,6 +376,7 @@ fn injected_fetch_reports_instruction_bus_source_and_requires_repair() {
     assert!(m.devices.ia());
 }
 
+/// Yield commits the caller's successor before an unbacked destination stops the simulated core.
 #[test]
 fn missing_resident_destination_is_contained_not_a_host_error() {
     let worker = image(&[0xe0310000]);
@@ -380,6 +395,7 @@ fn missing_resident_destination_is_contained_not_a_host_error() {
     assert_eq!(m.devices.stop(), Some(Stop::Fatal(4)));
 }
 
+/// Stale IRQ return keeps the active mask; `IRQ.SCHEDULE` lets the next IRQ arrive before idle fetch.
 #[test]
 fn stale_irq_suspension_refuses_then_schedule_accepts_pending_before_fetch() {
     let worker = image(&[0x04000001, 0xe0010000, 0x02000001, 0x04000077]);
@@ -492,6 +508,7 @@ fn stale_irq_suspension_refuses_then_schedule_accepts_pending_before_fetch() {
     assert_eq!(m.cpu(w).unwrap().pc, 12);
 }
 
+/// A second fault in recovery stops the core without ending the active controller episode.
 #[test]
 fn recovery_fault_is_fatal_without_completing_source() {
     let worker = image(&[0x04000001, 0xe0010000, 0x02000001]);
@@ -529,6 +546,7 @@ fn recovery_fault_is_fatal_without_completing_source() {
     assert_eq!(m.step().unwrap(), Step::Stopped);
 }
 
+/// Successful switch or yield enables delivery, so a pending IRQ arrives before the destination's first instruction.
 #[test]
 fn masked_dispatch_delivers_pending_irq_before_target_fetch() {
     for is_switch in [true, false] {
@@ -576,6 +594,7 @@ fn masked_dispatch_delivers_pending_irq_before_target_fetch() {
     }
 }
 
+/// With a pending source, refused switch and yield leave both delivery masks and the current context unchanged.
 #[test]
 fn refused_dispatch_leaves_mask_and_pending_source_unchanged() {
     let worker = image(&[0x04000000, 0xe0030000, 0xe0310000]);
@@ -594,6 +613,7 @@ fn refused_dispatch_leaves_mask_and_pending_source_unchanged() {
     }
 }
 
+/// Each successful handoff saves zero status at the caller's own successor, letting the worker resume past switch.
 #[test]
 fn real_switch_and_yield_preserve_saved_success_results() {
     let worker = image(&[0x04000004, 0xe0030000, 0x02000001, 0x04000025]);
@@ -630,6 +650,7 @@ fn real_switch_and_yield_preserve_saved_success_results() {
     assert_eq!(m.cpu(w).unwrap().stack, vec![37]);
 }
 
+/// A revoked device write and IRQ-only operations issued by a worker return refusals without claiming an interrupt.
 #[test]
 fn device_denial_and_role_refusals_have_no_side_effects() {
     let worker = image(&[
@@ -647,6 +668,7 @@ fn device_denial_and_role_refusals_have_no_side_effects() {
     assert!(!m.devices.ia());
 }
 
+/// An IRQ at callee entry preserves the saved return so the caller resumes and computes `36`.
 #[test]
 fn irq_preserves_private_nested_call_frame() {
     let mut worker = image(&[
@@ -677,6 +699,7 @@ fn irq_preserves_private_nested_call_frame() {
     assert_eq!(m.cpu(w).unwrap().stack, vec![36]);
 }
 
+/// A wrong-width controller read preserves its PC and operands and passes physical diagnostics to recovery.
 #[test]
 fn device_fault_has_precise_operands_and_physical_diagnostics() {
     let worker = image(&[0x04000001, 0x04000000, 0xe0330003]); // controller requires 4, not 8
@@ -709,6 +732,7 @@ fn device_fault_has_precise_operands_and_physical_diagnostics() {
     assert_eq!(m.cpu(r).unwrap().stack, vec![fault.info1, 0]);
 }
 
+/// With interrupts masked, idle wait sees a new pending source but neither claims it nor changes the mask.
 #[test]
 fn idle_wait_is_mask_independent_and_does_not_claim() {
     let worker = image(&[0x01000000]);
@@ -737,6 +761,7 @@ fn idle_wait_is_mask_independent_and_does_not_claim() {
     assert_eq!(m.cpu(i).unwrap().stack, vec![]);
 }
 
+/// A return from the root terminates the worker and transfers to the bound idle context.
 #[test]
 fn root_return_retires_instead_of_reexecuting_completed_cpu() {
     let worker = image(&[0x16000000]);
@@ -759,6 +784,7 @@ fn root_return_retires_instead_of_reexecuting_completed_cpu() {
     assert_eq!(m.contexts.current(0), Some(i));
 }
 
+/// A confirmed fetch repair resumes the same handler episode; source one cannot enter until it returns.
 #[test]
 fn q1_irq_fault_retry_keeps_episode_and_pending_source_blocked() {
     let worker = image(&[0x04000001, 0xe0010000, 0x02000001, 0x01000000]);
@@ -809,6 +835,7 @@ fn q1_irq_fault_retry_keeps_episode_and_pending_source_blocked() {
     assert_eq!(m.cpu(w).unwrap().pc, 12);
 }
 
+/// Refused switch advances normally, exit has no successor, and the scheduler cannot yield back to the retired caller.
 #[test]
 fn switch_yield_and_exit_commit_only_callers_successor() {
     let worker = image(&[0x04000001, 0xe0030000, 0x02000001, 0xe0310001]);
@@ -842,6 +869,7 @@ fn switch_yield_and_exit_commit_only_callers_successor() {
     assert_eq!(m.cpu(s).unwrap().stack, vec![1]); // retired route refuses
 }
 
+/// Repeated deliveries re-enter at the handler's saved successor while the worker stays at its original PC.
 #[test]
 fn q5_second_source_runs_at_saved_successor_before_worker() {
     let worker = image(&[0x04000001, 0xe0010000, 0x02000001, 0x04000055]);
@@ -869,6 +897,7 @@ fn q5_second_source_runs_at_saved_successor_before_worker() {
     assert_eq!(m.cpu(w).unwrap().stack, vec![0x55]);
 }
 
+/// Completing source zero and pending source one do not change the event source until the handler returns.
 #[test]
 fn q6_source_zero_is_stable_after_completion_and_new_pending() {
     let worker = image(&[0x04000001, 0xe0010000, 0x02000001, 0x01000000]);
@@ -900,13 +929,14 @@ fn q6_source_zero_is_stable_after_completion_and_new_pending() {
     assert_eq!(m.cpu(w).unwrap().pc, 12);
 }
 
-// Clear timer, read captured source, complete it, and leave a balanced persistent loop.
+/// Builds the persistent handler that clears the timer and completes the captured source before returning.
 fn handler() -> Image {
     image(&[
         0x04000002, 0x04000008, 0x05ffffff, 0xe0330007, 0x02000001, 0x04000001, 0x04000008,
         0xe0320001, 0x02000001, 0xe0330006, 0x02000001, 0xe0310002, 0x02000001, 0x10fffff3,
     ])
 }
+/// A timer tick at each arithmetic boundary preserves the worker state and the final value `36`.
 #[test]
 fn timer_at_every_native_boundary_preserves_calculation() {
     let worker = image(&[

@@ -1,3 +1,7 @@
+//! Native image publication and retirement. Trusted admission prepares a launch;
+//! native requests seal it and publish a binding, and real execution holds a lease
+//! on the resolved version even after that binding is replaced.
+
 use c1_cpu::Config;
 #[path = "support/irq.rs"]
 mod irq;
@@ -14,6 +18,7 @@ use std::{
     collections::BTreeMap,
     ops::{Deref, DerefMut},
 };
+/// Holds the per-request callers, shared operand buffer and IRQ probe for image admission tests.
 struct Rig<'a> {
     m: Machine<'a>,
     irq: irq::Probe,
@@ -25,15 +30,18 @@ struct Rig<'a> {
 }
 impl<'a> Deref for Rig<'a> {
     type Target = Machine<'a>;
+    /// Gives observers direct access to machine state without going through request setup.
     fn deref(&self) -> &Self::Target {
         &self.m
     }
 }
 impl DerefMut for Rig<'_> {
+    /// Gives trusted setup direct access to admission and execution services.
     fn deref_mut(&mut self) -> &mut Self::Target {
         &mut self.m
     }
 }
+/// Builds one native request loop per export, with 64-bit operands loaded from mapped memory.
 fn requests() -> Image {
     let mut image = Image::default();
     image.memories.push(c1_isa::Memory {
@@ -63,6 +71,7 @@ fn requests() -> Image {
     }
     image
 }
+/// Boots the sealing caller and shares its operand page with the other request entry points.
 fn machine(image: &Image) -> (Rig<'_>, DomainId) {
     let mut c = Contexts::new([c1_isa::DEFAULT_FEATURES]);
     let actor = c
@@ -120,6 +129,7 @@ fn machine(image: &Image) -> (Rig<'_>, DomainId) {
         actor,
     )
 }
+/// Selects the native caller, fills its operand buffer and brackets the commit with IRQ round trips.
 fn request(m: &mut Rig<'_>, _image: &Image, domain: DomainId, op: &str, args: &[u64]) -> Vec<u64> {
     assert_eq!(domain, m.actor);
     let id = m.callers[op];
@@ -152,6 +162,7 @@ fn request(m: &mut Rig<'_>, _image: &Image, domain: DomainId, op: &str, args: &[
     m.irq.around(&mut m.m);
     m.cpu(id).unwrap().stack.clone()
 }
+/// Authorizes a package whose exported entry calls a callee returning the supplied sentinel.
 fn launch(m: &mut Machine<'_>, provider: &Provider, value: u64) -> Launch {
     let package = wat::parse_str(format!("(module (func $callee (result i64) i64.const {value}) (func (export \"run\") (result i64) call $callee))")).unwrap();
     let a = m.image_admission_mut();
@@ -172,18 +183,21 @@ fn launch(m: &mut Machine<'_>, provider: &Provider, value: u64) -> Launch {
     )
     .unwrap()
 }
+/// Exchanges a trusted approval and staging handle for a sealed image through native execution.
 fn seal<'a>(m: &mut Rig<'a>, image: &'a Image, owner: DomainId, l: Launch) -> u64 {
     let (staging, approval) = m.approve_image(owner, l).unwrap();
     let result = request(m, image, owner, "seal", &[staging, approval]);
     assert_eq!(result[1], 0);
     result[0]
 }
+/// Spends a binding plan through the native request and returns the published binding handle.
 fn bind<'a>(m: &mut Rig<'a>, image: &'a Image, owner: DomainId, sealed: u64) -> u64 {
     let plan = m.approve_image_binding(owner, sealed).unwrap();
     let result = request(m, image, owner, "bind", &[owner.raw(), sealed, plan]);
     assert_eq!(result[1], 0);
     result[0]
 }
+/// A saved call finishes in the old image while new resolves use its replacement; live leases bar retirement.
 #[test]
 fn replacement_preserves_old_native_return_and_retirement_tracks_real_leases() {
     let image = requests();
@@ -245,6 +259,7 @@ fn replacement_preserves_old_native_return_and_retirement_tracks_real_leases() {
     assert!(m.resolve_image_binding(binding).is_err());
     assert_eq!(request(&mut m, &image, owner, "retire", &[new_image]), [0]);
 }
+/// Bad operands preserve seal and bind plans, success spends them, and dropping image power blocks further changes.
 #[test]
 fn exact_one_shot_plans_and_current_authority_are_rechecked() {
     let image = requests();
@@ -302,6 +317,7 @@ fn exact_one_shot_plans_and_current_authority_are_rechecked() {
     assert_eq!(request(&mut m, &image, owner, "retire", &[bound[0]]), [1]);
     assert_eq!(m.image_binding_version(bound[0]), Some(1));
 }
+/// A foreign provider leaves the binding version intact, while warm reset invalidates handles and live execution.
 #[test]
 fn foreign_provider_replacement_and_reset_are_fail_closed() {
     let image = requests();
@@ -341,6 +357,7 @@ fn foreign_provider_replacement_and_reset_are_fail_closed() {
     );
     assert_eq!(request(&mut m, &image, owner, "retire", &[foreign]), [1]);
 }
+/// Retirement refuses while a resolved image runs; after both leases drop, its binding and pending plan fail.
 #[test]
 fn domain_retirement_waits_for_resolved_native_uses_and_withdraws_plans() {
     let image = requests();
@@ -380,6 +397,7 @@ fn domain_retirement_waits_for_resolved_native_uses_and_withdraws_plans() {
     );
     assert_eq!(request(&mut m, &image, actor, "retire", &[sealed]), [1]);
 }
+/// Neither a mismatched signature nor a matching image from another owner can advance the binding version.
 #[test]
 fn incompatible_signature_and_wrong_owner_cannot_change_binding() {
     let image = requests();
@@ -454,6 +472,7 @@ fn incompatible_signature_and_wrong_owner_cannot_change_binding() {
         assert_eq!(request(&mut m, &image, owner, "retire", &[object]), [1]);
     }
 }
+/// Resolving a newly published binding runs the approved code to its expected native return value.
 #[test]
 fn native_seal_bind_resolves_real_approved_execution() {
     let image = requests();

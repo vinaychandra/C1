@@ -1,19 +1,34 @@
+//! Bounded reads and transactional edits of the worker's existing data.
+//! Slot strings preserve all 64 bits; byte edits are fully decoded before RAM changes.
+
 use super::Debugger;
 use anyhow::{Context, Result, bail, ensure};
 
+/// Maximum number of slots or bytes returned by one inspection, or bytes written by one edit.
 pub(super) const PAGE_SIZE: usize = 256;
 
+/// Render one raw slot without losing high bits through JSON number conversion.
 pub(super) fn format_slot(value: &u64) -> String {
     format!("0x{value:016X}")
 }
 
+/// Validated address in the debugger's data panes, not a CPU address capability.
 enum Location {
-    Stack(usize),
-    Global(usize),
-    Memory { index: usize, offset: usize },
+    /// Absolute operand-stack slot index, including locals.
+    Stack(/** Absolute stack-slot index. */ usize),
+    /// Module-global slot index.
+    Global(/** Module-global slot index. */ usize),
+    /// Byte position within one linear memory.
+    Memory {
+        /// Linear-memory index in the worker instance.
+        index: usize,
+        /// Byte offset from the start of that memory.
+        offset: usize,
+    },
 }
 
 impl Location {
+    /// Reject unknown panes and nonzero byte offsets on slot-addressed panes.
     fn parse(target: &str, index: usize, offset: usize) -> Result<Self> {
         match target {
             "stack" | "global" => {
@@ -78,17 +93,40 @@ fn parse_bytes(value: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Return at most one page from an absolute index; the exact end yields an empty slice.
 fn page<T>(values: &[T], start: usize) -> Result<&[T]> {
     let tail = values.get(start..).context("Page start out of bounds")?;
     Ok(&tail[..tail.len().min(PAGE_SIZE)])
 }
 
 impl Debugger<'_> {
+    /// Report whether edits or fault controls make comparison with the pristine oracle invalid.
     pub fn edited(&self) -> bool {
         self.edited
     }
 
-    /// Edit only the live CPU's existing data, without advancing execution.
+    /// Change the paused worker's data without executing an instruction.
+    ///
+    /// For `"stack"` and `"global"`, `index` selects a slot and `offset` must be zero.
+    /// Pass a decimal integer or a `0x` bit pattern. For `"memory"`, `index` selects
+    /// a linear memory and `offset` is a byte address. Supply up to 256 hex pairs in
+    /// address order. The entire write must fit, and the worker must be active.
+    ///
+    /// Here the CPU has pushed the address but hasn't loaded the value yet.
+    /// The next `i32.load` reads the four bytes as one little-endian integer.
+    ///
+    /// ```
+    /// use c1_lab::{Debugger, Mode, Program};
+    ///
+    /// let wat = r#"(module (memory 1)
+    ///     (func (export "run") (result i32) i32.const 16 i32.load))"#;
+    /// let program = Program::load("wat", wat, false, "run", &[])?;
+    /// let mut lab = Debugger::new(&program)?;
+    /// lab.advance(Mode::Isa, &[])?;
+    /// lab.edit("memory", 0, 16, "D2 04 00 00")?;
+    /// assert_eq!(lab.advance(Mode::Run, &[])?["results"][0], "1234");
+    /// # Ok::<(), anyhow::Error>(())
+    /// ```
     pub fn edit(&mut self, target: &str, index: usize, offset: usize, value: &str) -> Result<()> {
         ensure!(
             !self.finished(),
@@ -133,7 +171,8 @@ impl Debugger<'_> {
         Ok(())
     }
 
-    /// Read a window starting at an absolute data index, including at EOF.
+    /// Read up to 256 slots or bytes as hex strings, using the addresses from [`Self::edit`].
+    /// Starting exactly at the end returns an empty page. Starting beyond it is an error.
     pub fn inspect(&self, target: &str, index: usize, offset: usize) -> Result<Vec<String>> {
         let values = match Location::parse(target, index, offset)? {
             Location::Stack(index) => page(&self.cpu.stack, index)?,

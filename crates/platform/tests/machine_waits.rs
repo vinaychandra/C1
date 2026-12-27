@@ -1,8 +1,13 @@
+//! Trusted runtime waits and notifications over mapped memory. Registrations
+//! share a queue by backing address, but revocation follows each waiter's grant.
+//! A committed result is delivered separately from the next native instruction.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Memory};
 use c1_platform::ownership::{AddressWidth, BindingId, GrantId, Rights, WaitWidth, WindowId};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
 
+/// Builds a worker that loads byte offset zero from memory index one after wait delivery.
 fn image() -> Image {
     let mut code = Image {
         words: vec![0x04000000, 0x40010000], // zero; actual load from local memory 1
@@ -23,6 +28,7 @@ fn image() -> Image {
     code
 }
 
+/// Holds the owner and borrower contexts and the grant that ties their mappings together.
 struct Fixture<'a> {
     machine: Machine<'a>,
     owner: c1_platform::ownership::DomainId,
@@ -35,6 +41,7 @@ struct Fixture<'a> {
     waiter: ContextId,
 }
 
+/// Maps the owner and borrower's local memories to the same page without choosing scheduler routes.
 fn unbooted_fixture(code: &Image) -> Fixture<'_> {
     let mut contexts = Contexts::new([c1_isa::DEFAULT_FEATURES]);
     let a = contexts.provision_domain([]).unwrap();
@@ -87,6 +94,7 @@ fn unbooted_fixture(code: &Image) -> Fixture<'_> {
     }
 }
 
+/// Boots the borrower with reciprocal routes between it and the sender.
 fn fixture(code: &Image) -> Fixture<'_> {
     let mut f = unbooted_fixture(code);
     let (w, s) = (f.waiter, f.sender);
@@ -94,6 +102,7 @@ fn fixture(code: &Image) -> Fixture<'_> {
     f
 }
 
+/// Installs the scenario's scheduler routes and starts the first waiter on core zero.
 fn boot_waiters(f: &mut Fixture<'_>, routes: impl IntoIterator<Item = (ContextId, ContextId)>) {
     for (from, to) in routes {
         f.machine
@@ -104,6 +113,7 @@ fn boot_waiters(f: &mut Fixture<'_>, routes: impl IntoIterator<Item = (ContextId
     f.machine.contexts.bootstrap(0, f.waiter).unwrap();
 }
 
+/// Uses the trusted yield service to enforce the scenario's handoff order without executing a native word.
 fn switch(f: &mut Fixture<'_>, from: ContextId, to: ContextId) {
     assert_eq!(
         f.machine.contexts.yield_now(0),
@@ -111,6 +121,7 @@ fn switch(f: &mut Fixture<'_>, from: ContextId, to: ContextId) {
     );
 }
 
+/// A revoked registration does not count as a wake and delivers a fault at the saved byte offset and memory index.
 #[test]
 fn revoke_commits_before_notify_and_delivery_faults_at_original_index() {
     let code = image();
@@ -140,6 +151,7 @@ fn revoke_commits_before_notify_and_delivery_faults_at_original_index() {
     assert!(f.machine.cpu(w).unwrap().stack.is_empty());
 }
 
+/// Mismatch, immediate timeout and deadline delivery all leave the worker at its original PC with an empty stack.
 #[test]
 fn mismatch_zero_timeout_and_clock_delivery_do_not_execute_instructions() {
     let code = image();
@@ -178,6 +190,7 @@ fn mismatch_zero_timeout_and_clock_delivery_do_not_execute_instructions() {
     );
 }
 
+/// A valid replacement mapping can load the same byte, but cannot turn an older revoked registration into a wake.
 #[test]
 fn stale_wait_is_not_rescued_by_replacement_grant_or_notify() {
     let code = image();
@@ -220,6 +233,7 @@ fn stale_wait_is_not_rescued_by_replacement_grant_or_notify() {
     assert_eq!((fault.cause, fault.info1 as u32), (0x24, 1));
 }
 
+/// Notify and timeout each win when committed first, and later grant revocation cannot change either result.
 #[test]
 fn timeout_and_notify_are_first_commit_wins() {
     for timeout_first in [false, true] {
@@ -251,6 +265,7 @@ fn timeout_and_notify_are_first_commit_wins() {
     }
 }
 
+/// A nonexistent local memory index returns a service error and leaves the first native instruction runnable.
 #[test]
 fn invalid_local_index_refuses_without_consuming_or_registering() {
     let code = image();
@@ -266,6 +281,7 @@ fn invalid_local_index_refuses_without_consuming_or_registering() {
     );
 }
 
+/// Both services on a revoked mapping raise the same precise fault rather than a runtime wait status.
 #[test]
 fn revoked_registration_and_notify_deliver_real_faults() {
     for notify in [false, true] {
@@ -286,6 +302,7 @@ fn revoked_registration_and_notify_deliver_real_faults() {
     }
 }
 
+/// A committed wake is delivered normally after revocation, but the following native load still checks access.
 #[test]
 fn notify_commits_before_revoke_then_real_load_faults() {
     let code = image();
@@ -325,6 +342,7 @@ fn notify_commits_before_revoke_then_real_load_faults() {
     assert_eq!((fault.cause, fault.info0, fault.info1 as u32), (0x24, 0, 1));
 }
 
+/// Queues two waiters on one backing address through distinct grants, then returns with the sender current.
 fn two_registered_waiters(code: &Image) -> (Fixture<'_>, ContextId) {
     let mut f = unbooted_fixture(code);
     let domain = f.machine.contexts.provision_domain([]).unwrap();
@@ -364,6 +382,7 @@ fn two_registered_waiters(code: &Image) -> (Fixture<'_>, ContextId) {
     (f, second)
 }
 
+/// Registers an indefinite 32-bit wait and checks that stepping does not execute the suspended worker.
 fn register_waiter(f: &mut Fixture<'_>, context: ContextId) {
     assert_eq!(
         f.machine.runtime_wait(1, 0, WaitWidth::I32, 0, -1).unwrap(),
@@ -372,6 +391,7 @@ fn register_waiter(f: &mut Fixture<'_>, context: ContextId) {
     assert_eq!(f.machine.step().unwrap(), Step::Waiting { context });
 }
 
+/// Notifies one live registration through the owner's alias and checks that exactly one wake was committed.
 fn notify_one(f: &mut Fixture<'_>) {
     assert_eq!(
         f.machine.runtime_notify(0, 0, 1).unwrap(),
@@ -382,6 +402,7 @@ fn notify_one(f: &mut Fixture<'_>) {
     );
 }
 
+/// Checks delivery of a normal wake without advancing PC or placing anything on the operand stack.
 fn assert_notified(f: &mut Fixture<'_>, context: ContextId) {
     assert_eq!(
         f.machine.step().unwrap(),
@@ -392,6 +413,7 @@ fn assert_notified(f: &mut Fixture<'_>, context: ContextId) {
     assert!(cpu.stack.is_empty());
 }
 
+/// Checks a revocation fault for local memory one at offset zero and the caller's expected native PC.
 fn assert_revoked(f: &mut Fixture<'_>, context: ContextId, pc: u64) {
     let Step::Fault {
         context: actual,
@@ -408,6 +430,7 @@ fn assert_revoked(f: &mut Fixture<'_>, context: ContextId, pc: u64) {
     );
 }
 
+/// Removing the first registration does not spend a single-wake notification meant for the next live waiter.
 #[test]
 fn g2_revoke_first_waiter_preserves_notify_budget_for_second() {
     let code = image();
@@ -424,6 +447,7 @@ fn g2_revoke_first_waiter_preserves_notify_budget_for_second() {
     assert!(f.machine.cpu(first).unwrap().stack.is_empty());
 }
 
+/// The first wake survives revocation, the second waiter still needs its own notification, and the first load faults.
 #[test]
 fn g2_notify_first_waiter_survives_revoke_but_native_load_faults() {
     let code = image();

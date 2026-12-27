@@ -1,3 +1,9 @@
+//! Recover snippet line ranges from LLVM/LLD's Wasm DWARF sections.
+//!
+//! [`lines`] rebases code-payload-relative addresses into module byte offsets.
+//! Direct snippet rows win over inlined call-site fallbacks, while zero rows
+//! stop a previous source location from leaking into unmapped code.
+
 use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, ensure};
@@ -6,10 +12,17 @@ use wasmparser::{Encoding, Parser, Payload};
 
 use crate::{PRELUDE_LINES, SNIPPET_FILE};
 
+/// Borrowed little-endian DWARF section data from the input Wasm module.
 type Reader<'a> = EndianSlice<'a, LittleEndian>;
 
 /// Map absolute Wasm byte offsets to pasted Rust lines; zero ends a range.
 /// Modules without snippet DWARF return an empty map.
+///
+/// Look up the last entry at or before an instruction's byte offset. Positive
+/// values are one-based lines with the injected prelude removed; zero means
+/// unmapped. Inlined library code can inherit a snippet call-site line.
+/// Malformed Wasm or DWARF, components, and duplicate debug sections are errors.
+/// This extracts locations rather than validating the module's instructions.
 pub fn lines(wasm: &[u8]) -> Result<BTreeMap<usize, u32>> {
     let mut sections = BTreeMap::new();
     let mut code = None;
@@ -101,6 +114,8 @@ pub fn lines(wasm: &[u8]) -> Result<BTreeMap<usize, u32>> {
     Ok(map)
 }
 
+/// Remove the prelude from a snippet-file line, returning zero for foreign files.
+/// Missing file entries and line numbers outside `u32` also remain unmapped.
 fn pasted_line<'a>(
     dwarf: &Dwarf<Reader<'a>>,
     unit: &Unit<Reader<'a>>,
@@ -122,10 +137,9 @@ fn pasted_line<'a>(
     Ok(line)
 }
 
-// LLVM can attribute an entire wrapping arithmetic instruction to core rather
-// than emit a line row for the pasted expression. The inlined DIE gives the
-// actual call-site line and its extent. Sweep ranges once; nested pasted call
-// sites take precedence over their enclosing sites.
+/// Build code-relative fallback ranges from inlined snippet call sites.
+/// LLVM may attribute wrapping arithmetic to `core`; nested snippet sites take
+/// precedence over enclosing sites, with zero marking the end of coverage.
 fn inline_call_sites<'a>(
     dwarf: &Dwarf<Reader<'a>>,
     unit: &Unit<Reader<'a>>,

@@ -1,4 +1,8 @@
-//! Narrow serialized remote-worker adapter; the controller remains core-zero only.
+//! Run a worker on another core to test scheduling and migration.
+//!
+//! [`Machine::step_remote`] advances one core at a time. Only core zero handles
+//! interrupts and devices. Unsupported operations fail before execution.
+
 use super::*;
 
 impl Machine<'_> {

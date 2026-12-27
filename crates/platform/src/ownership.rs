@@ -1,12 +1,20 @@
-//! Serialized protected ownership service for the C1 simulator. The host adapter
-//! supplies the actual acting domain; a guest operand is never an actor. Host
-//! provisioning is trusted. One call commits at a time; no bus, DMA, or hardware
-//! coherence is modeled. No API returns a backing frame or mutable page reference.
+//! Track which domain may read or write each memory page.
 //!
-//! The adapter maps context domains and local memory indices to this service's
-//! identities and keeps copy/wait tickets per worker. Handles belong to one
-//! service lifetime; they must not cross a reset or enter a different service.
-//! The standalone lifecycle hooks are not CPU dispatch or fault-delivery forms.
+//! Start with [`Ownership::provision_domain`] and [`Ownership::create_memory`].
+//! An owned memory has a [`MemoryId`]. The program accesses it through a
+//! [`BindingId`] returned by [`Ownership::bind_memory`]. That distinction matters
+//! when two domains can see the same bytes.
+//!
+//! For example, the owner can use [`Ownership::issue`] to lend a page. The
+//! borrower maps the [`GrantId`] into a window with [`Ownership::map_window`].
+//! Each access checks the original grant, so revoking it closes the borrowed view
+//! without touching the owner's bytes. [`Ownership::wait`] matches addresses by
+//! underlying memory and byte offset, even through different views.
+//!
+//! The host supplies the acting domain. Handles belong to this service instance
+//! and do not survive reset. [`MappingVersion`] guards changes to page backing;
+//! [`WaitId`] and [`CopyId`] let the machine resume work without exposing physical
+//! addresses to the guest. The simulator orders operations one at a time.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -24,13 +32,20 @@ pub use bulk::{CopyError, CopySide, CopyStart, CopyStep, MAX_COPY_SCRATCH};
 use grants::{Grant, Window};
 pub use wait::{WaitError, WaitOutcome, WaitStart, WaitWidth};
 
+/// Bytes in one C1 memory page (64 KiB).
 pub const PAGE_BYTES: usize = 1 << 16;
+/// Trusted domain identity within one ownership-service lifetime.
 pub type DomainId = u64;
 
+/// Generate opaque identities that cannot be confused across object classes.
 macro_rules! ids {
     ($($id:ident),+ $(,)?) => { $(
+        /// Opaque service-local identity; possession alone conveys no authority.
         #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
-        pub struct $id(u64);
+        pub struct $id(
+            /// Monotonic identity allocated by this service, never a frame address.
+            u64
+        );
     )+ };
 }
 ids!(
@@ -45,10 +60,13 @@ ids!(
 
 // Slot conversion carries identity only. Each service checks the named object,
 // live holder and rights; a revoked grant ID can still guard WINDOW.RELEASE.
+/// Add ABI-slot conversion without bypassing object and authority checks.
 macro_rules! slot_ids {
     ($($id:ident),+) => { $(
         impl $id {
+            /// Encode the identity in an ABI slot, without granting access.
             pub fn raw(self) -> u64 { self.0 }
+            /// Decode an untrusted identity for subsequent service validation.
             pub(crate) fn from_slot(slot: u64) -> Self { Self(slot) }
         }
     )+ };
@@ -56,6 +74,7 @@ macro_rules! slot_ids {
 slot_ids!(MemoryId, WindowId, GrantId);
 
 impl MappingVersion {
+    /// Return the optimistic mapping guard carried by checked requests.
     pub fn raw(self) -> u64 {
         self.0
     }
@@ -65,29 +84,42 @@ impl MappingVersion {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Unavailable;
 
+/// Independent read/write permissions; aliases never combine their rights.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Rights(u8);
+pub struct Rights(
+    /// Read in bit zero and write in bit one.
+    u8,
+);
 impl Rights {
+    /// Permit reads, including atomic wait comparisons.
     pub const READ: Self = Self(1);
+    /// Permit writes, including notifications.
     pub const WRITE: Self = Self(2);
+    /// Permit both reads and writes, as required for atomic RMW.
     pub const RW: Self = Self(3);
 
+    /// Decode a two-bit permission mask, accepting zero and rejecting reserved bits.
     pub fn from_bits(bits: u32) -> Option<Self> {
         (bits <= 3).then_some(Self(bits as u8))
     }
 
+    /// Test whether every requested permission is present in this mask.
     pub(crate) fn contains(self, other: Self) -> bool {
         self.0 & other.0 == other.0
     }
 }
 
+/// Declared address size of a memory or fixed-size borrowing window.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AddressWidth {
+    /// 32-bit byte addresses, permitting up to 2^16 pages.
     I32,
+    /// 64-bit byte addresses, permitting up to 2^48 pages.
     I64,
 }
 
 impl AddressWidth {
+    /// Maximum page count whose bytes fit the declared address space.
     fn max_pages(self) -> u64 {
         match self {
             Self::I32 => 1 << 16,
@@ -95,20 +127,27 @@ impl AddressWidth {
         }
     }
 
+    /// Reject operands with bits outside the declared address width.
     fn accepts(self, address: u64) -> bool {
         self == Self::I64 || u32::try_from(address).is_ok()
     }
 }
 
+/// Scalar transfer size; variant order also encodes architectural width flags.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Width {
+    /// One byte.
     B1,
+    /// Two bytes.
     B2,
+    /// Four bytes.
     B4,
+    /// Eight bytes.
     B8,
 }
 
 impl Width {
+    /// Number of bytes read or written by this scalar access.
     fn bytes(self) -> usize {
         1 << self as usize
     }
@@ -117,67 +156,106 @@ impl Width {
 /// Domain-local fault details. Local memory indices belong to the CPU adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AccessFault {
+    /// Architectural data-fault cause code.
     pub cause: u16,
+    /// Faulting byte address in the caller's binding, not the original memory.
     pub address: u64,
+    /// Whether the architectural operation may retry; ownership faults set false.
     pub retryable: bool,
+    /// Packed intent, width and reason bits, excluding the local memory index.
     flags: u64,
 }
 
 impl AccessFault {
+    /// Combine protected fault flags with the adapter's local memory index.
     pub fn info1(self, local_index: u32) -> u64 {
         self.flags | u64::from(local_index)
     }
 }
 
+/// Owner memory with a stable identity and replaceable page backing.
 struct Memory {
+    /// Domain authorized to publish or surrender backing.
     owner: DomainId,
+    /// Address operand width shared by all owner bindings.
     width: AddressWidth,
+    /// Maximum published extent in pages.
     limit: u64,
+    /// Whether individual pages may be surrendered and reacquired.
     surrender: bool,
+    /// Optimistic guard changed by backing or extent publication.
     version: MappingVersion,
-    // A missing frame inside the published extent is a surrendered hole.
+    /// Frame indices by logical page; `None` is a surrendered hole.
     frames: Vec<Option<usize>>,
 }
 
+/// Domain-held view with permissions independent of other views.
 #[derive(Clone, Copy)]
 struct Binding {
+    /// Only this active domain may use the binding.
     holder: DomainId,
+    /// Stable logical object viewed by this binding.
     target: Target,
+    /// Outer permission ceiling, checked before page-level rights.
     rights: Rights,
 }
 
+/// Logical object named by a binding or outstanding copy reference.
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Target {
+    /// Direct view of an owned memory.
     Memory(MemoryId),
+    /// Borrowed view through independently mapped slots.
     Window(WindowId),
 }
 
+/// Lifecycle gate separating scheduling, access withdrawal and RAM reclamation.
 #[derive(Default)]
 enum DomainState {
+    /// May perform checked operations and data accesses.
     #[default]
     Active,
+    /// Retains resources but cannot act until resumed.
     Suspended,
+    /// Access has been withdrawn; owned backing awaits reclamation.
     Terminated,
+    /// Owned backing has been cleared and returned to the free pool.
     Reclaimed,
 }
 
+/// Lifecycle state and host-provisioned retirement authority for one domain.
 #[derive(Default)]
 struct Domain {
+    /// Current access and resource-retirement phase.
     state: DomainState,
+    /// Exact domain identities this manager may terminate or reclaim.
     retirement_scope: BTreeSet<DomainId>,
 }
 
+/// Serialized authority, logical mappings and protected RAM for one model lifetime.
+/// Callers supply a trusted actor; guest-supplied handles are checked against it.
 pub struct Ownership {
+    /// Next identity shared by all object classes and mapping versions.
     next: u64,
+    /// Provisioned domains, including retired identities.
     domains: BTreeMap<DomainId, Domain>,
+    /// Owned memories and their current backing.
     memories: BTreeMap<MemoryId, Memory>,
+    /// Holder-scoped access views.
     bindings: BTreeMap<BindingId, Binding>,
+    /// Fixed logical extents containing borrowed page slots.
     windows: BTreeMap<WindowId, Window>,
+    /// Live original and attenuated grants.
     grants: BTreeMap<GrantId, Grant>,
+    /// Pending and ready wait tickets awaiting consumption or teardown.
     waits: BTreeMap<WaitId, wait::Waiter>,
+    /// Interruptible copies retaining logical references and protected scratch.
     copies: BTreeMap<CopyId, bulk::CopyState>,
+    /// Monotonic coordinator time in the same units as wait timeouts.
     now: u128,
+    /// Fixed host-provisioned RAM pool, inaccessible through public references.
     frames: Vec<Box<[u8]>>,
+    /// Cleared frame indices available for allocation.
     free: Vec<usize>,
 }
 
@@ -201,6 +279,7 @@ impl Ownership {
         }
     }
 
+    /// Allocate a never-reused identity, refusing exhaustion without wrapping.
     fn fresh(&mut self) -> Result<u64, Unavailable> {
         let id = self.next;
         self.next = id.checked_add(1).ok_or(Unavailable)?;
@@ -214,6 +293,7 @@ impl Ownership {
         Ok(id)
     }
 
+    /// Require an active actor, excluding suspended and retired domains.
     fn live(&self, actor: DomainId) -> Result<(), Unavailable> {
         matches!(
             self.domains.get(&actor).map(|d| &d.state),
@@ -223,6 +303,7 @@ impl Ownership {
         .ok_or(Unavailable)
     }
 
+    /// Accept active or suspended domains, but never revive retired identities.
     fn resumable(&self, domain: DomainId) -> Result<(), Unavailable> {
         matches!(
             self.domains.get(&domain).map(|d| &d.state),
@@ -261,6 +342,7 @@ impl Ownership {
         Ok(id)
     }
 
+    /// Validate active ownership before exposing protected memory metadata.
     fn memory_owned(&self, actor: DomainId, id: MemoryId) -> Result<&Memory, Unavailable> {
         self.live(actor)?;
         self.memories
@@ -280,6 +362,7 @@ impl Ownership {
         self.make_binding(actor, Target::Memory(memory), rights)
     }
 
+    /// Install a view after the caller has validated ownership of its target.
     fn make_binding(
         &mut self,
         actor: DomainId,
@@ -298,6 +381,7 @@ impl Ownership {
         Ok(id)
     }
 
+    /// Resolve a binding only for its active holder.
     fn binding(&self, actor: DomainId, binding: BindingId) -> Result<Binding, Unavailable> {
         self.live(actor)?;
         self.bindings
@@ -307,11 +391,13 @@ impl Ownership {
             .ok_or(Unavailable)
     }
 
+    /// Return the logical extent in pages, including unmapped or surrendered pages.
     pub fn size(&self, actor: DomainId, binding: BindingId) -> Result<u64, Unavailable> {
         let b = self.binding(actor, binding)?;
         Ok(self.extent(b).1)
     }
 
+    /// Return address width, current pages and maximum pages for the CPU adapter.
     pub(crate) fn binding_shape(
         &self,
         actor: DomainId,
@@ -352,11 +438,14 @@ impl Ownership {
         })
     }
 
+    /// Scrub a retired frame before making it available to another allocation.
     fn clear(&mut self, frame: usize) {
         self.frames[frame].fill(0);
         self.free.push(frame);
     }
 
+    /// Replace one owned page with a hole and clear its backing for reuse.
+    /// Live grants, pending owner waits and copies referencing the page refuse surrender.
     pub fn surrender(
         &mut self,
         owner: DomainId,
@@ -382,6 +471,8 @@ impl Ownership {
         Ok(())
     }
 
+    /// Fill a surrendered hole with zeroed RAM without changing the logical extent.
+    /// Refusal leaves both backing and mapping version unchanged.
     pub fn reacquire(
         &mut self,
         owner: DomainId,
@@ -428,6 +519,7 @@ impl Ownership {
         Ok(expected)
     }
 
+    /// Read the owner's current optimistic guard for mapping publication.
     pub fn mapping_version(
         &self,
         owner: DomainId,

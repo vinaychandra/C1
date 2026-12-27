@@ -1,30 +1,43 @@
+//! Connect a CPU's local memory indices to the owner's pages for one instruction.
+//!
+//! A scalar access checks the current binding every time. A copy can take several
+//! steps, so the CPU keeps a ticket to the saved source bytes between steps.
+
 use crate::ownership::{BindingId, DomainId, Ownership, Width};
 use crate::ownership::{CopyError, CopyId, CopySide, CopyStart, CopyStep};
 use c1_cpu::{MemoryAccess, MemoryRequest};
 use c1_isa::Fault;
 
+/// Ownership copy episode retained inside the CPU's opaque progressive state.
 struct CopyContinuation {
+    /// Authoritative copy identity holding the staged source and backing references.
     id: CopyId,
+    /// Destination bytes already reported during writing chunks.
     written: u64,
+    /// Sticky failure prevents a resumed copy from starting a new source snapshot.
     failed: Option<Fault>,
 }
 
 /// Borrow the authoritative service for one native instruction. No permissions,
 /// translations or backing bytes survive this call in a CPU-local cache.
 pub(super) struct Port<'a> {
+    /// Exclusively borrowed service serializing access and publication.
     pub ownership: &'a mut Ownership,
+    /// Resident's immutable ownership-domain identity.
     pub actor: DomainId,
+    /// Local image memory index to admitted binding identity.
     pub bindings: &'a [BindingId],
 }
 impl MemoryAccess for Port<'_> {
+    /// Release retained copy references when a CPU continuation is explicitly discarded.
     fn abandon_bulk(&mut self, state: Box<dyn std::any::Any + Send>) {
         if let Ok(c) = state.downcast::<CopyContinuation>() {
             let _ = self.ownership.abandon_copy(self.actor, c.id);
         }
     }
 
-    /// Report only newly committed bytes to the CPU. Keep a failed continuation so resuming
-    /// cannot restage an overlapping copy.
+    /// Stage or advance an authoritative copy, reporting byte deltas while writing.
+    /// Completion returns the full length; a sticky failure prevents overlapping-copy restaging.
     fn bulk_copy(
         &mut self,
         r: c1_cpu::BulkCopyRequest,
@@ -106,6 +119,7 @@ impl MemoryAccess for Port<'_> {
         }
     }
 
+    /// Write a native bulk chunk through current binding checks and preserve fault diagnostics.
     fn bulk_write(
         &mut self,
         pc: u64,
@@ -129,12 +143,14 @@ impl MemoryAccess for Port<'_> {
             })
     }
 
+    /// Read current ordinary extent or window capacity in pages, not cached CPU size.
     fn size_pages(&self, index: usize) -> Option<u64> {
         self.ownership
             .size(self.actor, *self.bindings.get(index)?)
             .ok()
     }
 
+    /// Translate one scalar load, store, or RMW into authoritative checks without caching rights.
     fn access(&mut self, r: MemoryRequest) -> Result<u64, Fault> {
         let binding = self.bindings.get(r.index).ok_or(Fault {
             pc: r.pc,
@@ -188,6 +204,7 @@ impl MemoryAccess for Port<'_> {
     }
 }
 
+/// Native bulk edge cases that must preserve ownership lifetimes and segment bounds.
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,6 +212,7 @@ mod tests {
     use c1_cpu::{Config, Cpu};
     use c1_isa::{Function, Image, Memory, Ty};
 
+    /// Build a one-word bulk fixture with three operands and a passive data segment.
     fn code(word: u32) -> Image {
         let mut i = Image {
             words: vec![word],
@@ -215,6 +233,7 @@ mod tests {
         i
     }
 
+    /// A dropped segment accepts only the empty source range at offset zero.
     #[test]
     fn dropped_segment_uses_zero_effective_length() {
         let image = code(0xc3000000);
@@ -243,6 +262,7 @@ mod tests {
         }
     }
 
+    /// Abandoning a partial native copy releases the references that prevented page surrender.
     #[test]
     fn abandoned_native_copy_releases_page_references() {
         let image = code(0xc2000000);

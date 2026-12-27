@@ -1,68 +1,101 @@
+//! Exclusive device-bank assignments and synchronous register access.
+//!
+//! [`Devices::assign_bank`] gives a lifetime owner a bounded, directional reference.
+//! Reads and writes check that authority before register width, alignment or decoding.
+//! Withdrawal sanitizes the last reference before ownership can change; uncertain
+//! writes instead quarantine the bank until system reset. Timer ticks are explicit,
+//! not wall-clock driven, and accepted control commands stop further guest issue.
+
 use super::{Devices, PhysicalReason, Source};
 use std::{collections::BTreeMap, ops::Range};
 
+/// Physical base address of the fixed platform-control bank.
 pub const CONTROL_BASE: u64 = 0x8000_0000_0000_0000;
+/// Virtual timer frequency in ticks per second.
 pub const TIMER_FREQUENCY_HZ: u64 = 10_000_000;
+/// Bank allocation granularity in bytes (64 KiB).
 const PAGE: u64 = 0x10000;
 
+/// Built-in register bank selected by an authorized assignment.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Bank {
+    /// Interrupt discovery, source configuration and completion registers.
     Controller,
+    /// Virtual tick counter, deadline comparator and frequency registers.
     Timer,
+    /// Shutdown, reset request and last-reset report registers.
     Control,
 }
 
 impl Bank {
+    /// Required register access width in bytes.
     fn width(self) -> u8 {
         if self == Self::Controller { 4 } else { 8 }
     }
 }
 
+/// Directional access rights attached to one bank reference.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BankRights {
+    /// Permit reads within the assigned byte extent.
     read: bool,
+    /// Permit writes within the assigned byte extent.
     write: bool,
 }
 
 impl BankRights {
+    /// Read-only authority; register-specific direction rules still apply.
     pub const READ: Self = Self {
         read: true,
         write: false,
     };
+    /// Write-only authority; register-specific direction rules still apply.
     pub const WRITE: Self = Self {
         read: false,
         write: true,
     };
+    /// Both access directions within the assignment extent.
     pub const READ_WRITE: Self = Self {
         read: true,
         write: true,
     };
 }
 
+/// Access rejection distinguished from an authorized physical failure or halted core.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AccessError {
+    /// Assignment, owner, extent or directional rights do not authorize the access.
     Denied,
+    /// Authority passed, but the physical register access failed.
     Physical(PhysicalReason),
     /// Host invariant: execution has stopped. Not a guest refusal with a successor.
     Stopped,
 }
 
 impl From<PhysicalReason> for AccessError {
+    /// Preserve the physical reason after the authority checks have passed.
     fn from(reason: PhysicalReason) -> Self {
         Self::Physical(reason)
     }
 }
 
+/// Latched termination of guest issue, interpreted by the trusted host adapter.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Stop {
+    /// Accepted shutdown command carrying the full software reason word.
     Shutdown(u64),
+    /// Accepted system-reset command awaiting application by the host.
     SystemReset(u64),
+    /// Containment after a fatal condition, carrying its reason code.
     Fatal(u8),
 }
 
+/// Whether a confirmed register write permits a guest successor.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteOutcome {
+    /// The write completed without stopping issue.
     Continue,
+    /// A control command was accepted; no guest successor may execute.
     Stop(Stop),
 }
 
@@ -70,38 +103,62 @@ pub enum WriteOutcome {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum DefaultResetCause {
+    /// Reset origin could not be determined.
     Unknown = 0,
+    /// Initial power application.
     PowerOn = 1,
+    /// External reset signal.
     External = 3,
+    /// Watchdog expiry.
     Watchdog = 4,
+    /// Recovery following fatal containment.
     FatalRecovery = 5,
+    /// Reset initiated by a debugger.
     DebuggerRequested = 6,
+    /// Supply voltage dropped below its operating threshold.
     Brownout = 7,
+    /// Thermal protection triggered reset.
     Thermal = 8,
 }
 
+/// One revocable reference into a bank held by an exclusive lifetime owner.
 #[derive(Debug)]
 struct Assignment {
+    /// Bank whose registers this reference addresses.
     bank: Bank,
+    /// Non-reusable domain lifetime identity.
     owner: u64,
+    /// Half-open authorized byte range, relative to the bank base.
     extent: Range<u64>,
+    /// Allowed access directions within the extent.
     rights: BankRights,
+    /// Armed bank-relative offset whose next successful write loses confirmation.
     write_timeout_offset: Option<u64>,
 }
 
+/// Assignment registry and platform-wide timer, reset and containment state.
 #[derive(Debug)]
 pub(super) struct Banks {
+    /// Exclusive owner of each bank, retained when cleanup cannot establish safety.
     owners: [Option<u64>; 3],
+    /// Banks quarantined by writes with lost confirmation.
     unresolved: [bool; 3],
+    /// Live references indexed by monotonically allocated assignment IDs.
     assignments: BTreeMap<u64, Assignment>,
+    /// Next reference ID; allocation refuses rather than wrapping.
     next_id: u64,
+    /// Virtual time in ticks, wrapping modulo 2^64.
     counter: u64,
+    /// Absolute tick deadline; `u64::MAX` disables timer assertion.
     compare: u64,
+    /// Last system-reset cause code and full software reason word.
     last_reset: (u8, u64),
+    /// Accepted stop or fatal containment, if guest issue is halted.
     stop: Option<Stop>,
 }
 
 impl Default for Banks {
+    /// Start unowned banks at tick zero with a disabled timer and power-on report.
     fn default() -> Self {
         Self {
             owners: [None; 3],
@@ -117,9 +174,11 @@ impl Default for Banks {
 }
 
 impl Devices {
+    /// Largest implemented source ID, including the dedicated timer source.
     pub fn max_source_id(&self) -> u32 {
         self.controller.max_id()
     }
+    /// Interrupt source ID wired to the built-in timer comparator.
     pub fn timer_source(&self) -> u32 {
         self.timer_source
     }
@@ -251,6 +310,7 @@ impl Devices {
         true
     }
 
+    /// Check running state and authority before physical width and alignment constraints.
     fn authorize(
         &self,
         owner: u64,
@@ -358,6 +418,7 @@ impl Devices {
         Ok(WriteOutcome::Continue)
     }
 
+    /// Drive the timer's level pin from the current counter and enabled deadline.
     fn sample_timer(&mut self) {
         let asserted = self.banks.compare != u64::MAX && self.banks.counter >= self.banks.compare;
         self.controller.sources[self.timer_source as usize].set_input(asserted);
@@ -370,6 +431,7 @@ impl Devices {
         self.sample_timer();
     }
 
+    /// Inspect the latched stop without clearing or applying it.
     pub fn stop(&self) -> Option<Stop> {
         self.banks.stop
     }
@@ -391,6 +453,7 @@ impl Devices {
         self.reset_core_state();
     }
 
+    /// Clear IRQ episodes, source configuration and references, retaining bank ownership.
     fn reset_core_state(&mut self) {
         for s in &mut self.controller.sources {
             *s = Source::new(s.wiring, s.high);
@@ -403,10 +466,12 @@ impl Devices {
         self.banks.stop = None;
     }
 
+    /// Reset time, bank ownership and core state, recording a standard cause with reason zero.
     pub fn reset_system(&mut self, cause: DefaultResetCause) {
         self.reset_system_state(cause as u8, 0);
     }
 
+    /// Apply a platform-specific reset code in `128..=255`; reject reserved codes unchanged.
     pub fn reset_system_platform(&mut self, cause: u8) -> bool {
         if cause < 128 {
             return false;
@@ -424,6 +489,7 @@ impl Devices {
         true
     }
 
+    /// Clear quarantines and timer state before resetting the core and publishing the report.
     fn reset_system_state(&mut self, cause: u8, reason: u64) {
         // All built-in registers are synchronous; no posted writes or DMA to drain here.
         self.banks.counter = 0;
@@ -436,14 +502,17 @@ impl Devices {
     }
 }
 
+/// Byte extent of the discovery page plus whole pages covering all 16-byte source groups.
 pub(super) fn controller_extent(max_id: u32) -> u64 {
     PAGE * (1 + (u64::from(max_id) + 1).div_ceil(4096))
 }
 
+/// Ownership-transfer regressions for clean, active and uncertain bank state.
 #[cfg(test)]
 mod cleanup_tests {
     use super::*;
 
+    /// The next owner inherits a disabled comparator, never the former owner's deadline.
     #[test]
     fn clean_withdrawal_sanitizes_timer_before_new_owner() {
         let mut devices = Devices::new(2, 0).unwrap();
@@ -460,6 +529,7 @@ mod cleanup_tests {
         assert_eq!(devices.read(2, new, 8, 8), Ok(u64::MAX));
     }
 
+    /// Both source service and the captured episode must end before controller ownership moves.
     #[test]
     fn controller_cleanup_refuses_service_then_clears_old_configuration() {
         let mut devices = Devices::new(2, 0).unwrap();
@@ -481,6 +551,7 @@ mod cleanup_tests {
         assert!(!devices.wait_ready());
     }
 
+    /// Closing one reference cannot release a bank still referenced by the same owner.
     #[test]
     fn sibling_assignment_keeps_bank_exclusive_until_last_withdrawal() {
         let mut devices = Devices::new(2, 0).unwrap();
@@ -505,6 +576,7 @@ mod cleanup_tests {
         );
     }
 
+    /// Revocation closes access but cannot certify cleanup after lost write confirmation.
     #[test]
     fn unconfirmed_write_quarantines_bank_even_after_forced_revocation() {
         let mut devices = Devices::new(2, 0).unwrap();

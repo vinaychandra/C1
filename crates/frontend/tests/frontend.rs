@@ -1,10 +1,18 @@
+//! Real-toolchain checks for snippet exports, source stepping, and macOS containment.
+//!
+//! Embedded source strings deliberately fix line numbers for DWARF assertions.
+//! These tests require the installed Wasm target and exercise the kernel sandbox,
+//! not a mocked compiler process.
+
 #![cfg(target_os = "macos")]
 
 use c1_frontend::compile;
 use wasmparser::{ExternalKind, Operator, Parser, Payload, Validator};
 
+/// Loop and second export with stable line numbers for instruction-location checks.
 const LOOP: &str = "pub fn run(mut n: i32) -> i32 {\n    let mut total = 0i32;\n    while n > 0 {\n        total = total.wrapping_mul(n).wrapping_add(n);\n        n = n.wrapping_sub(1);\n    }\n    total\n}\npub fn flip(n: i32) -> i32 { n ^ 3 }\n";
 
+/// Debug output retains the loop and exports without pulling in arithmetic helpers.
 #[test]
 fn debug_compiles_a_small_loop_and_exports_both_functions() {
     let wasm = compile(LOOP, false).unwrap();
@@ -40,6 +48,7 @@ fn debug_compiles_a_small_loop_and_exports_both_functions() {
     assert!(has_loop);
 }
 
+/// Both optimization modes map real instruction offsets and terminate source ranges.
 #[test]
 fn line_rows_use_absolute_instruction_offsets_and_original_lines() {
     for optimized in [false, true] {
@@ -93,6 +102,7 @@ fn line_rows_use_absolute_instruction_offsets_and_original_lines() {
     }
 }
 
+/// Missing debug data is distinct from malformed Wasm, which must report an error.
 #[test]
 fn no_debug_sections_means_no_source_lines() {
     let wasm = wat::parse_str("(module (func (export \"run\")))").unwrap();
@@ -100,6 +110,7 @@ fn no_debug_sections_means_no_source_lines() {
     assert!(c1_frontend::lines(b"not Wasm").is_err());
 }
 
+/// Inlined wrapping arithmetic steps through user expressions rather than library lines.
 #[test]
 fn wrapping_intrinsics_step_at_pasted_call_sites() {
     let wasm = compile(
@@ -134,6 +145,7 @@ fn wrapping_intrinsics_step_at_pasted_call_sites() {
     assert_eq!(arithmetic, [Some(2), Some(3)], "{lines:?}");
 }
 
+/// Compiler diagnostics hide the injected prelude's shift in source line numbers.
 #[test]
 fn invalid_rust_reports_the_pasted_line() {
     let error = compile("\npub fn run() -> i32 { nope }", false)
@@ -143,6 +155,7 @@ fn invalid_rust_reports_the_pasted_line() {
     assert!(error.contains("cannot find value `nope`"), "{error}");
 }
 
+/// Source-level target features cannot bypass the frontend's output profile check.
 #[test]
 fn explicitly_requested_simd_is_not_returned() {
     let result = compile(
@@ -162,6 +175,7 @@ fn explicitly_requested_simd_is_not_returned() {
     );
 }
 
+/// All three include macros are denied access to a harmless external fixture.
 #[test]
 fn sandbox_denies_include_outside_the_private_compile_directory() {
     use std::io::Write;
@@ -187,6 +201,7 @@ fn sandbox_denies_include_outside_the_private_compile_directory() {
     }
 }
 
+/// Compile-time environment inspection cannot observe the host's HOME or PATH.
 #[test]
 fn compiler_does_not_inherit_home_or_path() {
     let snippet = r#"
@@ -197,12 +212,14 @@ fn compiler_does_not_inherit_home_or_path() {
     compile(snippet, false).unwrap();
 }
 
+/// Source exceeding the byte cap fails at the frontend boundary.
 #[test]
 fn oversized_source_is_rejected_before_compiling() {
     let error = compile(&" ".repeat(64 * 1024 + 1), false).unwrap_err();
     assert!(error.to_string().contains("exceeds 64 KiB"));
 }
 
+/// Export scanning ignores fake declarations in literals, comments, and restricted helpers.
 #[test]
 fn wrapping_preserves_rust_comments_literals_and_restricted_visibility() {
     let snippet = r##"

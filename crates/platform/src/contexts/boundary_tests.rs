@@ -1,7 +1,11 @@
+//! Exhaustion, containment, routing isolation, and admission-token boundary checks.
+
 use super::*;
+/// Use distinct tokens to isolate lifecycle checks from physical resource admission.
 fn spec(n: u64) -> ContextSpec {
     ContextSpec::worker(n, n, n, 0)
 }
+/// Containment removes current execution and prevents subsequent IRQ acceptance.
 #[test]
 fn unsafe_preservation_failure_stops_issue_without_claiming_irq() {
     let mut m = Contexts::new([0]);
@@ -17,6 +21,7 @@ fn unsafe_preservation_failure_stops_issue_without_claiming_irq() {
     assert_eq!(m.request_irq(0, 0), Transition::Stayed(Status::Unavailable));
 }
 
+/// Exhausted identities refuse allocation; exhausted suspension sequences stop issue before dispatch.
 #[test]
 fn exhaustion_never_wraps_identity_or_suspension() {
     let mut m = Contexts::new([0]);
@@ -37,6 +42,7 @@ fn exhaustion_never_wraps_identity_or_suspension() {
     assert_eq!(m.state(b), Some(State::Suspended));
 }
 
+/// Releasing the last generation abandons the slot instead of reviving an old reference.
 #[test]
 fn exhausted_context_generation_never_wraps_back_to_a_stale_slot() {
     let mut m = Contexts::new([0]);
@@ -60,6 +66,7 @@ fn exhausted_context_generation_never_wraps_back_to_a_stale_slot() {
     assert_eq!(m.next, slot + 1);
 }
 
+/// A live stack-token collision refuses publication without spending the owner's approval.
 #[test]
 fn creation_rejects_reused_live_stacks_without_consuming_approval() {
     let mut m = Contexts::new([0]);
@@ -70,6 +77,7 @@ fn creation_rejects_reused_live_stacks_without_consuming_approval() {
     assert_eq!(m.create_context(0, a), Err(Status::Unavailable));
     assert!(m.approvals.contains_key(&a));
 }
+/// Rebinding recovery changes future delivery but preserves the old handler's accepted occurrence.
 #[test]
 fn replacement_handler_can_accept_pending_without_redirecting_current_event() {
     let mut m = Contexts::new([0]);
@@ -116,6 +124,7 @@ fn replacement_handler_can_accept_pending_without_redirecting_current_event() {
     );
     assert_eq!(m.event_read(0, EventField::Info0), EventRead::success(5));
 }
+/// An unrelated actor cannot unregister recovery, bind an IRQ route, or inspect handler diagnostics.
 #[test]
 fn scope_checked_routes_cannot_be_stolen_by_scheduler() {
     let mut m = Contexts::new([0]);
@@ -132,6 +141,7 @@ fn scope_checked_routes_cannot_be_stolen_by_scheduler() {
     assert_eq!(m.exchange_ie(0, 1), Err(Status::Unavailable));
     assert_eq!(m.event_read(0, EventField::Info0), EventRead::unavailable());
 }
+/// Scheduling power alone cannot activate busy, rearmed, IRQ-role, or feature-incompatible targets.
 #[test]
 fn rearmed_handlers_and_incompatible_contexts_are_not_switch_targets() {
     let mut m = Contexts::new([0]);

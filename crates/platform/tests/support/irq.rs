@@ -1,5 +1,6 @@
-//! Bracket one native commit with real IRQ episodes. Neither episode may
-//! change the interrupted context, even when its next PC is a request.
+//! Bracket native request commits with real controller interrupts. Each handler
+//! completes source zero and returns without executing the interrupted instruction.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{
@@ -9,6 +10,7 @@ use c1_platform::{
 };
 use std::sync::LazyLock;
 
+/// Handler image that completes source zero and loops for the next acceptance.
 static HANDLER: LazyLock<Image> = LazyLock::new(|| {
     // Write source zero to COMPLETE. Discard IRQ.RETURN's result on re-entry.
     let mut image = Image {
@@ -28,12 +30,14 @@ static HANDLER: LazyLock<Image> = LazyLock::new(|| {
     image
 });
 
+/// A reusable core-zero IRQ handler and its controller-bank assignment.
 pub struct Probe {
     handler: ContextId,
     bank: u64,
 }
 
 impl Probe {
+    /// Assigns the controller bank, installs the source-zero handler and enables interrupts on core zero.
     pub fn install(m: &mut Machine<'_>, domain: DomainId) -> Self {
         let bank = m
             .devices
@@ -60,6 +64,7 @@ impl Probe {
         Self { handler, bank }
     }
 
+    /// Completes one IRQ and checks that return preserves PC, frame position, call depth and operands.
     pub fn interrupt(&self, m: &mut Machine<'_>) {
         let from = m.contexts.current(0).unwrap();
         let cpu = m.cpu(from).unwrap();
@@ -88,6 +93,7 @@ impl Probe {
         assert_eq!(cpu.stack, stack);
     }
 
+    /// Executes one local native instruction between IRQ round trips and returns its commit step.
     pub fn around(&self, m: &mut Machine<'_>) -> Step {
         self.interrupt(m);
         let result = m.step().unwrap();

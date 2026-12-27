@@ -1,30 +1,59 @@
+//! Scalar access checks and little-endian RAM transfers.
+//!
+//! Each access validates bounds, alignment and binding rights before resolving
+//! page backing. Split stores resolve both pages before touching either one.
+
 use super::*;
 
+/// One resolved page fragment, valid only within the current serialized call.
 #[derive(Clone, Copy)]
 pub(super) struct Resolved {
+    /// Protected RAM frame index, never exposed to a guest.
     pub(super) frame: usize,
+    /// Byte offset within that frame.
     pub(super) offset: usize,
+    /// Original memory and byte offset used to match wait/notify aliases.
     pub(super) location: (MemoryId, u64),
+    /// Original grant, borrowing window and local page for a borrowed access.
     pub(super) borrowed: Option<(GrantId, WindowId, u64)>,
 }
 
+/// Atomic update applied at the selected scalar width, returning the old value.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Rmw {
+    /// Add modulo the access width.
     Add(u64),
+    /// Subtract modulo the access width.
     Sub(u64),
+    /// Clear bits absent from the operand.
     And(u64),
+    /// Set bits present in the operand.
     Or(u64),
+    /// Toggle bits present in the operand.
     Xor(u64),
+    /// Replace the value with the operand's low access-width bits.
     Exchange(u64),
-    CompareExchange { expected: u64, replacement: u64 },
+    /// Replace only when the old value matches the width-truncated expectation.
+    CompareExchange {
+        /// Comparison value, truncated to the access width.
+        expected: u64,
+        /// New value used on a successful comparison.
+        replacement: u64,
+    },
 }
 
+/// Logical range or address arithmetic failure.
 pub(super) const BOUNDS: u16 = 0x20;
+/// Actor, binding or binding-level permission failure.
 pub(super) const PROTECTION: u16 = 0x21;
+/// Missing backing or insufficient borrowed-page rights.
 pub(super) const PAGE: u16 = 0x22;
+/// Atomic address is not naturally aligned.
 pub(super) const MISALIGNED: u16 = 0x23;
+/// Borrowed slot's original grant has been withdrawn.
 pub(super) const REVOKED: u16 = 0x24;
 
+/// Pack a nonretryable fault, using the cause-specific reason bit position.
 pub(super) fn fault(
     cause: u16,
     address: u64,
@@ -42,6 +71,7 @@ pub(super) fn fault(
 }
 
 impl Ownership {
+    /// Read logical address width and page count without requiring mapped backing.
     pub(super) fn extent(&self, b: Binding) -> (AddressWidth, u64) {
         match b.target {
             Target::Memory(id) => {
@@ -55,6 +85,8 @@ impl Ownership {
         }
     }
 
+    /// Resolve an in-bounds address through current grants and backing.
+    /// Callers check binding rights separately; revoked slots fail before page rights.
     pub(super) fn resolve(
         &self,
         b: Binding,
@@ -94,6 +126,8 @@ impl Ownership {
         })
     }
 
+    /// Preflight the complete scalar transfer in architectural fault order.
+    /// Return at most two page fragments without modifying either frame.
     #[expect(
         clippy::too_many_arguments,
         reason = "keep access intent separate from the binding's granted rights"
@@ -137,6 +171,7 @@ impl Ownership {
         Ok((lower, upper))
     }
 
+    /// Enforce this binding's permission ceiling without consulting other aliases.
     pub(super) fn require(
         b: Binding,
         address: u64,
@@ -149,6 +184,7 @@ impl Ownership {
             .ok_or_else(|| fault(PROTECTION, address, rights, width, 0))
     }
 
+    /// Read a zero-extended little-endian scalar, requiring alignment if atomic.
     pub fn load(
         &self,
         actor: DomainId,
@@ -162,6 +198,7 @@ impl Ownership {
         Ok(self.read_parts(lo, hi, width))
     }
 
+    /// Write the low access-width bits only after all touched pages pass checks.
     #[expect(
         clippy::too_many_arguments,
         reason = "same address operands as load plus the stored value"
@@ -189,6 +226,7 @@ impl Ownership {
         Ok(())
     }
 
+    /// Assemble prevalidated page fragments into a zero-extended little-endian value.
     pub(super) fn read_parts(&self, lo: Resolved, hi: Option<Resolved>, width: Width) -> u64 {
         let mut bytes = [0; 8];
         let n = width.bytes();
@@ -200,6 +238,7 @@ impl Ownership {
         u64::from_le_bytes(bytes)
     }
 
+    /// Commit a little-endian value to prevalidated fragments with no further faults.
     fn write_parts(&mut self, lo: Resolved, hi: Option<Resolved>, width: Width, value: u64) {
         let bytes = value.to_le_bytes();
         let n = width.bytes();
@@ -210,6 +249,8 @@ impl Ownership {
         }
     }
 
+    /// Perform one aligned, serialized read-modify-write using a single RW view.
+    /// A failed comparison returns the old value without writing.
     pub fn atomic_rmw(
         &mut self,
         actor: DomainId,

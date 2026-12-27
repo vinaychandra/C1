@@ -1,5 +1,10 @@
+//! Native system-instruction help for context control, protected requests, and devices.
+//! Checked management requests share refusal conventions, while transfers and
+//! event reads keep their distinct continuation and status behavior.
+
 use super::{Help, help};
 
+/// Describe a recognized system mnemonic, validating named event fields and adding request status rules.
 pub(super) fn explain(name: &str, operand: &str) -> Option<Help> {
     let (summary, stack, note) = match name {
         "wait" => (

@@ -1,5 +1,8 @@
+//! Small image-level checks for C1 encodings, resource manifests, and Wasm debug offsets.
+
 use c1_translate::translate;
 
+/// Check local and call words and keep large literals in aligned records outside executable code.
 #[test]
 fn scalar_locals_calls_and_large_constants() {
     let bytes = wat::parse_str(
@@ -24,6 +27,7 @@ fn scalar_locals_calls_and_large_constants() {
     }
 }
 
+/// Require FP and DIV for live arithmetic, but keep reinterpretation only in the Wasm debug view.
 #[test]
 fn scalar_feature_manifest_and_reinterpret_erasure() {
     let bytes = wat::parse_str("(module (func (result i32) f64.const 3.5 f64.sqrt i32.trunc_sat_f64_s i32.const 2 i32.div_s))").unwrap();
@@ -39,6 +43,7 @@ fn scalar_feature_manifest_and_reinterpret_erasure() {
     assert_eq!(image.words.len(), 2);
 }
 
+/// Pin the minimal constant-and-return image and resolve its debug offset into the original bytes.
 #[test]
 fn constant_function_has_native_words_and_absolute_debug_offsets() {
     let bytes =

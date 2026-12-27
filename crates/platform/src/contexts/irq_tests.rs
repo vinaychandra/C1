@@ -1,7 +1,11 @@
+//! IRQ episode persistence, exact return, local masks, and recovery interleavings.
+
 use super::*;
+/// Give each persistent fixture context distinct admission tokens and no feature requirements.
 fn spec(n: u64) -> ContextSpec {
     ContextSpec::worker(n, n, n, 0)
 }
+/// Enable core-zero IRQs with dedicated recovery and a scheduler already running on core one.
 fn setup() -> (Contexts, ContextId, ContextId, ContextId, ContextId) {
     let mut m = Contexts::new([0, 0]);
     let d = m.provision_domain([]).unwrap();
@@ -35,6 +39,7 @@ fn setup() -> (Contexts, ContextId, ContextId, ContextId, ContextId) {
     assert_eq!(m.exchange_ie(0, 7), Ok(false));
     (m, a, irq, recovery, scheduler)
 }
+/// An occupied scheduler selects local idle, changing only the dispatching core's masks.
 #[test]
 fn final_irq_schedule_falls_back_to_idle_and_enables_delivery() {
     let mut m = Contexts::new([0, 0]);
@@ -69,6 +74,7 @@ fn final_irq_schedule_falls_back_to_idle_and_enables_delivery() {
     assert_eq!(m.state(a), Some(State::Suspended));
 }
 
+/// Source zero is valid, and final return permits a new episode before any worker instruction.
 #[test]
 fn q5_q6_persistent_irq_source_zero_and_immediate_second_acceptance() {
     let (mut m, a, h, _, _) = setup();
@@ -101,6 +107,7 @@ fn q5_q6_persistent_irq_source_zero_and_immediate_second_acceptance() {
     assert_eq!(m.event_read(0, EventField::Info0), EventRead::success(17));
     assert_eq!(m.irq_return(0), Transition::Transferred { from: h, to: a });
 }
+/// Migration invalidates exact IRQ return without losing the active episode or captured source.
 #[test]
 fn q4_stale_exact_suspension_refuses_after_migration() {
     let (mut m, a, h, _, s) = setup();
@@ -114,6 +121,7 @@ fn q4_stale_exact_suspension_refuses_after_migration() {
     assert_eq!(m.current(0), Some(h));
     assert_eq!(m.request_irq(0, 6), Transition::Stayed(Status::Unavailable));
 }
+/// Approved synchronous repair restores the IRQ handler while retaining its asynchronous event.
 #[test]
 fn q1_irq_recovery_retries_original_without_ending_episode() {
     let (mut m, a, h, r, _) = setup();
@@ -136,6 +144,7 @@ fn q1_irq_recovery_retries_original_without_ending_episode() {
     assert_eq!(m.event_read(0, EventField::Info0), EventRead::success(8));
     assert_eq!(m.irq_return(0), Transition::Transferred { from: h, to: a });
 }
+/// Losing required IRQ recovery contains only its core and retires the broken handler chain.
 #[test]
 fn q1_fault_in_irq_recovery_stops_only_affected_core() {
     let (mut m, _, h, r, s) = setup();

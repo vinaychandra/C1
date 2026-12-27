@@ -1,8 +1,13 @@
 //! Instance initializers and native scalar, atomic and bulk memory forms.
+//!
+//! `section` collects bounded resources and checks active segments against their
+//! initial extents. `lower` selects inline or record-backed accesses, preserving
+//! byte offsets; growth deliberately refuses positive requests without mutation.
 use super::*;
 use c1_isa::{Memory, Table};
 use wasmparser::{ConstExpr, DataKind, ElementItems, ElementKind, MemArg, TableInit};
 
+/// Decode a single constant initializer into slot bits, rejecting extended expressions.
 pub(super) fn constant(expr: ConstExpr<'_>) -> Result<u64> {
     let mut r = expr.get_operators_reader();
     let value = match r.read()? {
@@ -21,6 +26,8 @@ pub(super) fn constant(expr: ConstExpr<'_>) -> Result<u64> {
     Ok(value)
 }
 
+/// Collect supported instance sections and enforce initial resource and segment bounds.
+/// Return false when the payload belongs to another stage of translation.
 pub(super) fn section(
     e: &mut Emitter,
     payload: &Payload<'_>,
@@ -149,13 +156,16 @@ pub(super) fn section(
     Ok(true)
 }
 
+/// Extract a memory immediate uniformly across wasmparser operator variants.
 pub(super) fn memarg(op: &Operator<'_>) -> Option<MemArg> {
+    /// Walk an operator's fields until a field named `memarg` is found.
     macro_rules! find {
         () => { None };
         (@arg memarg $value:ident, $($rest:ident),*) => { { $(let _ = $rest;)* Some(*$value) } };
         (@arg $name:ident $value:ident, $($rest:ident),*) => { { let _ = $value; find!($($rest),*) } };
         ($arg:ident $(, $rest:ident)*) => { find!(@arg $arg $arg, $($rest),*) };
     }
+    /// Expand the operator inventory into exhaustive immediate extraction arms.
     macro_rules! args {
         ($( @$proposal:ident $name:ident $({ $($arg:ident: $argty:ty),* })? => $visit:ident ($($ann:tt)*))*) => {
             match op { $(Operator::$name $( { $($arg),* } )? => find!($($($arg),*)?),)* _ => None }
@@ -164,6 +174,8 @@ pub(super) fn memarg(op: &Operator<'_>) -> Option<MemArg> {
     wasmparser::for_each_operator!(args)
 }
 
+/// Emit resource operations, rejecting unsupported memory forms and atomic ordering.
+/// `offset` is the original byte position used to recover the validated opcode selector.
 pub(super) fn lower(
     e: &mut Emitter,
     op: &Operator<'_>,
@@ -273,6 +285,7 @@ pub(super) fn lower(
     }
     Ok(true)
 }
+/// Encode two bulk resource indices inline when both fit 12 bits, otherwise in a record.
 fn bulk_pair(e: &mut Emitter, opcode: u32, first: u32, second: u32) {
     if !e.dead {
         e.image.required |= c1_isa::BULK;

@@ -1,11 +1,19 @@
+//! Run the C1 debugger from a terminal or serve its local web interface.
+//!
+//! With no arguments, `c1-lab` starts the loopback server. For a file, `disasm`
+//! shows the generated words, `run` executes them, and `verify` compares a fresh
+//! run with Node. See [`server`] for the HTTP session and request types.
+
 mod server;
 use anyhow::{Context, Result, bail, ensure};
 use c1_lab::{Debugger, Mode, Program, verify};
 use std::{env, fs, path::Path};
 
+/// Usage text shared by help output and invalid command or file diagnostics.
 const HELP: &str =
     "c1-lab serve [port]\nc1-lab run|verify|disasm FILE.rs|FILE.wat|FILE.wasm [export [args...]]";
 
+/// Select a server or file workflow and fail unsuccessful verification or bounded execution.
 fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "serve".into());

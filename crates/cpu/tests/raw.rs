@@ -1,5 +1,9 @@
+//! Small programs written directly as native instruction words, from frame entry to root return.
+
 use c1_cpu::Cpu;
 use c1_isa::{Function, Image, Signature, Ty};
+
+/// Exports the supplied words as a no-argument function returning one `i32`.
 fn image(words: Vec<u32>) -> Image {
     let mut i = Image {
         words,
@@ -16,6 +20,8 @@ fn image(words: Vec<u32>) -> Image {
     i.exports.insert("run".into(), 0);
     i
 }
+
+/// A record-loaded value survives local access and a move; the taken branch skips the trap.
 #[test]
 fn locals_move_branch_and_records() {
     let mut i = image(vec![
@@ -32,6 +38,8 @@ fn locals_move_branch_and_records() {
     }
     assert_eq!(c.result, Some(vec![42]));
 }
+
+/// The callee returns its argument and resumes the caller at the instruction after the call.
 #[test]
 fn calls_preflight_and_restore() {
     let mut i = image(vec![
@@ -56,6 +64,8 @@ fn calls_preflight_and_restore() {
     c.step().unwrap();
     assert_eq!(c.result, Some(vec![9]));
 }
+
+/// A negative immediate fills the low 32 bits, not the full 64-bit operand slot.
 #[test]
 fn constant_return() {
     let i = image(vec![0x04fffff9, 0x16000001]);

@@ -1,6 +1,14 @@
+//! Scalar and atomic accesses validate before consuming operands or touching RAM.
+//!
+//! The owned path decodes a binding/offset, checks the logical extent and atomic
+//! alignment, then checks binding rights and pages in ascending order. Thus a
+//! four-byte store at byte 65534 in a two-page memory with page one unmapped
+//! faults at byte 65536 and leaves both pages unchanged. External accesses delegate to
+//! [`super::MemoryAccess`], retaining the same stack commit boundary.
 use super::{Cpu, PhysicalSource};
 use c1_isa::Fault;
 impl Cpu<'_> {
+    /// Decode memory index, byte offset and extended variant/reserved bits.
     pub(super) fn memory_operand(
         &self,
         w: u32,
@@ -14,6 +22,8 @@ impl Cpu<'_> {
             Ok((((w >> 16) & 255) as usize, (w & 65535) as u64, 0))
         }
     }
+    /// Check address arithmetic, bounds, atomic alignment and permissions in that order.
+    /// Returns an owned-RAM byte index only after the full transfer range is accessible.
     pub(super) fn memory_range(
         &self,
         m: usize,
@@ -51,6 +61,7 @@ impl Cpu<'_> {
         self.memory_permissions(m, start, last, rights, info)?;
         Ok(start as usize)
     }
+    /// Reject insufficient binding-wide rights before consulting individual pages.
     pub(super) fn binding_permissions(
         &self,
         m: usize,
@@ -68,6 +79,8 @@ impl Cpu<'_> {
         }
         Ok(())
     }
+    /// Walk touched 64 KiB pages in ascending order, reporting the first denied byte.
+    /// Revocation, missing mapping and insufficient page rights remain distinct diagnostics.
     pub(super) fn memory_permissions(
         &self,
         m: usize,
@@ -95,6 +108,8 @@ impl Cpu<'_> {
         }
         Ok(())
     }
+    /// Execute one naturally aligned load, store or width-masked read-modify-write.
+    /// A successful transfer consumes operands; an unconfirmed local write stops before that.
     pub(super) fn atomic(
         &mut self,
         w: u32,
@@ -229,6 +244,8 @@ impl Cpu<'_> {
         }
         Ok(())
     }
+    /// Execute a scalar transfer with the instruction's width and load extension rules.
+    /// Range and permission failures preserve operands and leave local bytes untouched.
     pub(super) fn scalar(
         &mut self,
         w: u32,

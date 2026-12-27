@@ -1,3 +1,9 @@
+//! Run the worker, interrupt handler and idle context on one simulated core.
+//!
+//! [`Rig::tick`] advances the machine. Only worker steps count toward the next
+//! timer deadline. Otherwise a timer with a period of one could interrupt the
+//! worker again before it had executed a single instruction.
+
 use anyhow::{Result, anyhow, ensure};
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
@@ -9,6 +15,7 @@ use c1_platform::{
 use serde_json::{Value, json};
 use std::sync::LazyLock;
 
+/// Build a tiny native image with one exported `run` function and eight peak slots.
 fn image(words: &[u32]) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -22,9 +29,11 @@ fn image(words: &[u32]) -> Image {
     image
 }
 
+/// Idle fallback that waits for work and branches back to its wait instruction.
 static IDLE: LazyLock<Image> = LazyLock::new(|| image(&[0xe0000000, 0x10ffffff]));
 // The bank token is a persistent local. IRQ.RETURN's status is consumed on the
 // next episode, before branching back to the captured-source read.
+/// Native IRQ loop that reads the captured source, completes it, and returns to the worker.
 static HANDLER: LazyLock<Image> = LazyLock::new(|| {
     let mut code = image(&[
         0x20000000, 0x04000008, 0xe0320001, 0x02000001, 0xe0330006, 0x02000001, 0xe0310002,
@@ -34,23 +43,38 @@ static HANDLER: LazyLock<Image> = LazyLock::new(|| {
     code
 });
 
+/// Single-core platform fixture with retained worker identity and bounded IRQ diagnostics.
 pub(super) struct Rig<'a> {
+    /// Authoritative contexts, CPUs, and devices used by every debugger execution mode.
     pub(super) machine: Machine<'a>,
+    /// Original program context, retained for inspection while interrupted.
     pub(super) worker: ContextId,
+    /// Routed handler context with its own persistent operand stack.
     pub(super) irq: ContextId,
+    /// Completed worker quanta, excluding IRQ and fault boundaries.
     ticks: u64,
+    /// Domain owning the controller and timer assignments used by host controls.
     runtime_domain: DomainId,
+    /// Protected interrupt-controller bank assignment.
     controller: u64,
+    /// Protected timer bank assignment used to program deadlines.
     timer_bank: u64,
+    /// Period between timer deadlines in worker quanta; zero disables periodic scheduling.
     timer: u64,
+    /// Absolute worker tick of the next timer deadline, if enabled and representable.
     next_timer: Option<u64>,
+    /// Number of committed interrupt entries.
     accepted: u64,
+    /// Number of handler transfers back to the original worker.
     returned: u64,
+    /// Completed handler instructions and transitions, independent of worker time.
     irq_steps: u64,
+    /// Most recent 256 host-control, interrupt, timer, return, and fault observations.
     events: std::collections::VecDeque<Value>,
 }
 
 impl<'a> Rig<'a> {
+    /// Provision isolated program and runtime domains, route handlers, and enable interrupts.
     pub(super) fn new(program: &'a crate::Program, config: Config, timer: u64) -> Result<Self> {
         ensure!(timer <= 1_000_000, "timer exceeds 1000000 ticks");
         let mut contexts = Contexts::new([config.features]);
@@ -171,6 +195,7 @@ impl<'a> Rig<'a> {
         })
     }
 
+    /// Execute one machine boundary, advancing worker time and rearming timers after claims.
     pub(super) fn tick(&mut self) -> Result<Step> {
         let current = self.machine.contexts.current(0);
         let source = self
@@ -233,10 +258,12 @@ impl<'a> Rig<'a> {
         Ok(step)
     }
 
+    /// Report whether the routed IRQ handler currently owns core zero.
     pub(super) fn active_irq(&self) -> bool {
         self.machine.contexts.current(0) == Some(self.irq)
     }
 
+    /// Pend a supported controller source and record the host action without advancing time.
     pub(super) fn inject(&mut self, source: u32) -> Result<()> {
         ensure!(source <= 3, "IRQ source must be 0..3");
         ensure!(self.machine.devices.pend(source), "IRQ source unavailable");
@@ -284,6 +311,7 @@ impl<'a> Rig<'a> {
         Ok(())
     }
 
+    /// Append a worker-PC-stamped observation, evicting the oldest event at capacity.
     fn event(&mut self, kind: &str, source: Option<u32>) {
         if self.events.len() == 256 {
             self.events.pop_front();
@@ -291,6 +319,7 @@ impl<'a> Rig<'a> {
         self.events.push_back(json!({"tick": self.ticks, "kind": kind, "source": source, "pc": self.machine.cpu(self.worker).unwrap().pc}));
     }
 
+    /// Serialize interrupt state, worker time, and the native handler's code and stack.
     pub(super) fn state(&self) -> Value {
         let c = self.machine.cpu(self.irq).unwrap();
         let pending: Vec<_> = (0..4)
@@ -328,10 +357,12 @@ impl<'a> Rig<'a> {
     }
 }
 
+/// Real-machine checks for IRQ preservation, deterministic timing, and bounded diagnostics.
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Load a short arithmetic worker whose result remains observable after root return.
     fn program() -> crate::Program {
         crate::Program::load(
             "wat",
@@ -343,6 +374,7 @@ mod tests {
         .unwrap()
     }
 
+    /// Repeated IRQ episodes complete their captured source without disturbing worker state.
     #[test]
     fn captured_source_is_completed_by_native_handler_with_persistent_balanced_stack() {
         let program = program();
@@ -399,6 +431,7 @@ mod tests {
         assert_eq!(rig.state()["returned"], 5);
     }
 
+    /// Handler time is excluded so the shortest timer period preserves worker progress and results.
     #[test]
     fn period_one_timer_never_starves_worker_and_matches_uninterrupted_execution() {
         let program = program();
@@ -440,6 +473,7 @@ mod tests {
         );
     }
 
+    /// Pending IRQs survive timer changes, while duplicate injections coalesce and invalid inputs do nothing.
     #[test]
     fn timer_reconfiguration_and_injection_inside_irq_preserve_pending_work() {
         let program = program();
@@ -487,6 +521,7 @@ mod tests {
         assert_eq!(rig.state()["pending"], json!([]));
     }
 
+    /// A failed fetch records a fault without consuming operands, moving the PC, or ticking time.
     #[test]
     fn fault_retains_worker_pc_and_operands_without_advancing_time() {
         let program = program();
@@ -511,6 +546,7 @@ mod tests {
         assert!(rig.machine.devices.stop().is_none());
     }
 
+    /// IRQ entry at every call boundary preserves execution, and identical inputs reproduce the trace.
     #[test]
     fn every_native_call_boundary_survives_irq_and_replay_is_identical() {
         let program = crate::Program::load("wat", "(module (func $double (param i32) (result i32) local.get 0 i32.const 2 i32.mul) (func (export \"run\") (result i32) i32.const 7 call $double i32.const 3 i32.add))", false, "run", &[]).unwrap();
@@ -569,6 +605,7 @@ mod tests {
         assert_eq!(trace(), trace());
     }
 
+    /// Event retention stays bounded and displayed handler addresses match native instruction bytes.
     #[test]
     fn events_are_bounded_and_irq_listing_uses_real_byte_pcs() {
         let program = program();
@@ -591,6 +628,7 @@ mod tests {
         }
     }
 
+    /// Root return retains the worker result and counts as a completed quantum without stopping the device.
     #[test]
     fn worker_root_return_keeps_result_and_counts_terminal_quantum() {
         let program = program();

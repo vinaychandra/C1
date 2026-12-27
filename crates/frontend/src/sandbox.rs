@@ -1,3 +1,10 @@
+//! Contain the local rustc/linker process and validate its Wasm output.
+//!
+//! Compilation writes a wrapped snippet into a private temporary directory,
+//! resolves the trusted installed toolchain, then launches it under a default-deny
+//! macOS profile. Source diagnostics and output reads are bounded; CPU, file-size,
+//! and wall-time limits do not provide a hard RAM quota.
+
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::os::unix::process::CommandExt;
@@ -10,14 +17,20 @@ use wasmparser::{Validator, WasmFeatures};
 
 use crate::{PRELUDE_LINES, SNIPPET_FILE, source};
 
+/// Maximum submitted source size in bytes, checked before creating work files.
 const MAX_SOURCE: usize = 64 * 1024;
+/// Per-file output limit in bytes, also used when reading the resulting module.
 const MAX_FILE: u64 = 8 * 1024 * 1024;
+/// Maximum raw stderr prefix read in bytes before filtering source diagnostics.
 const MAX_DIAGNOSTIC: u64 = 16 * 1024;
+/// Elapsed-time allowance for the sandboxed compiler and linker process group.
 const WALL: Duration = Duration::from_secs(8);
+/// CPU-time limit in seconds for each compiler or linker subprocess.
 const CPU: u64 = 5;
 
-// No broad system, home, or working-directory read rules. Apple's cached
-// libraries load from the dyld shared cache without opening system source files.
+/// Default-deny policy granting toolchain reads and private work-directory writes.
+/// No network or broad home/system reads are allowed; cached Apple libraries load
+/// from dyld's shared cache, and the literal root read grants no descendants.
 const PROFILE: &str = r#"
 (version 1)
 (deny default)
@@ -31,6 +44,8 @@ const PROFILE: &str = r#"
 (allow sysctl-read)
 "#;
 
+/// Compile in temporary storage and reject output outside the C1 feature profile.
+/// Temporary source, runtime, diagnostics, and output are removed on return.
 pub(crate) fn compile(snippet: &str, optimized: bool) -> Result<Vec<u8>> {
     ensure!(snippet.len() <= MAX_SOURCE, "Rust snippet exceeds 64 KiB");
     let work = tempfile::Builder::new().prefix("c1-rust-").tempdir()?;
@@ -51,8 +66,8 @@ pub(crate) fn compile(snippet: &str, optimized: bool) -> Result<Vec<u8>> {
     Ok(wasm)
 }
 
-// Resolve the trusted installed toolchain before the sandbox. Do not run the
-// rustup proxy under the sandbox or pass it any snippet data.
+/// Resolve trusted rustc, sysroot, and rust-lld paths before entering the sandbox.
+/// The rustup proxy receives no snippet data; a missing Wasm target is an error.
 fn toolchain() -> Result<(PathBuf, PathBuf, PathBuf)> {
     let output = Command::new("rustup")
         .args(["which", "rustc"])
@@ -87,6 +102,9 @@ fn toolchain() -> Result<(PathBuf, PathBuf, PathBuf)> {
     Ok((rustc, sysroot, linker))
 }
 
+/// Run rustc with line tables, a cleared environment, and bounded resources.
+/// A timeout or wait error kills the process group; compiler failures expose only
+/// filtered snippet diagnostics, not the full linker command or stderr log.
 fn run(dir: &Path, rustc: &Path, sysroot: &Path, linker: &Path, optimized: bool) -> Result<()> {
     let diagnostics = dir.join("diagnostics");
     let error_log = File::create_new(&diagnostics)?;
@@ -184,8 +202,8 @@ fn run(dir: &Path, rustc: &Path, sysroot: &Path, linker: &Path, optimized: bool)
     }
 }
 
-// The full stderr may contain host paths and the internal linker command.
-// Only surface short diagnostics referring to the submitted source file.
+/// Keep only snippet-prefixed diagnostics and restore submitted line numbers.
+/// Other stderr lines may contain host paths or internal linker commands.
 fn snippet_diagnostics(bytes: &[u8]) -> String {
     let log = String::from_utf8_lossy(bytes);
     let mut out = String::new();
@@ -209,6 +227,8 @@ fn snippet_diagnostics(bytes: &[u8]) -> String {
     out
 }
 
+/// Set identical soft and hard process limits using an async-signal-safe syscall.
+/// `max` uses the resource's native units; syscall failures abort child setup.
 fn limit(resource: libc::c_int, max: u64) -> io::Result<()> {
     let limit = libc::rlimit {
         rlim_cur: max,
@@ -221,12 +241,15 @@ fn limit(resource: libc::c_int, max: u64) -> io::Result<()> {
     }
 }
 
+/// Read at most `max` bytes, allowing diagnostic logs to be truncated safely.
 fn read_prefix(path: &Path, max: u64) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     File::open(path)?.take(max).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
+/// Read an entire output file or reject it if it exceeds `max` bytes.
+/// One extra byte distinguishes an exact-limit file from truncated output.
 fn read_capped(path: &Path, max: u64) -> Result<Vec<u8>> {
     let bytes = read_prefix(path, max + 1)?;
     ensure!(

@@ -1,49 +1,81 @@
+//! Role-aware routes, retirement, and core-local containment.
+//!
+//! [`Contexts::yield_now`] follows a registered scheduler route without creating
+//! new authority. [`Contexts::exit`] retires first, then selects a scheduler or
+//! local idle destination; missing mandatory destinations stop issue.
+
 use super::*;
 
 /// Trusted CPU containment reports, not guest-selectable trap causes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum FatalReason {
+    /// Unclassified trusted containment report.
     Unspecified = 0,
+    /// Outgoing execution lacks a valid protected context.
     InvalidOutgoing = 1,
+    /// State preservation or a nonwrapping continuation counter failed.
     Preservation = 2,
+    /// A mandatory dispatch route cannot be used.
     MandatoryRoute = 3,
+    /// Loading the selected handler failed.
     HandlerLoad = 4,
+    /// Handler state does not permit the requested nonreturning path.
     HandlerState = 5,
+    /// Boot state refers to an invalid address.
     BootAddress = 8,
+    /// Reading boot state failed.
     BootRead = 9,
+    /// Boot state failed validation.
     BootState = 10,
+    /// The active IRQ continuation or its required recovery was lost.
     LostIrqContinuation = 11,
+    /// Retirement left no eligible scheduler or local idle context.
     NoRetirementDestination = 12,
 }
 
+/// Immutable admission role constraining how a context may be dispatched.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Role {
+    /// Ordinary schedulable execution, including scheduler code.
     Worker,
+    /// Same-domain synchronous fault handler.
     Recovery,
+    /// Persistent IRQ handler pinned to this zero-based core index.
     Irq(usize),
+    /// Retirement fallback pinned to this zero-based core index.
     Idle(usize),
 }
+/// Dispatch registration key; a route never grants general scheduling authority.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Route {
+    /// Scheduler destination for one outgoing context lifetime.
     Scheduler(ContextId),
+    /// Optional recovery destination for one domain lifetime.
     Fault(DomainId),
+    /// Persistent interrupt handler for a core.
     Irq(usize),
+    /// Core-local fallback when no designated scheduler is eligible.
     Idle(usize),
+    /// Ordinary scheduler selected by final IRQ scheduling on a core.
     IrqScheduler(usize),
 }
 /// Trusted resource subsystem evidence; never supplied by guest operands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Withdrawal {
+    /// Resource withdrawal has not completed; retirement must refuse.
     Pending,
+    /// The trusted adapter completed withdrawal under the same serialized commitment.
     Complete,
 }
 
 impl Contexts {
+    /// Stop issue on one core after a trusted preservation, load, or routing failure.
     pub fn contain(&mut self, core: usize, reason: FatalReason) -> Transition {
         self.boot = false;
         self.fatal(core, reason as u8)
     }
+    /// Add role checks to basic eligibility, excluding IRQ entries and idle recovery handlers.
     pub(super) fn ordinary_eligible(&self, core: usize, target: ContextId) -> bool {
         self.eligible(core, target)
             && matches!(
@@ -56,6 +88,7 @@ impl Contexts {
                 _ => true,
             }
     }
+    /// Validate destination role and route affinity without promising immediate availability.
     fn route_valid(&self, route: Route, target: ContextId) -> bool {
         let Some(t) = self.contexts.get(&target) else {
             return false;
@@ -92,6 +125,7 @@ impl Contexts {
             }
         }
     }
+    /// Install a role-checked route during trusted boot, without guest permission checks.
     pub fn provision_route(&mut self, route: Route, target: ContextId) -> Result<(), Status> {
         if !self.boot || !self.route_valid(route, target) {
             return Err(Status::Unavailable);
@@ -99,7 +133,8 @@ impl Contexts {
         self.routes.insert(route, target);
         Ok(())
     }
-    /// Change future routing only. Existing accepted events retain their handler.
+    /// Change future routing under current route and destination authority.
+    /// Only owners change fault registration; accepted events retain their handler.
     pub fn bind_route(&mut self, core: usize, route: Route, target: Option<ContextId>) -> Status {
         self.boot = false;
         let Some(actor) = self.actor(core) else {
@@ -149,12 +184,15 @@ impl Contexts {
         self.routes.insert(route, target);
         Status::Success
     }
+    /// Inspect core-local `(interrupt_enabled, irq_active)` through the trusted host API.
     pub fn masks(&self, core: usize) -> Option<(bool, bool)> {
         self.cores.get(core).map(|c| (c.ie, c.ia))
     }
+    /// Inspect the core's latched containment reason, if any.
     pub fn fatal_reason(&self, core: usize) -> Option<u8> {
         self.cores.get(core).and_then(|c| c.fatal)
     }
+    /// Clear the core's execution assignment and delivery enable without touching other cores.
     pub(super) fn fatal(&mut self, core: usize, reason: u8) -> Transition {
         if let Some(c) = self.cores.get_mut(core) {
             c.fatal = Some(reason);
@@ -163,6 +201,7 @@ impl Contexts {
         }
         Transition::Fatal(reason)
     }
+    /// Dispatch only the caller's designated scheduler, refusing during an active IRQ episode.
     pub fn yield_now(&mut self, core: usize) -> Transition {
         self.boot = false;
         if self.actor(core).is_none() {
@@ -180,6 +219,7 @@ impl Contexts {
         }
         self.dispatch_ordinary(core, target)
     }
+    /// Retire a context and detach faults; a retiring handler also retires its accepted worker.
     pub(super) fn retire_context(&mut self, context: ContextId) {
         let Some(w) = self.contexts.get_mut(&context) else {
             return;
@@ -203,6 +243,8 @@ impl Contexts {
             self.retire_context(f.worker);
         }
     }
+    /// Choose the outgoing context's scheduler, then local idle, or contain the core.
+    /// A successful mandatory handoff enables interrupt delivery.
     pub(super) fn retirement_destination(&mut self, core: usize, from: ContextId) -> Transition {
         let target = [
             self.routes.get(&Route::Scheduler(from)),
@@ -232,6 +274,8 @@ impl Contexts {
         self.retire_context(from);
         self.retirement_destination(core, from)
     }
+    /// Release an authorized terminated lifetime and recycle only a fresh generation.
+    /// Generation exhaustion permanently removes the slot from reuse.
     pub fn release_context(&mut self, core: usize, target: ContextId) -> Status {
         self.boot = false;
         let Some(actor) = self.actor(core) else {
@@ -265,7 +309,9 @@ impl Contexts {
         })
     }
 
-    /// Caller must serialize the resource withdrawal with this commitment.
+    /// Retire every context in an authorized domain after trusted resource withdrawal.
+    /// Caller must serialize withdrawal with this commitment and inspect affected cores:
+    /// success does not imply that the invoking context is still running.
     pub fn retire_domain(
         &mut self,
         core: usize,

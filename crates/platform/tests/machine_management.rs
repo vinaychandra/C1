@@ -1,3 +1,6 @@
+//! Native authority changes and publication of memory backing. Tests separate
+//! operands already loaded into a context from protected state rechecked at commit.
+
 #[path = "support/irq.rs"]
 mod irq;
 
@@ -10,7 +13,7 @@ use c1_platform::{
     ownership::{AddressWidth, Rights, Width},
 };
 
-/// The caller takes its inputs from RAM, yields, then uses its protected slots, not the changed buffer.
+/// The resumed grant uses saved operands, not the changed RAM buffer, but must honor a sibling's authority drop.
 #[test]
 fn c5_c8_native_grant_rechecks_authority_without_reloading_operands() {
     for (drop, stale, high) in [
@@ -142,6 +145,7 @@ fn c5_c8_native_grant_rechecks_authority_without_reloading_operands() {
     }
 }
 
+/// A live grant blocks surrender; after revocation, exhausted backing leaves only the second page absent.
 #[test]
 fn m5_native_surrender_and_reacquire_are_independent_page_commits() {
     const GET: u32 = 0x20000000;
@@ -266,6 +270,7 @@ fn m5_native_surrender_and_reacquire_are_independent_page_commits() {
     );
 }
 
+/// Replaying a spent growth or remap plan refuses without changing the committed size or preserved data.
 #[test]
 fn backing_plans_cannot_retarget_or_replay_growth_and_remap() {
     for remap in [false, true] {
@@ -332,6 +337,7 @@ fn backing_plans_cannot_retarget_or_replay_growth_and_remap() {
     }
 }
 
+/// Builds a `run` entry with enough operand headroom for management requests and their status results.
 fn program(words: &[u32], params: usize) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -347,6 +353,7 @@ fn program(words: &[u32], params: usize) -> Image {
     image
 }
 
+/// Null management operands commit a refusal status but do not consume the sentinel below them.
 #[test]
 fn assigned_management_forms_refuse_null_instead_of_trapping() {
     for (form, n) in [(2, 3), (3, 2), (0x30, 4), (0x32, 2), (0x33, 3), (0x34, 3)] {

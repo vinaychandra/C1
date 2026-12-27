@@ -2,17 +2,27 @@
 //! never pointers to mutable descriptors, images, argument bundles or stacks.
 use super::*;
 
+/// Exact private worker initialization retained behind a one-use owner approval.
 struct Plan<'a> {
+    /// Context service approval consumed at publication.
     approval: ApprovalId,
+    /// Owner lifetime captured from the approving resident.
     owner: DomainId,
+    /// Approved entry, argument, stack tokens, role, and feature manifest.
     spec: ContextSpec,
+    /// Preflighted CPU that becomes the new resident without reconstruction.
     cpu: Cpu<'a>,
+    /// Admitted native image borrowed for the new resident's lifetime.
     image: &'a Image,
+    /// Operand capacity in eight-byte slots.
     capacity: usize,
+    /// Enabled CPU instruction features.
     features: u64,
 }
+/// Pending creations indexed by the context service's raw approval identity.
 #[derive(Default)]
 pub(super) struct Plans<'a> {
+    /// Initialized plans retained on refusal and removed on successful creation.
     pending: BTreeMap<u64, Plan<'a>>,
 }
 

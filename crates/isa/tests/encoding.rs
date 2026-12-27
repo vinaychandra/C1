@@ -1,9 +1,12 @@
+//! Encoding boundary tests that separate byte transport, word validity and record inspection.
+
 use c1_isa::{
     DEFAULT_FEATURES, decode_hex_word, decode_words_le, disassemble, encode_hex_word,
     encode_words_le, validate_word,
 };
 use std::collections::BTreeMap;
 
+/// Relative addresses reject wraparound and include the final byte of multi-cell records.
 #[test]
 fn record_addresses_use_the_aligned_pc_and_check_the_full_span() {
     use c1_isa::{branch_target, record_address};
@@ -32,6 +35,7 @@ fn record_addresses_use_the_aligned_pc_and_check_the_full_span() {
     assert_eq!(branch_target(1, 0), None);
 }
 
+/// Reference extended forms decode record cells with the correct operand units and widths.
 #[test]
 fn section_2_5_extended_examples_resolve_at_the_reference_pc() {
     for (word, address, first, second, name) in [
@@ -129,6 +133,7 @@ fn section_2_5_extended_examples_resolve_at_the_reference_pc() {
     }
 }
 
+/// Moving atomic operands into a record must not change the operation or width mnemonic.
 #[test]
 fn inline_and_extended_atomics_share_the_same_variant_names() {
     for variant in 0..63 {
@@ -140,6 +145,7 @@ fn inline_and_extended_atomics_share_the_same_variant_names() {
     }
 }
 
+/// Missing record cells remain diagnosable separately from present but malformed operands.
 #[test]
 fn disassembly_distinguishes_absent_records_from_illegal_contents() {
     assert_eq!(
@@ -183,6 +189,7 @@ fn disassembly_distinguishes_absent_records_from_illegal_contents() {
     }
 }
 
+/// Primary-byte coverage keeps reserved holes closed without gating base memory operations.
 #[test]
 fn every_primary_has_the_expected_candidate_assignment() {
     for op in 0..=255 {
@@ -212,6 +219,7 @@ fn every_primary_has_the_expected_candidate_assignment() {
     }
 }
 
+/// Inline validation rejects bad counts, alignment and padding before any operand access.
 #[test]
 fn inline_operands_enforce_reserved_bits_counts_alignment_and_trap_codes() {
     for op in [1, 3, 0x1a, 0x1e, 0x59, 0x5c, 0xc0] {
@@ -242,6 +250,7 @@ fn inline_operands_enforce_reserved_bits_counts_alignment_and_trap_codes() {
     }
 }
 
+/// Inline examples expose signed immediates, biased counts and packed memory indices.
 #[test]
 fn section_2_5_inline_examples_render_operands() {
     for (word, name) in [
@@ -275,6 +284,7 @@ fn section_2_5_inline_examples_render_operands() {
     }
 }
 
+/// Every numeric selector is checked against every low feature mask, including reserved padding.
 #[test]
 fn numeric_selector_spaces_are_exact_and_feature_gated() {
     for selector in 0..=255 {
@@ -309,6 +319,7 @@ fn numeric_selector_spaces_are_exact_and_feature_gated() {
     }
 }
 
+/// Exhaustive system selector/form pairs prevent reserved encodings from acquiring meanings.
 #[test]
 fn system_forms_use_only_assigned_selectors_and_field_values() {
     for selector in 0..=255 {
@@ -339,6 +350,7 @@ fn system_forms_use_only_assigned_selectors_and_field_values() {
     }
 }
 
+/// A local access retains its word bits through hex and little-endian byte transport.
 #[test]
 fn local_get_example_round_trips() {
     let word = decode_hex_word("0x20000007").unwrap();
@@ -356,6 +368,7 @@ fn local_get_example_round_trips() {
     assert_eq!(disassemble(word, 0, &BTreeMap::new()), "local.get 7");
 }
 
+/// Transport accepts structurally complete raw words even when instruction validation rejects them.
 #[test]
 fn transport_rejects_malformed_words_without_validating_opcodes() {
     for invalid in [

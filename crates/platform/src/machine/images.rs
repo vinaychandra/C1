@@ -1,37 +1,60 @@
-//! Serialized image policy: approved portable producer output only, private-storage
-//! whole-launch bindings (no imports/shared resources), and future-resolution replacement.
-//! Executions are isolated native Machines, not hot patches to resident CPUs. Rc leases
-//! protect real outstanding native returns; they do not model DMA or hardware sealing.
+//! Seal an approved launch and choose the version used by future callers.
+//!
+//! A resolved launch keeps its image alive until the last user returns. Replacing
+//! the binding never rewrites a running CPU's code. Each launch runs in a separate
+//! machine with private storage; this path does not link imports or share resources.
+
 use super::*;
 use crate::admission::{Admission, Binding, Execution, Launch};
 use std::rc::Rc;
 
+/// Approved portable launch awaiting a matching native seal request.
 struct Staging {
+    /// Domain whose image authority governs sealing.
     owner: DomainId,
+    /// Exact one-use approval paired with the staging reference.
     approval: u64,
+    /// Captured package, producer, entry, and arguments.
     launch: Launch,
 }
+/// Sealed launch retained while bindings or resolved executions still refer to it.
 struct Sealed {
+    /// Domain lifetime controlling image use and retirement.
     owner: DomainId,
+    /// Immutable launch selected when a new binding is created.
     launch: Launch,
+    /// Outstanding resolutions keep this lease above its registry-only count.
     lease: Rc<()>,
 }
+/// The version a caller will receive the next time it resolves this binding.
 struct Bound {
+    /// Domain whose current image authority governs replacement and retirement.
     owner: DomainId,
+    /// Sealed image selected by the current binding version.
     image: u64,
+    /// Admission service binding carrying version and reset-epoch checks.
     binding: Binding,
+    /// Prevents retirement while a resolved proposal or its execution remains live.
     lease: Rc<()>,
 }
+/// Protected image registry and one-use plans for private whole-launch bindings.
 #[derive(Default)]
 pub(super) struct Plans {
+    /// Trusted producer policy and binding validation service.
     admission: Admission,
+    /// Monotonic counter shared by all tagged image references.
     next: u64,
+    /// Approved launches awaiting sealing.
     staging: BTreeMap<u64, Staging>,
+    /// Sealed image lifetimes available for binding.
     sealed: BTreeMap<u64, Sealed>,
+    /// Binding approval mapped to its exact owner and sealed image.
     plans: BTreeMap<u64, (DomainId, u64)>,
+    /// Live versioned bindings indexed by guest-visible identity.
     bound: BTreeMap<u64, Bound>,
 }
 impl Plans {
+    /// Allocate a tagged image reference without reusing an exhausted identity space.
     fn id(&mut self) -> Result<u64, Status> {
         let next = self
             .next
@@ -45,11 +68,15 @@ impl Plans {
 /// A trusted resolved proposal retains both the selected version and binding lifetime.
 /// Its native execution borrows this lease, including all private return frames.
 pub struct ImageResolution {
+    /// Launch captured at resolution, unaffected by later binding replacement.
     launch: Launch,
+    /// Keeps the selected sealed image alive through borrowed execution.
     _image: Rc<()>,
+    /// Keeps the resolved binding lifetime alive through borrowed execution.
     _binding: Rc<()>,
 }
 impl ImageResolution {
+    /// Start a separate native execution borrowing this proposal's retained leases.
     pub fn start(&self) -> Result<Execution<'_>, String> {
         self.launch.start()
     }
@@ -111,6 +138,7 @@ impl Machine<'_> {
         self.images.plans.insert(plan, (owner, image));
         Ok(plan)
     }
+    /// Inspect the current binding version only while owner and admission epoch remain valid.
     pub fn image_binding_version(&self, binding: u64) -> Option<u64> {
         let b = self.images.bound.get(&binding)?;
         if !self.contexts.domain_live(b.owner) || b.binding.resolve().is_err() {
@@ -135,6 +163,7 @@ impl Machine<'_> {
             _binding: b.lease.clone(),
         })
     }
+    /// Seal, bind, replace, or retire after live authority and outstanding-lease checks.
     pub(super) fn images_request(
         &mut self,
         id: ContextId,

@@ -1,5 +1,9 @@
+//! Call entry, return placement, and start ordering, with byte-accurate stack preflight checks.
+
 use c1_cpu::Cpu;
 use c1_isa::{Function, Image, Signature, Ty};
+
+/// Gives the root caller a declared peak of eight operand slots; tests append any callees.
 fn image(words: Vec<u32>) -> Image {
     let mut i = Image {
         words,
@@ -12,6 +16,8 @@ fn image(words: Vec<u32>) -> Image {
     i.exports.insert("run".into(), 0);
     i
 }
+
+/// The two placed results reach the root in order, with no tail-call frame left behind.
 #[test]
 fn tail_preflight_and_placed_return() {
     let mut i = image(vec![
@@ -33,6 +39,8 @@ fn tail_preflight_and_placed_return() {
     assert_eq!(c.depth, 0);
     assert_eq!(c.result, Some(vec![7, 8]));
 }
+
+/// The export reads the global written by start, which receives the initial PC.
 #[test]
 fn start_runs_before_export() {
     let mut i = image(vec![
@@ -52,6 +60,8 @@ fn start_runs_before_export() {
     }
     assert_eq!(c.result, Some(vec![42]));
 }
+
+/// A missing 24-byte control frame preserves the binding pair; with space, the call returns 42.
 #[test]
 fn binding_pair_calls_and_limits() {
     let mut i = image(vec![
@@ -83,6 +93,8 @@ fn binding_pair_calls_and_limits() {
     }
     assert_eq!(c.result, Some(vec![42]));
 }
+
+/// An oversized callee reports an eight-byte operand deficit and zero control deficit before entry.
 #[test]
 fn overflow_preserves_state_and_reports_both_deficits() {
     let mut i = image(vec![0x18000001]);

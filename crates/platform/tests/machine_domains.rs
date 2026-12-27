@@ -1,9 +1,13 @@
+//! Native domain launch and route binding. The tests follow created roots into
+//! execution and verify route changes through yield, fault delivery and IRQ return.
+
 use c1_cpu::Config;
 use c1_isa::{Function, Image, Ty};
 use c1_platform::{contexts::*, devices::Devices, machine::*};
 #[path = "support/irq.rs"]
 mod irq;
 
+/// Builds a `run` entry with 64-bit slots for launch or routing operands.
 fn image(words: &[u32], params: usize) -> Image {
     let mut image = Image {
         words: words.to_vec(),
@@ -18,9 +22,11 @@ fn image(words: &[u32], params: usize) -> Image {
     image.exports.insert("run".into(), 0);
     image
 }
+/// Pairs one protected power with the exact scope under test.
 fn permission(power: Power, scope: Scope) -> Permission {
     Permission { power, scope }
 }
+/// Installs a resident context with the requested role so route checks use real destinations.
 fn provision<'a>(
     m: &mut Machine<'a>,
     domain: DomainId,
@@ -39,6 +45,7 @@ fn provision<'a>(
     )
     .unwrap()
 }
+/// Boots a caller with an approved child launch and authority scoped to that launch.
 fn launch_rig<'a>(
     caller_image: &'a Image,
     child_image: &'a Image,
@@ -76,6 +83,7 @@ fn launch_rig<'a>(
     (m, owner, caller, launch)
 }
 
+/// A single launch installs a runnable root with no inherited scheduling power and cannot be replayed.
 #[test]
 fn native_domain_creation_publishes_a_runnable_root_and_rejects_replay() {
     let caller_image = image(&[0xe0300001, 0x02000001, 0x02000001, 0xe0300001], 2);
@@ -142,6 +150,7 @@ fn native_domain_creation_publishes_a_runnable_root_and_rejects_replay() {
     );
 }
 
+/// Dropping launch-scoped power turns the loaded request into a refusal at the next PC.
 #[test]
 fn native_launch_rechecks_current_authority() {
     let caller_image = image(&[0xe0300001], 1);
@@ -157,6 +166,7 @@ fn native_launch_rechecks_current_authority() {
     assert_eq!(m.cpu(caller).unwrap().pc, 4);
 }
 
+/// A launch spent through protected host setup cannot publish a resident via the native adapter afterward.
 #[test]
 fn native_launch_rejects_approval_consumed_outside_machine() {
     let caller_image = image(&[0xe0300001], 1);
@@ -169,6 +179,7 @@ fn native_launch_rejects_approval_consumed_outside_machine() {
     assert!(m.created_domain_root(domain.raw()).is_none());
 }
 
+/// Refusal by one domain leaves the same launch available to a second domain with launch power.
 #[test]
 fn denied_launch_remains_available_to_an_authorized_caller() {
     let caller_image = image(&[0xe0300001], 1);
@@ -226,6 +237,7 @@ fn denied_launch_remains_available_to_an_authorized_caller() {
     assert!(m.created_domain_root(stack[0]).is_some());
 }
 
+/// A worker's next native yield executes the newly bound scheduler, not just an updated route record.
 #[test]
 fn native_scheduler_binding_is_used_by_real_yield() {
     let caller_image = image(&[0xe0300023], 3);
@@ -270,6 +282,7 @@ fn native_scheduler_binding_is_used_by_real_yield() {
     assert_eq!(m.cpu(scheduler).unwrap().stack, [99]);
 }
 
+/// Removing the optional recovery route makes the next fault retire the worker and use its scheduler.
 #[test]
 fn native_null_fault_handler_unbinds_future_delivery() {
     let caller_image = image(&[0xe0300023, 0xffffffff], 3);
@@ -304,6 +317,7 @@ fn native_null_fault_handler_unbinds_future_delivery() {
     assert_eq!(m.contexts.state(caller), Some(State::Terminated));
 }
 
+/// After a refused scheduler change, native yield still reaches the original destination.
 #[test]
 fn native_scheduler_refusals_preserve_the_mandatory_route() {
     let caller_image = image(&[0xe0300023], 3);
@@ -369,6 +383,7 @@ fn native_scheduler_refusals_preserve_the_mandatory_route() {
     }
 }
 
+/// Removing the handler route leaves the already accepted occurrence and worker visible to recovery.
 #[test]
 fn native_null_handler_does_not_redirect_an_accepted_fault() {
     let worker_image = image(&[0xffffffff], 0);
@@ -405,6 +420,7 @@ fn native_null_handler_does_not_redirect_an_accepted_fault() {
     );
 }
 
+/// The owner's recovery context becomes the actual fault destination; a foreign caller or wrong role is refused.
 #[test]
 fn native_fault_registration_is_owner_only_and_requires_recovery_role() {
     let caller_image = image(&[0xe0300023, 0xffffffff], 3);
@@ -445,6 +461,7 @@ fn native_fault_registration_is_owner_only_and_requires_recovery_role() {
     }
 }
 
+/// A controller interrupt reaches the newly bound handler, then `IRQ.SCHEDULE` uses the bound scheduler.
 #[test]
 fn native_irq_and_irq_scheduler_routes_drive_controller_dispatch() {
     use c1_platform::devices::{Bank, BankRights};
@@ -509,6 +526,7 @@ fn native_irq_and_irq_scheduler_routes_drive_controller_dispatch() {
     assert_eq!(m.cpu(scheduler).unwrap().stack, [99]);
 }
 
+/// Core routes refuse wrong roles, wide core IDs, null targets and dropped authority.
 #[test]
 fn native_core_routes_check_roles_core_width_and_mandatory_unbind() {
     let caller_image = image(&[0xe0300023], 3);

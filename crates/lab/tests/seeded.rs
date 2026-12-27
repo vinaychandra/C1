@@ -1,3 +1,6 @@
+//! Seeded comparison of baseline and extension C1 code with an independent Node Wasm engine.
+//! Each replay checks exact result bits or a trap cause, and memory cases compare the entire page even on a trap.
+
 use c1_cpu::{Config, Cpu};
 use c1_isa::{BULK, DIV, FP, Image};
 use c1_translate::translate_with_features;
@@ -6,6 +9,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+/// Runs the batch oracle with a ten-second deadline and checks the output size before parsing snapshots.
 fn node(batch: Value) -> Value {
     // Files avoid pipe backpressure for whole-memory snapshots. The deadline also
     // kills a regression that accidentally generates a nonterminating Wasm loop.
@@ -56,9 +60,10 @@ struct Batch {
     calls: Vec<Value>,
 }
 
-// Fixed xorshift stream: no OS entropy, dependencies, or profile-dependent overflow.
+/// Fixed xorshift stream with no OS entropy or profile-dependent overflow.
 struct Rng(u64);
 impl Rng {
+    /// Advances the stream by one word so the same seed reproduces the same fixtures.
     fn next(&mut self) -> u64 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
@@ -67,10 +72,12 @@ impl Rng {
     }
 }
 
+/// Describes an export call with decimal-string argument bits and an optional memory snapshot.
 fn invocation(entry: &str, width: u32, args: &[u64], memory: bool) -> Value {
     json!({"entry":entry, "width":width, "args":args.iter().map(u64::to_string).collect::<Vec<_>>(), "memory":memory})
 }
 
+/// Combines seeded operands with arithmetic edges, overlapping copies and nested calls under a deep operand prefix.
 fn corpus() -> Vec<Batch> {
     let mut batches = Vec::new();
     for seed in SEEDS {
@@ -234,10 +241,12 @@ fn corpus() -> Vec<Batch> {
     batches
 }
 
+/// Encodes module bytes or a memory snapshot as hex without changing byte order.
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Runs one native invocation and returns its observation, whether it used an optional word, and its peak call depth.
 fn replay(image: &Image, features: u64, call: &Value) -> (Value, bool, usize) {
     let args: Vec<u64> = call["args"]
         .as_array()
@@ -283,6 +292,7 @@ fn replay(image: &Image, features: u64, call: &Value) -> (Value, bool, usize) {
     panic!("instruction budget exhausted: {call} features={features:#x}");
 }
 
+/// Checks outcomes against Node and uses executed words and call depth to show the profiles took different paths.
 #[test]
 fn seeded_corpus_matches_independent_node_on_both_real_targets() {
     let corpus = corpus();
@@ -383,7 +393,7 @@ fn seeded_corpus_matches_independent_node_on_both_real_targets() {
     );
 }
 
-// Name the failing dimension without dumping two entire 64-KiB memories.
+/// Names the failing field without dumping two entire 64-KiB memories.
 fn compare(actual: &Value, expected: &Value) -> Result<(), &'static str> {
     for field in ["values", "trap", "memory"] {
         if actual[field] != expected[field] {
@@ -396,6 +406,7 @@ fn compare(actual: &Value, expected: &Value) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Changes a native store without changing its return value, then checks that each comparison dimension can fail.
 #[test]
 fn negative_controls_detect_result_trap_and_memory_corruption() {
     let wasm = wat::parse_str(
@@ -435,6 +446,7 @@ fn negative_controls_detect_result_trap_and_memory_corruption() {
     assert_eq!(compare(&corrupt, expected), Err("memory"));
 }
 
+/// Uses a mutable global and a maximum `i64` bit pattern to catch instance reuse or lossy JS number conversion.
 #[test]
 fn batch_oracle_uses_fresh_instances_and_exact_integer_bits() {
     let wasm = wat::parse_str(

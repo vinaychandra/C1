@@ -1,3 +1,6 @@
+//! End-to-end debugger tests against the real loopback HTTP server.
+//! Follows compile, step and inspect requests through session revisions, then exercises IRQ return and rewind.
+
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Read, Write},
@@ -6,14 +9,17 @@ use std::{
     time::Duration,
 };
 
+/// Owns a test server process so it is cleaned up even if an assertion fails.
 struct Server(Child);
 impl Drop for Server {
+    /// Stops and reaps the child before releasing the fixture.
     fn drop(&mut self) {
         let _ = self.0.kill();
         let _ = self.0.wait();
     }
 }
 
+/// Launches the Cargo-built binary on an ephemeral port and reads its bound URL from stdout.
 fn start_server() -> (Server, String) {
     let mut server = Server(
         Command::new(env!("CARGO_BIN_EXE_c1-lab"))
@@ -30,6 +36,7 @@ fn start_server() -> (Server, String) {
     (server, url)
 }
 
+/// Sends one JSON API request with the supplied origin and parses the body, including error responses.
 fn post_api(url: &str, msg: Value, origin: &str) -> Value {
     let addr = url.trim_start_matches("http://");
     let mut stream = TcpStream::connect(addr).unwrap();
@@ -43,6 +50,7 @@ fn post_api(url: &str, msg: Value, origin: &str) -> Value {
     serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
+/// Rejects foreign origins and replaced session IDs, then checks when a breakpoint is eligible to fire again.
 #[test]
 fn loopback_api_rejects_foreign_requests_and_preserves_state() {
     let (_server, url) = start_server();
@@ -87,6 +95,7 @@ fn loopback_api_rejects_foreign_requests_and_preserves_state() {
     assert_eq!(again["steps"], 1);
 }
 
+/// Checks that each wire mode, including legacy aliases, reaches the same caller state by stepping over or out.
 #[test]
 fn loopback_api_accepts_each_step_mode() {
     let (_server, url) = start_server();
@@ -127,6 +136,7 @@ fn loopback_api_accepts_each_step_mode() {
     }
 }
 
+/// Checks that `run` returns from the handler and stops at the worker breakpoint before any worker word executes.
 #[test]
 fn run_from_handler_honors_worker_breakpoint_once_before_fetch() {
     let (_server, url) = start_server();
@@ -147,6 +157,7 @@ fn run_from_handler_honors_worker_breakpoint_once_before_fetch() {
     assert_eq!(send(run)["results"], json!(["9"]));
 }
 
+/// Separates handler and worker PCs and checks that rewinding IRQ boundaries retains earlier worker edits.
 #[test]
 fn interrupt_workbench_steps_both_contexts_and_rewinds_without_losing_data() {
     let (_server, url) = start_server();
@@ -221,6 +232,7 @@ fn interrupt_workbench_steps_both_contexts_and_rewinds_without_losing_data() {
     assert_eq!(state["machine"], p["state"]["machine"]);
 }
 
+/// Rejects invalid limits and rights, then checks that a denied store and injected fetch fault do not survive reset.
 #[test]
 fn machine_permissions_injected_faults_and_profile_limits_are_checked() {
     let (_server, url) = start_server();
@@ -261,6 +273,7 @@ fn machine_permissions_injected_faults_and_profile_limits_are_checked() {
     assert_eq!(run(&run(&failure, "reset"), "run")["stop"], "done");
 }
 
+/// Rejects a foreign session and stale step or verify requests, then confirms the original operand survived.
 #[test]
 fn stale_clients_cannot_edit_another_server_or_advance_unseen_state() {
     let (_first, a) = start_server();
@@ -290,6 +303,7 @@ fn stale_clients_cannot_edit_another_server_or_advance_unseen_state() {
     assert_eq!(result["results"], json!(["3"]));
 }
 
+/// Rejects stale edits and inspections, and checks that valid edits preserve the pause but block verification until reset.
 #[test]
 fn live_edits_are_revision_checked_and_reset_restores_verification() {
     let (_server, url) = start_server();

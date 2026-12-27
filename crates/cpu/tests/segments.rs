@@ -1,5 +1,9 @@
+//! Per-instance data-segment lifetime on the native memory initialization path.
+
 use c1_cpu::Cpu;
 use c1_isa::{Function, Image, Memory};
+
+/// After a drop, one instance can copy zero bytes but only its peer can still read the segment byte.
 #[test]
 fn segment_drop_is_per_instance_and_zero_length_is_valid() {
     let mut i = Image {

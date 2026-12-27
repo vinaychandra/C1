@@ -1,45 +1,74 @@
+//! Serialized wait/notify keyed by original memory and byte offset.
+//!
+//! Aliases at different local addresses share a notification location. Notify,
+//! time advancement and revocation resolve pending records in call order; later
+//! events cannot replace a committed outcome awaiting consumption.
+
 use super::*;
 use access::{REVOKED, fault};
 
+/// Naturally aligned comparison size for an atomic wait.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitWidth {
+    /// Compare four bytes with the low 32 bits of the expected value.
     I32,
+    /// Compare eight bytes with the full expected value.
     I64,
 }
 
+/// Committed wait result, with grant withdrawal represented as a data fault.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitOutcome {
-    Notified,                  // Wasm 0
-    Mismatch,                  // Wasm 1
-    TimedOut,                  // Wasm 2
+    /// A matching notification selected this waiter (Wasm result zero).
+    Notified, // Wasm 0
+    /// Initial memory contents differed from the expectation (Wasm result one).
+    Mismatch, // Wasm 1
+    /// Zero timeout or explicit clock advancement expired the wait (Wasm result two).
+    TimedOut, // Wasm 2
+    /// The borrowed grant was withdrawn before another outcome committed.
     GrantRevoked(AccessFault), // fault, not a Wasm result
 }
 
+/// Immediate result or protected ticket returned by wait registration.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitStart {
+    /// Comparison or zero timeout completed without retaining a wait record.
     Ready(WaitOutcome),
+    /// Registration retained until completion is consumed or explicitly abandoned.
     Pending(WaitId),
 }
 
+/// Failure before a wait has registered or produced an immediate result.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WaitError {
+    /// The aligned read failed its binding, range or backing checks.
     Access(AccessFault),
+    /// Deadline arithmetic or ticket allocation exhausted the model's range.
     Unavailable,
 }
 
+/// Logical wait reference with a write-once outcome, independent of dispatch.
 pub(super) struct Waiter {
+    /// Domain allowed to consume or abandon this record.
     actor: DomainId,
+    /// Original memory and byte offset used for alias-independent notification.
     location: (MemoryId, u64),
+    /// Original grant, window and local page retained for revocation and release checks.
     borrowed: Option<(GrantId, WindowId, u64)>,
+    /// Caller-visible byte address used if withdrawal commits a fault.
     local_address: u64,
+    /// Scalar width encoded in a withdrawal fault.
     width: Width,
+    /// Absolute coordinator time; absent for an indefinite wait.
     deadline: Option<u128>,
+    /// First committed result, retained until consumption or teardown.
     outcome: Option<WaitOutcome>,
 }
 
 impl Ownership {
     /// Value comparison and registration share the publication order with notify,
     /// time advancement and all grant withdrawals. Negative timeout is indefinite.
+    /// Positive timeouts use the coordinator clock's units, not host wall time.
     pub fn wait(
         &mut self,
         actor: DomainId,
@@ -132,6 +161,7 @@ impl Ownership {
             .filter_map(|(&id, waiter)| waiter.outcome.map(|_| id))
     }
 
+    /// Consume a ready result for its active holder, leaving pending records intact.
     pub fn take_wait(
         &mut self,
         actor: DomainId,
@@ -161,6 +191,7 @@ impl Ownership {
         Ok(())
     }
 
+    /// Commit revocation faults only for unresolved waiters borrowing this root grant.
     pub(super) fn cancel_grant_waits(&mut self, original: GrantId) {
         for waiter in self.waits.values_mut() {
             if waiter.outcome.is_none()
@@ -179,6 +210,7 @@ impl Ownership {
         }
     }
 
+    /// Detect pending direct-owner references that prevent page surrender.
     pub(super) fn has_owner_wait(&self, memory: MemoryId, page: u64) -> bool {
         self.waits.values().any(|w| {
             w.outcome.is_none()
@@ -188,6 +220,7 @@ impl Ownership {
         })
     }
 
+    /// Detect pending borrowed references that prevent explicit slot release.
     pub(super) fn has_slot_wait(&self, window: WindowId, slot: u64) -> bool {
         self.waits.values().any(|w| {
             w.outcome.is_none()
@@ -196,6 +229,7 @@ impl Ownership {
         })
     }
 
+    /// Remove all wait records at domain termination, including committed results.
     pub(super) fn discard_domain_waits(&mut self, actor: DomainId) {
         self.waits.retain(|_, w| w.actor != actor);
     }

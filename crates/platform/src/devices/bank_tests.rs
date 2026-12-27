@@ -1,10 +1,14 @@
+//! Bank-access precedence, timer delivery and reset-scope regressions.
+
 use super::*;
 
+/// Give one owner read/write access to a complete built-in bank, including reserved holes.
 fn bank(d: &mut Devices, kind: Bank, owner: u64) -> u64 {
     d.assign_bank(kind, owner, 0..d.bank_extent(kind), BankRights::READ_WRITE)
         .unwrap()
 }
 
+/// Unauthorized requests cannot expose physical diagnostics or bypass exclusive ownership.
 #[test]
 fn checked_access_prioritizes_authority_then_width_alignment_offset_direction() {
     use AccessError::{Denied, Physical};
@@ -39,6 +43,7 @@ fn checked_access_prioritizes_authority_then_width_alignment_offset_direction() 
     );
 }
 
+/// An expired level retriggers until disarmed, and virtual time wraps without a false deadline.
 #[test]
 fn timer_compare_is_ordered_before_completion_and_ticks_wrap() {
     let mut d = Devices::new(2, 0).unwrap();
@@ -67,6 +72,7 @@ fn timer_compare_is_ordered_before_completion_and_ticks_wrap() {
     assert_eq!(d.read(1, t, 0, 8), Ok(0));
 }
 
+/// Warm reset preserves time; confirmed system reset stops issue and records the full reason.
 #[test]
 fn control_stops_issue_and_core_and_system_reset_differ() {
     let mut d = Devices::new(2, 0).unwrap();

@@ -1,7 +1,11 @@
+//! Current-authority, grant-window, and irreversible surrender regressions.
+
 use super::*;
+/// Give each fixture worker distinct entry, argument, and stack tokens without feature needs.
 fn spec(n: u64) -> ContextSpec {
     ContextSpec::worker(n, n, n, 0)
 }
+/// Scope a fixture permission to one exact domain lifetime.
 fn p(power: Power, domain: DomainId) -> Permission {
     Permission {
         power,
@@ -9,6 +13,7 @@ fn p(power: Power, domain: DomainId) -> Permission {
     }
 }
 
+/// A narrow surrender prevents broad redelegation while earlier independent grants survive.
 #[test]
 fn broad_coverage_cannot_bypass_a_surrendered_subscope() {
     let mut m = Contexts::new([0]);
@@ -32,6 +37,7 @@ fn broad_coverage_cannot_bypass_a_surrendered_subscope() {
     assert!(m.has(c, Power::Schedule, Scope::Domain(b))); // prior delegation independent
 }
 
+/// Sibling surrender affects resumed actors immediately, and captured requests stay immutable.
 #[test]
 fn c1_c5_c7_c8_authority_is_current_scoped_and_not_saved() {
     let mut m = Contexts::new([0, 0]);
@@ -82,6 +88,7 @@ fn c1_c5_c7_c8_authority_is_current_scoped_and_not_saved() {
     assert_eq!(m.state(back), Some(State::Suspended));
 }
 
+/// Neither a missing recipient ceiling nor first execution can be bypassed by a valid donor.
 #[test]
 fn grants_reject_amplification_ceiling_violation_and_late_recipient() {
     let mut m = Contexts::new([0, 0]);

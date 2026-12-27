@@ -1,32 +1,58 @@
 //! Structured labels become native jumps; cleanup belongs only to taken edges.
+//!
+//! `Control::lower` tracks validated block heights and reachability. A taken
+//! `br_if` first places label values and drops excess operands, while its untaken
+//! edge skips that cleanup. Loop edges target the header; other exits are patched
+//! when the enclosing frame ends.
 use super::*;
 use wasmparser::BlockType;
 
+/// Label category determining branch destinations and carried values.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    /// Function label, whose end emits a return.
     Root,
+    /// Forward label carrying block results.
     Block,
+    /// Backward label carrying loop parameters.
     Loop,
+    /// Conditional region with a deferred false edge.
     If,
 }
+/// One open Wasm label and its unresolved native edges.
 struct Frame {
+    /// Branch and end behavior of this label.
     kind: Kind,
+    /// Operand height below the label's parameters, in slots.
     base: u32,
+    /// Values carried to a loop header.
     params: u32,
+    /// Values carried to a non-loop label's end.
     results: u32,
+    /// Native word index of the loop header.
     start: usize,
+    /// Forward jump word indices awaiting the label's end.
     exits: Vec<usize>,
+    /// Conditional jump awaiting an else arm or implicit empty arm.
     false_jump: Option<usize>,
+    /// Whether the label was entered from reachable code.
     entry_live: bool,
+    /// Whether a recorded forward edge reaches the label's end.
     end_live: bool,
 }
+/// Per-function label stack and stack-placement accounting.
 pub(super) struct Control {
+    /// Open labels, starting with the function's implicit root.
     frames: Vec<Frame>,
+    /// Whether the next ordinary operation has a reachable incoming edge.
     pub live: bool,
+    /// Parameter and local slots below the operand stack.
     slots: u32,
+    /// Private local index used to evaluate a branch-table selector once.
     scratch: u32,
 }
 impl Control {
+    /// Start a reachable function with its result arity and reserved scratch index.
     pub fn new(slots: u32, results: u32, scratch: u32) -> Self {
         Self {
             frames: vec![Frame {
@@ -45,6 +71,7 @@ impl Control {
             scratch,
         }
     }
+    /// Place carried values, discard intervening operands and emit a taken label edge.
     fn branch(&mut self, e: &mut Emitter, depth: u32, height: u32) -> Result<()> {
         let index = self
             .frames
@@ -72,6 +99,7 @@ impl Control {
         }
         Ok(())
     }
+    /// Return the root result arity, placing multi-value results across the frame first.
     fn ret(&self, e: &mut Emitter, height: u32) -> Result<()> {
         let n = self.frames[0].results;
         if n <= 1 {
@@ -82,6 +110,8 @@ impl Control {
         }
         Ok(())
     }
+    /// Lower a structured operator using its pre-operation operand height.
+    /// Return false for non-control operators; unreachable regions still update labels.
     pub fn lower(
         &mut self,
         e: &mut Emitter,
@@ -212,6 +242,7 @@ impl Control {
 }
 
 impl Emitter {
+    /// Resolve a zero-displacement jump using word indices, rejecting offsets outside S24.
     pub(super) fn patch_jump(&mut self, at: usize, target: usize) -> Result<()> {
         let d = target as i64 - at as i64;
         ensure!((-8388608..8388608).contains(&d), "branch exceeds S24");

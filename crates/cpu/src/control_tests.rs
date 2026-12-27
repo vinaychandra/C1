@@ -1,7 +1,8 @@
-//! Private backing checks must not expose control records through the debugger.
+//! Check that missing stack space or a lost return record cannot destroy the caller.
 use super::*;
 use c1_isa::Function;
 
+/// Build two nested calls with a live caller operand and a larger innermost peak.
 fn nested() -> Image {
     let mut image = Image {
         words: vec![
@@ -20,6 +21,7 @@ fn nested() -> Image {
     image
 }
 
+/// Operand and control deficits are independent and leave the existing caller intact.
 #[test]
 fn s1_refused_nested_calls_preserve_each_private_record_and_operand() {
     let image = nested();
@@ -59,6 +61,7 @@ fn s1_refused_nested_calls_preserve_each_private_record_and_operand() {
     }
 }
 
+/// Missing return backing cannot authorize root exit or consume a pending physical fault.
 #[test]
 fn s4_missing_control_record_is_not_root_authority() {
     let image = nested();

@@ -1,18 +1,30 @@
+//! Interruptible copies with full source staging and page-contained commits.
+//!
+//! [`Ownership::begin_copy`] checks logical ranges and reserves scratch;
+//! [`Ownership::step_copy`] rechecks mappings on each access. Staging the entire
+//! source before writing preserves copy semantics even through hidden aliases.
+
 use super::*;
 use access::{BOUNDS, PROTECTION, fault};
 
+/// Maximum bytes staged or written by one copy step or native bulk write.
 const QUANTUM: usize = 256;
+/// Architectural width encoding for variable-length memory operations.
 const VARIABLE: u8 = 7;
 /// Host scratch ceiling for all concurrent model copies (not a C1 ABI limit).
 pub const MAX_COPY_SCRATCH: usize = 16 * 1024 * 1024;
 
+/// Operand responsible for a bulk-copy access fault.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopySide {
+    /// Read side, staged before any destination write.
     Source,
+    /// Write side, committed in increasing logical-address order.
     Destination,
 }
 
 impl CopySide {
+    /// Permission required by this operand, independent of its alias topology.
     fn rights(self) -> Rights {
         match self {
             Self::Source => Rights::READ,
@@ -20,6 +32,7 @@ impl CopySide {
         }
     }
 
+    /// Attach operand identity and the exact written prefix to an access fault.
     fn fault(self, fault: AccessFault, committed: usize) -> CopyError {
         CopyError::Access {
             side: self,
@@ -29,41 +42,67 @@ impl CopySide {
     }
 }
 
+/// Copy failure, separating architectural access faults from model refusal.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopyError {
+    /// Fault at one operand; already committed destination bytes remain visible.
     Access {
+        /// Operand whose access failed.
         side: CopySide,
+        /// Binding-local address and architectural cause.
         fault: AccessFault,
+        /// Number of destination bytes committed before failure.
         committed: u64,
     },
+    /// Invalid continuation, inactive actor or exhausted model resources.
     Unavailable,
 }
 
+/// Result of range preflight and scratch reservation.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopyStart {
+    /// Empty copy completed without accessing backing or checking page rights.
     Complete,
+    /// Ticket for an operation that must be stepped or abandoned.
     Pending(CopyId),
 }
 
+/// Progress after one bounded copy quantum.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CopyStep {
+    /// Source bytes were staged; no destination bytes have been written yet.
     Staging,
-    Writing { committed: u64 },
+    /// A destination prefix was written and further steps remain.
+    Writing {
+        /// Total destination bytes committed so far.
+        committed: u64,
+    },
+    /// All destination bytes were written and the ticket was consumed.
     Complete,
 }
 
+/// Preflighted logical operand, deliberately retaining no physical frame.
 #[derive(Clone, Copy)]
 struct Range {
+    /// Holder-validated view captured at copy creation.
     binding: Binding,
+    /// First byte address within that view.
     start: u64,
 }
 
+/// Protected continuation spanning source staging and destination publication.
 pub(super) struct CopyState {
+    /// Domain permitted to step or abandon this ticket.
     actor: DomainId,
+    /// Logical source, resolved again for each staging step.
     src: Range,
+    /// Logical destination, resolved again for each writing step.
     dst: Range,
+    /// Total byte count and reserved scratch budget.
     len: usize,
+    /// Source prefix captured so far; complete before writing starts.
     staged: Vec<u8>,
+    /// Destination prefix already committed, in bytes.
     written: usize,
 }
 
@@ -82,6 +121,7 @@ impl CopyState {
 
 impl Ownership {
     /// Commit a single page-contained native fill/init quantum.
+    /// Nonempty input must fit both the current page and the 256-byte quantum.
     pub fn write_bulk(
         &mut self,
         actor: DomainId,
@@ -113,6 +153,8 @@ impl Ownership {
         Ok(())
     }
 
+    /// Validate holder and logical range without touching page backing or rights.
+    /// Empty ranges may start exactly at the logical end.
     fn copy_range(
         &self,
         actor: DomainId,
@@ -236,6 +278,7 @@ impl Ownership {
         Ok(self.copies.remove(&copy).unwrap().written as u64)
     }
 
+    /// Detect retained source or destination references that prevent page reuse.
     pub(super) fn copy_uses_page(&self, target: Target, page: u64) -> bool {
         self.copies.values().any(|c| {
             [c.src, c.dst].into_iter().any(|r| {
@@ -245,6 +288,7 @@ impl Ownership {
         })
     }
 
+    /// Drop a terminated domain's continuations without undoing committed bytes.
     pub(super) fn discard_domain_copies(&mut self, actor: DomainId) {
         self.copies.retain(|_, c| c.actor != actor);
     }
