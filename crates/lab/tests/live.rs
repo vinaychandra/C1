@@ -51,6 +51,70 @@ fn post_api(url: &str, msg: Value, origin: &str) -> Value {
     serde_json::from_str::<Value>(response.split_once("\r\n\r\n").unwrap().1).unwrap()
 }
 
+/// The CLI and loopback server record identical checks from separate machines.
+#[test]
+fn privacy_cli_matches_http() {
+    let output = Command::new(env!("CARGO_BIN_EXE_c1-lab"))
+        .args(["privacy", "inspect", "91"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let (_server, url) = start_server();
+    let options = json!({"decision":"inspect", "sample":91});
+    let report = post_api(&url, json!({"action":"privacy", "options":options}), &url);
+    assert_eq!(report["diagnostic"], 91);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        report
+    );
+}
+
+/// An owner decision changes only the fresh copy, never the scheduler's observations.
+#[test]
+fn privacy_decision_changes_only_the_new_build() {
+    let (_server, url) = start_server();
+    let run = |decision: &str, sample: u32| {
+        post_api(
+            &url,
+            json!({"action":"privacy","options":{"decision":decision,"sample":sample}}),
+            &url,
+        )
+    };
+    let kept = run("keep", 37);
+    let inspected = run("inspect", 37);
+    assert_eq!(inspected["diagnostic"], 37, "{inspected}");
+    assert_eq!(kept.get("diagnostic"), Some(&Value::Null));
+    let events = inspected["events"].as_array().unwrap();
+    let keys: Vec<_> = events
+        .iter()
+        .map(|event| event["key"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        keys,
+        [
+            "suspend",
+            "stack",
+            "redirect",
+            "resume",
+            "fault",
+            "provider",
+            "revoke",
+            "translator",
+            "owner",
+            "original"
+        ]
+    );
+    assert_eq!(&events[..8], &kept["events"].as_array().unwrap()[..8]);
+    assert_eq!(events[9], kept["events"][9]);
+    for i in [1, 2, 4, 5, 6, 7] {
+        assert_eq!(events[i]["outcome"], "denied");
+    }
+    assert!(run("kernel", 37).get("error").is_some());
+    assert_eq!(run("inspect", 0)["diagnostic"], 0);
+    assert_eq!(run("inspect", u32::MAX)["diagnostic"], u32::MAX);
+    assert_eq!(run("keep", 0), kept);
+}
+
 /// The system monitor is shipped by the same binary and carries the same browser guards.
 #[test]
 fn first_boot_page_is_embedded() {

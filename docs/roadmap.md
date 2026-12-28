@@ -41,16 +41,17 @@ will compute honestly.
 
 ## 3. Test privacy and owner control
 
-Give the kernel scheduling powers. Try to inspect a suspended stack, substitute
-a provider, redirect a return or reuse a revoked mapping. Check what the kernel
-can learn from failure reports as well as from successful requests.
+**Exit test passed in the hosted simulator.** [Compare the scheduler’s view with
+the Lab’s](../README.md#test-app-privacy). The scheduler can resume an app, but
+it cannot read its suspended stack, redirect its saved return or read a live
+fault report. A substitute provider fails even with identical code. A withdrawn
+page faults on the next read.
 
-Then let the owner authorize an inspectable build. Changing the privacy contract
-creates a distinct application identity. It does not unlock an existing session.
-
-**Exit test:** the kernel cannot authorize its own replacement translator, and
-the manufacturer cannot veto the owner’s choice. Document what the simulator
-assumes about trust and what the platform actually enforces.
+The kernel can deliver a build, not approve it. The owner can authorize a local
+build even when the factory authority is unavailable. The new privacy contract
+creates a distinct app, not a way into the old session. The host models the
+[trusted owner path](../crates/platform/src/admission/README.md#who-controls-inspection);
+these checks do not establish hardware isolation or rule out timing leaks.
 
 ## 4. Run ordinary software
 

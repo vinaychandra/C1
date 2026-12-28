@@ -112,6 +112,25 @@ For cancellation and timeout the client context reports `outcome` alongside
 its raw return slot (`1` or `2` in the high word). Never interpret these as
 products. See [the two-call example](../os/ipc/README.md) for the page layout.
 
+## Privacy walkthrough
+
+`GET /privacy` plays back a fresh set of simulator checks. For the same recording,
+send this to `POST /api` with the [usual headers](#make-a-first-request):
+
+```json
+{"action":"privacy","options":{"decision":"inspect","sample":37}}
+```
+
+Use `keep` or `inspect` and an unsigned 32-bit sample. `diagnostic` is `null`
+for `keep`; for `inspect` it is the number the new app returned, including zero.
+In `events`, `observation` describes what the named actor received. `evidence`
+is the privileged Lab check. `outcome` concerns the attempted goal: a successful
+read of the scheduler’s own local still fails to reveal the app’s local.
+
+These are independent experiments, not one timeline or a debugger command.
+No board ID, prior session or persistent owner policy participates. Replay and
+navigation use only the returned recording.
+
 ## Compile
 
 `compile` requires `language` and `source`. Use `rust` for a snippet, `wat` for

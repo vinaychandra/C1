@@ -1,0 +1,243 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>C1 Lab · App Privacy</title>
+<style>
+:root {
+  color-scheme: dark;
+  --bg: #111719; --surface: #182023; --well: #141b1e; --raised: #212c30;
+  --line: #354247; --text: #edf3ed; --muted: #a9bab9;
+  --signal: #d4ee91; --signal-bg: #303c27; --blue: #9ed7e7; --red: #ff9f9d;
+  --mono: ui-monospace, 'SF Mono', Consolas, monospace;
+  font: 15px/1.5 'Avenir Next', 'Segoe UI', sans-serif;
+  background: var(--bg); color: var(--text);
+}
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { width: min(100%, 72rem); margin: auto; padding: 20px clamp(12px, 3vw, 36px) 32px; }
+h1, h2, h3, p, dl, dd { margin: 0; }
+h1 { font-size: clamp(25px, 4vw, 34px); letter-spacing: -.035em; line-height: 1.1; }
+h2 { font-size: 20px; line-height: 1.25; }
+h3 { font-size: 15px; }
+a { color: var(--blue); text-underline-offset: 3px; }
+:focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+[hidden] { display: none !important; }
+button, select, input {
+  font: inherit; color: var(--text); background: var(--raised);
+  border: 1px solid var(--line); border-radius: 5px; padding: 5px 10px; min-height: 36px;
+}
+button { cursor: pointer; font-weight: 600; }
+button:disabled { cursor: default; opacity: .5; }
+button:hover:not(:disabled) { border-color: var(--muted); }
+select { min-width: 0; max-width: 100%; }
+#sample { width: 14ch; font-family: var(--mono); }
+.primary { background: var(--signal); border-color: var(--signal); color: #202916; }
+.primary:hover:not(:disabled) { background: #e3f9b8; }
+.mast, .brand, .row { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.mast { justify-content: space-between; margin-bottom: 16px; }
+.mark { font: 700 16px var(--mono); color: var(--signal); border: 1px solid #637657; border-radius: 5px; padding: 8px; }
+.eyebrow, .badge { font: 12px/1.5 var(--mono); }
+.eyebrow { color: var(--muted); text-transform: uppercase; letter-spacing: .09em; }
+.intro { margin-bottom: 14px; max-width: 72ch; }
+.muted { color: var(--muted); }
+.panel { border: 1px solid var(--line); border-radius: 8px; background: var(--surface); }
+.inset { padding: 13px 14px; }
+#status { margin: 8px 0; }
+#status[data-error], #sample-error { color: var(--red); }
+#sample-error:empty { margin: 0; }
+#trace { overflow-wrap: anywhere; }
+#detail { margin-top: 4px; }
+.operation { margin-top: 12px; }
+.badge { color: var(--blue); border: 1px solid var(--line); border-radius: 5px; padding: 2px 7px; text-transform: uppercase; }
+.badge[data-outcome="denied"] { color: var(--red); }
+.badge[data-outcome="allowed"] { color: var(--signal); }
+.comparison { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); border-top: 1px solid var(--line); }
+.comparison > div + div { border-left: 1px solid var(--line); background: var(--well); }
+.comparison h3 { color: var(--blue); margin-bottom: 4px; }
+.comparison > div + div h3 { color: var(--signal); }
+.pair { margin: 0; display: grid; grid-template-columns: 1fr 1fr; gap: 14px; padding: 0 14px 14px; }
+.pair div { min-width: 0; border: 1px solid var(--line); border-top: 2px solid var(--blue); padding: 9px; border-radius: 5px; }
+.pair div + div { border-top-color: var(--signal); }
+.pair dt { font-weight: 600; }
+.pair dd { color: var(--muted); font: 13px/1.6 var(--mono); }
+.pair .sealed { background: repeating-linear-gradient(135deg, transparent 0 6px, #9ed7e709 6px 8px); }
+#diagnostic { display: block; color: var(--signal); }
+.choice { margin-top: 12px; }
+.choice p { margin: 5px 0 10px; max-width: 80ch; }
+.choice label { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
+.notice { margin-top: 12px; max-width: 85ch; }
+@media (max-width: 600px) {
+  button, select, input { min-height: 44px; font-size: 16px; }
+  .comparison { grid-template-columns: minmax(0, 1fr); }
+  .comparison > div + div { border-left: 0; border-top: 1px solid var(--line); }
+}
+</style>
+</head>
+<body>
+<main>
+  <header class="mast">
+    <div class="brand">
+      <span class="mark" aria-hidden="true">C1</span>
+      <div><p class="eyebrow">Phase 3 · Recorded walkthrough</p><h1>App privacy</h1></div>
+    </div>
+    <nav class="row" aria-label="Lab pages"><a href="/boot">First Boot</a><a href="/">Execution workbench</a></nav>
+  </header>
+  <p class="intro">The kernel decides when an app runs. Does that let it see the app’s data? Compare what the kernel gets with what the Lab can see.</p>
+  <div id="playback" class="row inset panel" role="group" aria-label="Recording playback" hidden>
+    <label for="check">Jump to check</label>
+    <select id="check"></select>
+    <button id="previous" type="button">Previous</button>
+    <button id="next" type="button">Next</button>
+    <button id="replay" type="button" title="Return to the first check in this recording">Replay from start</button>
+  </div>
+  <p id="status" class="muted" role="status">Loading recorded checks…</p>
+  <article id="trace" class="panel" aria-labelledby="title" hidden>
+    <header class="inset">
+      <div class="row"><h2 id="title" tabindex="-1"></h2><span id="outcome" class="badge"></span></div>
+      <p id="detail" class="muted"></p>
+      <dl class="operation"><dt class="eyebrow">Operation · <span id="actor"></span></dt><dd id="operation"></dd></dl>
+    </header>
+    <dl class="pair" id="frames" hidden>
+      <div><dt>Scheduler · running</dt><dd>Local 0 → app handle</dd></div>
+      <div class="sealed"><dt>App · suspended</dt><dd>Local 0 → private</dd></div>
+    </dl>
+    <dl class="pair" id="sessions" hidden>
+      <div class="sealed"><dt>Original app</dt><dd id="original-state"></dd><dd>No diagnostic</dd></div>
+      <div><dt>Inspectable copy</dt><dd id="copy-state"></dd><dd id="diagnostic" hidden></dd></div>
+    </dl>
+    <div class="comparison">
+      <div class="inset"><h3>What the actor received</h3><p id="observation"></p></div>
+      <div class="inset"><h3>Privileged Lab check</h3><p id="evidence"></p></div>
+    </div>
+  </article>
+  <section class="choice inset panel" aria-labelledby="choice-title">
+    <h2 id="choice-title">The device owner’s choice</h2>
+    <p class="muted">As the owner, you can approve a local build that reports one number from its own memory. It can’t open the original session. Each choice runs the simulation again.</p>
+    <div class="row">
+      <label for="sample">Demo number <input id="sample" type="text" inputmode="numeric" value="37" autocomplete="off" aria-describedby="sample-note sample-error"></label>
+      <button id="keep" type="button" class="primary">Keep private</button>
+      <button id="inspect" type="button">Authorize inspectable copy</button>
+    </div>
+    <small id="sample-note" class="muted">Use a made-up whole number from 0 to 4,294,967,295, never a real secret.</small>
+    <p id="sample-error" role="alert"></p>
+  </section>
+  <p class="notice muted">This is playback of a recorded simulation, not live instruction stepping. The Lab host is trusted and can see the simulation state; the actor’s report does not include the Lab’s privileged view. No actual device-owner authentication is performed.</p>
+</main>
+<script>
+'use strict';
+const byId = id => document.getElementById(id);
+const fields = ['title', 'detail', 'actor', 'operation', 'observation', 'evidence', 'outcome'];
+const keys = 'suspend stack redirect resume fault provider revoke translator owner original'.split(' ');
+const outcomes = ['allowed', 'denied', 'observed'];
+let recording;
+let position;
+let recordedDecision;
+let busy = false;
+
+function status(message, error = false) {
+  const node = byId('status');
+  node.textContent = message;
+  if (error) node.dataset.error = '';
+  else delete node.dataset.error;
+}
+
+function showDiagnostic(value = null) {
+  const node = byId('diagnostic');
+  node.hidden = value === null;
+  node.textContent = value === null ? '' : `Diagnostic: ${value}`;
+}
+
+function showCheck(index) {
+  const event = recording?.events[index];
+  if (!event) return;
+  position = index;
+  for (const field of fields) byId(field).textContent = event[field];
+  byId('outcome').dataset.outcome = event.outcome;
+  byId('check').value = event.key;
+  byId('previous').disabled = position === 0;
+  byId('next').disabled = position === recording.events.length - 1;
+  const sessions = event.key === 'owner' || event.key === 'original';
+  byId('frames').hidden = !['suspend', 'stack', 'redirect'].includes(event.key);
+  byId('sessions').hidden = !sessions;
+  byId('original-state').textContent = event.key === 'original' ? 'Resumed' : 'Paused';
+  byId('copy-state').textContent = !sessions ? '' : recording.diagnostic === null ? 'Not launched' : 'Separate memory';
+  showDiagnostic(sessions ? recording.diagnostic : null);
+  byId('trace').hidden = false;
+  status(`${recordedDecision === 'inspect' ? 'Inspectable copy' : 'Keep private'} · Check ${position + 1} of ${recording.events.length}`);
+}
+
+byId('check').addEventListener('change', () => showCheck(recording?.events.findIndex(event => event.key === byId('check').value)));
+byId('previous').addEventListener('click', () => showCheck(position - 1));
+byId('next').addEventListener('click', () => showCheck(position + 1));
+byId('replay').addEventListener('click', () => showCheck(0));
+
+function validRecording(data) {
+  return Array.isArray(data?.events) && data.events.length === keys.length &&
+    keys.every((key, index) => {
+      const event = data.events[index];
+      return event?.key === key && fields.every(field => typeof event[field] === 'string') && outcomes.includes(event.outcome);
+    }) && (data.diagnostic === null || Number.isFinite(data.diagnostic));
+}
+
+function setBusy(value) {
+  busy = value;
+  for (const id of ['keep', 'inspect', 'sample']) byId(id).disabled = value;
+}
+
+async function run(sample, decision, startKey) {
+  setBusy(true);
+  recording = null;
+  byId('trace').hidden = true;
+  byId('playback').hidden = true;
+  showDiagnostic();
+  status('Loading recorded checks…');
+  try {
+    const response = await fetch('/api', {
+      method: 'POST', mode: 'same-origin', cache: 'no-store', redirect: 'error',
+      headers: { 'Content-Type': 'application/json', 'X-C1': '1' },
+      body: JSON.stringify({ action: 'privacy', options: { sample, decision } })
+    });
+    if (!response.ok) throw new Error('Privacy request failed');
+    const data = await response.json();
+    if (!validRecording(data)) throw new Error('Invalid recording');
+    recording = data;
+    recordedDecision = decision;
+    const select = byId('check');
+    select.replaceChildren();
+    for (const event of recording.events) {
+      const option = document.createElement('option');
+      option.value = event.key;
+      option.textContent = event.title;
+      select.append(option);
+    }
+    showCheck(keys.indexOf(startKey));
+    byId('playback').hidden = false;
+    if (startKey === 'owner') byId('title').focus();
+  } catch {
+    status('Could not load the privacy recording. Choose an owner action to try again.', true);
+  } finally {
+    setBusy(false);
+  }
+}
+
+function choose(decision) {
+  if (busy) return;
+  const raw = byId('sample').value;
+  const sample = Number(raw);
+  if (!raw || /[^0-9]/.test(raw) || sample > 0xffff_ffff) {
+    byId('sample-error').textContent = 'Enter a whole decimal number from 0 to 4,294,967,295.';
+    byId('sample').focus();
+    return;
+  }
+  byId('sample-error').textContent = '';
+  return run(sample, decision, 'owner');
+}
+
+byId('keep').addEventListener('click', () => choose('keep'));
+byId('inspect').addEventListener('click', () => choose('inspect'));
+run(Number(byId('sample').defaultValue), 'keep', 'stack');
+</script>
+</body>
+</html>

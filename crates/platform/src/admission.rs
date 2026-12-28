@@ -18,6 +18,7 @@
 
 mod boot;
 mod link;
+pub mod owner;
 pub use link::LinkedBinding;
 #[cfg(test)]
 mod tests;
@@ -88,6 +89,7 @@ pub struct Artifact(
 );
 /// Trusted owner policy; strings and structurally compatible signatures alone
 /// cannot authorize a different package, producer, or provider lifetime.
+#[derive(Clone)]
 pub struct Requirement {
     /// Exact portable bytes approved by the host, not a package name or digest.
     pub package: Vec<u8>,

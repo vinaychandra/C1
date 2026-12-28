@@ -5,6 +5,7 @@
 //! run with Node. See [`server`] for the HTTP session and request types.
 
 mod first_boot;
+mod privacy;
 mod server;
 use anyhow::{Context, Result, bail, ensure};
 use c1_lab::{Debugger, Mode, Program, SystemProfile, Translation, verify};
@@ -14,6 +15,7 @@ use std::{env, fs, path::Path};
 const HELP: &str = "c1-lab serve [port]
 c1-lab first-boot [--lifecycle [replacement.rs]]
 c1-lab first-boot --ipc [normal|stale|revoke|failure [left right]]
+c1-lab privacy [keep|inspect [sample]]
 c1-lab run|disasm [--system domain|dispatch|denied|authority|lifecycle|probe | --link MODULE PROVIDER | --relaxed] FILE [export [args...]]
 c1-lab verify FILE [export [args...]]
 FILE: .rs, .wat or .wasm. Quote handles: '$launch' (domain, dispatch, denied, authority),
@@ -37,6 +39,18 @@ fn main() -> Result<()> {
     let mut args = env::args().skip(1);
     let command = args.next().unwrap_or_else(|| "serve".into());
     match command.as_str() {
+        "privacy" => {
+            let decision = match args.next().as_deref() {
+                None | Some("keep") => privacy::Decision::Keep,
+                Some("inspect") => privacy::Decision::Inspect,
+                _ => bail!("{HELP}"),
+            };
+            let sample = args.next().map(|n| n.parse()).transpose()?.unwrap_or(37);
+            ensure!(args.next().is_none(), "{HELP}");
+            let report = privacy::record(privacy::Options { decision, sample })?;
+            println!("{}", serde_json::to_string_pretty(&report)?);
+            return Ok(());
+        }
         "first-boot" => {
             let scenario = args.next();
             if scenario.as_deref() == Some("--ipc") {

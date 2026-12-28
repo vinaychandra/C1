@@ -78,6 +78,22 @@ also covers cancellation and service failure.
 For the same exchange in a terminal, run
 `cargo run --locked -p c1-lab -- first-boot --ipc stale 6 7`.
 
+## Test app privacy
+
+Open [Phase 3 · App privacy](http://127.0.0.1:7321/privacy). The scheduler and
+the paused app both have a local numbered zero. Which one does the scheduler
+read? Choose **Next** to follow the saved return and compare a crash with a
+normal exit. The Lab can check private state that the scheduler never receives.
+
+Enter a made-up number and choose **Authorize inspectable copy**. The copy
+reads that number from its own memory. Choose **Next** to see the original
+resume, then **Keep private** to repeat without a diagnostic. Each choice runs
+fresh simulations; the controls replay their results without touching First Boot.
+
+For the same checks as JSON, run `cargo run --locked -p c1-lab -- privacy inspect 37`.
+See [who controls inspection](crates/platform/src/admission/README.md#who-controls-inspection)
+for the trust assumptions.
+
 ## Follow a call
 
 Select **Rust · function call** and compile without optimization. Use **Step into**

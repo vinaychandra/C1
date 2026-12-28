@@ -19,6 +19,27 @@ The host supplies identity and policy. It can allow an unsigned package to run
 in isolation without giving it a publisher identity or management privileges.
 The simulator does not verify cryptographic signatures or enforce hardware isolation.
 
+## Who controls inspection?
+
+In the [privacy walkthrough](../../../../README.md#test-app-privacy), the kernel
+can submit an inspection build. It cannot approve one. [DevicePolicy](owner.rs)
+keeps the private launch requirements separate from the owner’s choice of a
+second package, build authority and provider. A key from another policy fails.
+The factory supplies defaults but holds no veto. The [owner tests](../../tests/owner.rs)
+also run the local build after the factory’s approval records have expired.
+
+The Lab models two authorities using independent `Admission` roots and the same
+Rust translator. A [small build step](../../../lab/src/privacy/builds.rs) adds
+a memory read to one Wasm template. The copy starts on a fresh machine and
+reports one word. The original, paused inside a call, checks that its own word
+survived. Even for identical Wasm, the privacy term distinguishes app identities.
+
+The simulator trusts the host to provision policy, keep its owner key out of
+the guest and run the approved translator. The browser plays the owner for a
+disposable experiment. Neither the button nor the in-process key authenticates
+a person. This is not a secure boot chain, a test of two independent compilers
+or permission to inspect a running production app.
+
 ## What changes when you replace a function?
 
 Suppose a caller is waiting for version 1 to return when you install version 2.

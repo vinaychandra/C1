@@ -39,6 +39,8 @@ fn boot_images(
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "lowercase")]
 enum Action {
+    /// Run a self-contained experiment, never an operation on a paused session.
+    Privacy { options: crate::privacy::Options },
     /// Start an OS without replacing the editor's live CPU.
     Boot {
         scenario: Option<Scenario>,
@@ -190,10 +192,10 @@ fn header<'r>(req: &'r Request, name: &'static str) -> Option<&'r str> {
 }
 
 /// Require the bound loopback Host and guarded JSON POSTs, rejecting a mismatched Origin.
-/// Only the two embedded pages accept GET; API bodies are capped at two million bytes.
+/// Only embedded pages accept GET; API bodies are capped at two million bytes.
 fn decode(req: &mut Request, addr: &str) -> Result<Option<Action>> {
     ensure!(header(req, "Host") == Some(addr), "Invalid host");
-    if req.method() == &Method::Get && matches!(req.url(), "/" | "/boot") {
+    if req.method() == &Method::Get && matches!(req.url(), "/" | "/boot" | "/privacy") {
         return Ok(None);
     }
     ensure!(
@@ -225,6 +227,7 @@ fn reply(req: Request, result: Result<Option<Value>>) {
             "text/html; charset=utf-8",
             match req.url() {
                 "/boot" => include_str!("../../../web/boot.html"),
+                "/privacy" => include_str!("../../../web/privacy.html"),
                 _ => include_str!("../../../web/index.html"),
             }
             .to_owned(),
@@ -299,6 +302,8 @@ pub fn serve(port: u16) -> Result<()> {
             }
         };
         let result = match action {
+            Action::Privacy { options } => crate::privacy::record(options)
+                .map_err(|_| anyhow!("Privacy check failed; run c1-lab privacy for details")),
             Action::Boot { scenario, ipc } => match boot_images(scenario, ipc) {
                 Err(error) => Err(error),
                 Ok(fresh) => {
@@ -432,6 +437,7 @@ fn dispatch(
             Ok(json!({"values": values}))
         }
         Action::BootStep { .. }
+        | Action::Privacy { .. }
         | Action::Boot { .. }
         | Action::BootLoad { .. }
         | Action::Imports
