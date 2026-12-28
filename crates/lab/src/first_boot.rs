@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use c1_cpu::Config;
 use c1_lab::Program;
 use serde_json::{Value, json};
+pub(crate) mod ipc;
 mod monitor;
 use c1_isa::{Function, Image};
 use c1_platform::{
@@ -101,6 +102,7 @@ pub(super) struct Images {
     application: Code,
     idle: Code,
     faulting: Option<Code>,
+    service: Option<(ipc::Options, Code)>,
     /// Once admitted, the external input is immutable for this board and all its replays.
     replacement: std::cell::OnceCell<Code>,
 }
@@ -111,43 +113,56 @@ impl Images {
         Self::for_scenario(false)
     }
 
-    /// Only bundled OS programs receive management imports. The replacement slot starts empty.
+    /// Select an original board without granting a user-provided replacement any imports.
     pub(super) fn for_scenario(lifecycle: bool) -> Result<Self> {
-        let (scheduler, faulting) = if lifecycle {
-            let scheduler = Code::compile(
-                include_str!("../../../os/first-boot/lifecycle.rs"),
-                &[
-                    "context_switch",
-                    "context_release",
-                    "device_write32",
-                    "device_write64",
-                    "domain_create",
-                    "domain_retire",
-                ],
-            )
-            .context("compiling lifecycle scheduler")?;
-            let worker = Code::replacement(include_str!("../../../os/first-boot/faulting.rs"))?;
-            (scheduler, Some(worker))
+        Self::build_board(lifecycle, None)
+    }
+
+    /// Each scenario fixes the exact set of OS imports and memory bindings.
+    pub(crate) fn build_board(lifecycle: bool, ipc: Option<ipc::Options>) -> Result<Self> {
+        ensure!(!lifecycle || ipc.is_none(), "Select exactly one board");
+        let (scheduler, application, faulting, service) = if let Some(options) = ipc {
+            let (scheduler, client, server) = ipc::programs()?;
+            (scheduler, client, None, Some((options, server)))
         } else {
-            let scheduler = Code::compile(
-                include_str!("../../../os/first-boot/scheduler.rs"),
-                &[
-                    "context_switch",
-                    "context_release",
-                    "device_write32",
-                    "device_write64",
-                ],
-            )
-            .context("compiling scheduler")?;
-            (scheduler, None)
+            let (scheduler, faulting) = if lifecycle {
+                let scheduler = Code::compile(
+                    include_str!("../../../os/first-boot/lifecycle.rs"),
+                    &[
+                        "context_switch",
+                        "context_release",
+                        "device_write32",
+                        "device_write64",
+                        "domain_create",
+                        "domain_retire",
+                    ],
+                )
+                .context("compiling lifecycle scheduler")?;
+                let worker = Code::replacement(include_str!("../../../os/first-boot/faulting.rs"))?;
+                (scheduler, Some(worker))
+            } else {
+                let scheduler = Code::compile(
+                    include_str!("../../../os/first-boot/scheduler.rs"),
+                    &[
+                        "context_switch",
+                        "context_release",
+                        "device_write32",
+                        "device_write64",
+                    ],
+                )
+                .context("compiling scheduler")?;
+                (scheduler, None)
+            };
+            let application =
+                Code::compile(include_str!("../../../os/first-boot/application.rs"), &[])
+                    .context("compiling application")?;
+            (scheduler, application, faulting, None)
         };
         let handler = Code::compile(
             include_str!("../../../os/first-boot/interrupt.rs"),
             &["device_write32", "device_write64", "irq_schedule"],
         )
         .context("compiling timer handler")?;
-        let application = Code::compile(include_str!("../../../os/first-boot/application.rs"), &[])
-            .context("compiling application")?;
         // WAIT is reserved for the idle role, not a general-purpose guest import.
         let mut idle = Image {
             words: vec![0xe0000000, 0x10ffffff],
@@ -163,6 +178,7 @@ impl Images {
             handler,
             application,
             faulting,
+            service,
             replacement: Default::default(),
             idle: Code {
                 image: idle,
@@ -196,6 +212,7 @@ struct Board<'a> {
     machine: Machine<'a>,
     apps: [ContextId; 2],
     successor: Option<Successor>,
+    ipc: Option<ipc::Trace>,
     scheduler: ContextId,
     handler: ContextId,
     idle: ContextId,
@@ -222,7 +239,11 @@ impl<'a> Board<'a> {
         let enable = assign(Bank::Controller, 0x10008..0x1000c)?;
         let complete = assign(Bank::Controller, 8..12)?;
         let timer = assign(Bank::Timer, 8..16)?;
-        let mut machine = Machine::new(contexts, devices);
+        let mut machine = Machine::with_memory(
+            contexts,
+            devices,
+            if images.service.is_some() { 5 } else { 0 },
+        );
         let resident =
             |machine: &mut Machine<'a>, domain, token, role, image: &'a Image, args: &[u64]| {
                 machine
@@ -236,28 +257,39 @@ impl<'a> Board<'a> {
                     )
                     .map_err(anyhow::Error::msg)
             };
-        let first = resident(
-            &mut machine,
-            a,
-            1,
-            Role::Worker,
-            &images.application.image,
-            &[32],
-        )?;
-        let second = if let Some(worker) = &images.faulting {
-            resident(&mut machine, b, 2, Role::Worker, &worker.image, &[])?
+        let (apps, ipc) = if let Some((options, service)) = &images.service {
+            let (apps, trace) =
+                ipc::provision(&mut machine, a, b, &images.application, service, *options)?;
+            (apps, Some(trace))
         } else {
-            resident(
+            let first = resident(
                 &mut machine,
-                b,
-                2,
+                a,
+                1,
                 Role::Worker,
                 &images.application.image,
-                &[24],
-            )?
+                &[32],
+            )?;
+            let second = if let Some(worker) = &images.faulting {
+                resident(&mut machine, b, 2, Role::Worker, &worker.image, &[])?
+            } else {
+                resident(
+                    &mut machine,
+                    b,
+                    2,
+                    Role::Worker,
+                    &images.application.image,
+                    &[24],
+                )?
+            };
+            ([first, second], None)
         };
-        let apps = [first, second];
+        let [first, second] = apps;
+
         let mut args = vec![first.raw(), second.raw()];
+        if ipc.is_some() {
+            args.extend([a.raw(), b.raw()]);
+        }
         let mut domains = vec![a, b];
         let mut rights = Vec::new();
         let successor = if images.faulting.is_some() {
@@ -282,7 +314,7 @@ impl<'a> Board<'a> {
             let scope = Scope::Domain(domain);
             rights
                 .extend([Power::Schedule, Power::Release].map(|power| Permission { power, scope }));
-            if successor.is_some() {
+            if successor.is_some() || ipc.is_some() {
                 rights.push(Permission {
                     power: Power::Terminate,
                     scope,
@@ -334,6 +366,7 @@ impl<'a> Board<'a> {
             machine,
             apps,
             successor,
+            ipc,
             scheduler,
             handler,
             idle,
@@ -370,9 +403,10 @@ impl<'a> Board<'a> {
                 context,
                 transition: Transition::Transferred { from, to },
                 ..
-            } if self
+            } if (self
                 .successor
                 .is_some_and(|s| self.apps.contains(context) || *context == s.root)
+                || (self.ipc.is_some() && *context == self.apps[1]))
                 && from == context
                 && *to == self.scheduler
                 && self.machine.contexts.state(*context)
@@ -389,8 +423,10 @@ impl<'a> Board<'a> {
 }
 
 /// Print the same committed events a browser user can rewind to.
-pub(super) fn run(lifecycle: bool, file: Option<String>) -> Result<()> {
-    let images = if lifecycle {
+pub(super) fn run(lifecycle: bool, file: Option<String>, ipc: Option<ipc::Options>) -> Result<()> {
+    let images = if ipc.is_some() {
+        Images::build_board(false, ipc)?
+    } else if lifecycle {
         Images::for_scenario(true)?
     } else {
         Images::build()?

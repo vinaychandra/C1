@@ -974,3 +974,164 @@ fn live_edits_are_revision_checked_and_reset_restores_verification() {
     let verified = verify();
     assert_eq!(verified["status"], "match", "{verified}");
 }
+/// A posted reply is not yet accepted. Replaying that boundary must restore the original loan.
+#[cfg(target_os = "macos")]
+#[test]
+fn ipc_keeps_the_clients_result_separate_from_the_service_return() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    let boot =
+        post(json!({"action":"boot","scenario":"ipc","ipc":{"mode":"stale","left":12,"right":5}}));
+    let step = |s: &Value, mode: &str, target: Option<u64>| {
+        post(
+            json!({"action":"bootstep","id":boot["id"],"revision":s["revision"],"mode":mode,"target":target}),
+        )
+    };
+    let end = step(&boot["state"], "run", None);
+    assert_eq!(end["stop"], "idle", "{} {}", boot["error"], end["error"]);
+    let view = &end["ipc"];
+    assert_eq!(view["accepted"], json!([60, 65]));
+    assert_eq!(view["stale"], 1);
+    assert!(view["early"].as_u64().unwrap() > 0);
+    assert_eq!(view["revoked"], 4);
+    assert_eq!(view["requestAccess"], false);
+    assert_eq!(view["replyAccess"], false);
+    assert_eq!(end["contexts"][1]["result"], "65");
+    assert_eq!(end["contexts"][2]["result"], "2");
+    let events = end["events"].as_array().unwrap();
+    let stale = events
+        .iter()
+        .filter(|e| e["kind"] == "reply")
+        .nth(1)
+        .unwrap();
+    let pause = step(&end, "seek", stale["boundary"].as_u64());
+    assert_eq!(pause["ipc"]["request"], 2);
+    assert_eq!(pause["ipc"]["replyId"], 1);
+    assert_eq!(pause["ipc"]["reply"], 60);
+    assert_eq!(pause["ipc"]["accepted"], json!([60]));
+    assert_eq!(pause["ipc"]["replyAccess"], true);
+    assert_eq!(pause["ipc"]["replyMapped"], true);
+    assert_eq!(pause["ipc"]["requestMapped"], true);
+    assert_eq!(view["requestMapped"], false);
+    assert_eq!(view["replyMapped"], false);
+    assert_eq!(pause["active"], "b");
+    assert!(step(&end, "reset", None)["error"].is_string());
+    assert!(post(json!({"action":"bootload","source":"pub fn run() -> u32 { 8 }","id":boot["id"],"revision":pause["revision"]}))["error"].is_string());
+    let again = step(&pause, "run", None);
+    assert_eq!(again["events"], end["events"]);
+    assert_eq!(again["ipc"], end["ipc"]);
+}
+/// Stop on the semantic exchange, without stepping through timer maintenance every time.
+#[cfg(target_os = "macos")]
+#[test]
+fn ipc_message_step_stops_at_publication_rejection_and_consumption() {
+    let (_server, url) = start_server();
+    let boot = post_api(
+        &url,
+        json!({"action":"boot","scenario":"ipc","ipc":{"mode":"stale"}}),
+        &url,
+    );
+    let mut state = boot["state"].clone();
+    for kind in [
+        "request", "early", "reply", "accept", "request", "reply", "stale", "reply", "accept",
+        "idle",
+    ] {
+        state = post_api(
+            &url,
+            json!({"action":"bootstep","mode":"message","id":boot["id"],"revision":state["revision"]}),
+            &url,
+        );
+        assert_eq!(
+            state["events"]
+                .as_array()
+                .and_then(|events| events.last())
+                .map(|event| &event["kind"]),
+            Some(&json!(kind)),
+            "{}",
+            state["error"]
+        );
+    }
+}
+/// Cancellation and service loss have different causes; neither delivers a second product.
+#[cfg(target_os = "macos")]
+#[test]
+fn ipc_cancellation_and_service_loss_are_explicit_terminal_outcomes() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    for (mode, status, cause) in [
+        ("revoke", "Cancelled", "0x24"),
+        ("failure", "Timed out", "0x2 "),
+    ] {
+        let boot = post(json!({"action":"boot","scenario":"ipc","ipc":{"mode":mode}}));
+        let end = post(
+            json!({"action":"bootstep","id":boot["id"],"revision":boot["state"]["revision"],"mode":"run"}),
+        );
+        assert_eq!(end["stop"], "idle");
+        let ipc = &end["ipc"];
+        assert_eq!(ipc["accepted"], json!([42]));
+        assert!(ipc["reply"].is_null());
+        assert_eq!(ipc["status"], status);
+        assert_eq!(
+            ipc["fault"],
+            if mode == "revoke" {
+                "Late reply store blocked"
+            } else {
+                "Service trapped"
+            }
+        );
+        assert_eq!(ipc["revoked"], 4);
+        assert_eq!(ipc["requestAccess"], false);
+        assert_eq!(ipc["replyAccess"], false);
+        let events = end["events"].as_array().unwrap();
+        let fault = events
+            .iter()
+            .position(|e| {
+                e["kind"] == "fault"
+                    && e["context"] == "b"
+                    && e["text"].as_str().unwrap().contains(cause)
+            })
+            .unwrap();
+        let last_revoke = events.iter().rposition(|e| e["kind"] == "revoke").unwrap();
+        assert_eq!(last_revoke < fault, mode == "revoke");
+        let a = &end["contexts"][1];
+        assert_eq!(a["outcome"], status);
+        assert_eq!(a["retired"], true);
+        assert_eq!(end["contexts"][2]["faulted"], true);
+        assert_eq!(end["contexts"][2]["retired"], true);
+        assert!(events.iter().all(|e| e["kind"] != "refused"));
+    }
+}
+/// A zero product is a valid reply, and neither an invalid setting nor a stale request replaces it.
+#[cfg(target_os = "macos")]
+#[test]
+fn ipc_wraps_operands_and_distinguishes_zero_from_no_reply() {
+    let (_server, url) = start_server();
+    let post = |msg| post_api(&url, msg, &url);
+    for (x, y, mode) in [
+        (0u32, 0u32, "stale"),
+        (u32::MAX, u32::MAX, "normal"),
+        (1 << 31, 9, "stale"),
+    ] {
+        let boot =
+            post(json!({"action":"boot","scenario":"ipc","ipc":{"mode":mode,"left":x,"right":y}}));
+        for invalid in [
+            json!({"left":-1}),
+            json!({"mode":"untrusted"}),
+            json!({"right":4294967296u64}),
+            json!({"recipient":1}),
+        ] {
+            assert!(
+                post(json!({"action":"boot","scenario":"ipc","ipc":invalid}))["error"].is_string()
+            );
+        }
+        let end = post(
+            json!({"action":"bootstep","id":boot["id"],"revision":boot["state"]["revision"],"mode":"run"}),
+        );
+        assert_eq!(
+            end["ipc"]["accepted"],
+            json!([x.wrapping_mul(y), x.wrapping_add(1).wrapping_mul(y)])
+        );
+        assert_eq!(end["ipc"]["stale"], u32::from(mode == "stale"));
+        assert_eq!(end["stop"], "idle");
+    }
+}

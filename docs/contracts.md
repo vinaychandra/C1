@@ -43,7 +43,7 @@ the server clears the session. Compile again before stepping.
 sends `{"action":"boot"}` to the same guarded `/api` endpoint. This replaces only
 the board. The reply contains its `id`, initial `state` and `images` for the
 scheduler, application, handler and idle loop. The default board uses bundled
-sources. Neither board lets clients choose which context gets the CPU.
+sources. No board lets clients choose which context gets the CPU.
 
 ```json
 {"action":"bootstep","id":"<board id>","revision":"<state.revision>","mode":"irq"}
@@ -55,6 +55,7 @@ or a server restart invalidates the previous pair. Rewind also issues a new revi
 | Mode | Stop |
 | --- | --- |
 | `event`, `irq`, `run` | Next recorded event, next accepted interrupt, or idle. |
+| `message` | Service board only: next request, first early wake, reply, rejection, acceptance, cancellation, fault or idle. |
 | `isa`, `wasm`, `source` | Next machine boundary, Wasm operation or mapped line. A context change stops the step. |
 | `back`, `reset`, `seek` | Replay to the previous boundary, the beginning or a numeric `target` at or before the current boundary. |
 
@@ -88,6 +89,28 @@ the marker at B’s fault and C’s creation, without exposing a host pointer.
 An invalid program returns `400` without consuming the pause. A stale token
 returns `409`. Once accepted, the input is fixed for replay. Reset preserves C’s
 breakpoint namespace; a new `boot` discards it. See the [board limits](../os/first-boot/README.md#replace-a-failed-application).
+
+### Service call
+
+```json
+{"action":"boot","scenario":"ipc","ipc":{"left":6,"right":7,"mode":"stale"}}
+```
+
+`ipc` is optional for this scenario. It defaults to operands `6`, `7` and mode
+`normal`. Both operands must fit `u32`. The second call uses `left + 1` with
+wrapping arithmetic. The other modes are `stale`, `revoke` and `failure`.
+Only these settings are editable. Reset and seek retain them.
+
+`state.ipc.replyId` and `reply` describe B’s last visible publication in the
+current reply page. `accepted` lists what A actually consumed. `requestAccess`
+and `replyAccess` track live grants; `requestMapped` and `replyMapped` track B’s
+slots, which can outlive revocation. `early`, `stale` and `revoked` count the
+observed wakeups without a reply, stale rejections and successful withdrawals.
+`fault` describes a service fault, distinct from the caller’s eventual `status`.
+
+For cancellation and timeout the client context reports `outcome` alongside
+its raw return slot (`1` or `2` in the high word). Never interpret these as
+products. See [the two-call example](../os/ipc/README.md) for the page layout.
 
 ## Compile
 

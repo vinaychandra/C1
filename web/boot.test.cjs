@@ -11,7 +11,7 @@ function load(fetch) {
   const html = readFileSync(path, 'utf8');
   const ctx = vm.createContext({ fetch });
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], ctx);
-  return vm.runInContext('({ createBoot, post, scenarioFromHash, mappedLocation, parseCommand, stopExplanation, taskCaption, eventWord, reuseCaption })', ctx);
+  return vm.runInContext('({ createBoot, post, scenarioFromHash, mappedLocation, parseCommand, stopExplanation, taskCaption, eventWord, reuseCaption, ipcSnapshot: globalThis.ipcSnapshot })', ctx);
 }
 const plain = value => JSON.parse(JSON.stringify(value));
 const state = (revision, fields = {}) => ({
@@ -70,6 +70,115 @@ test('lifecycle startup uses a separate board request and serializes hash change
   await opening;
   assert.equal(model.scenario, 'first');
   assert.equal(model.state.revision, 'first');
+});
+
+test('IPC opens with default operands and mode after a pending scenario change', async () => {
+  const { scenarioFromHash } = load();
+  assert.equal(scenarioFromHash('#ipc'), 'ipc');
+  const { model, requests } = harness('lifecycle');
+  const opening = model.open();
+  model.selectScenario(scenarioFromHash('#ipc'));
+  assert.equal(requests.length, 1);
+  requests[0].resolve(session());
+  await new Promise(setImmediate);
+  assert.deepEqual(requests[1].payload, {
+    action: 'boot', scenario: 'ipc', ipc: { left: 6, right: 7, mode: 'normal' }
+  });
+  requests[1].resolve(session(state('ipc')));
+  await opening;
+  assert.equal(model.scenario, 'ipc');
+  assert.equal(model.canLoad(), false);
+});
+
+test('invalid IPC edits leave revision, images, pin and breakpoints intact', async () => {
+  const { model, requests } = harness('ipc');
+  const opening = model.open();
+  const board = session();
+  requests[0].resolve(board);
+  await opening;
+  model.inspect('b');
+  model.toggleBreakpoint('b', 4);
+  for (const value of ['', ' ', '-1', '+2', '3.5', '1e2', '0xff', '4294967296']) {
+    await model.newIpcBoard(value, '7', 'normal');
+    await model.newIpcBoard('7', value, 'normal');
+    assert.equal(requests.length, 1);
+    assert.match(model.ipcError, /0.*4,294,967,295/);
+  }
+  await model.newIpcBoard('6', '7', 'other');
+  assert.match(model.ipcError, /mode/i);
+  assert.equal(requests.length, 1);
+  assert.equal(model.state, board.state);
+  assert.equal(model.images, board.images);
+  assert.equal(model.context.key, 'b');
+  assert.equal(model.isBreakpoint('b', 4), true);
+  assert.equal(model.canStep('event'), true);
+});
+
+test('IPC settings apply only to a new board; reset and seek replay the same board', async () => {
+  for (const mode of ['normal', 'stale', 'revoke', 'failure']) {
+    const { model, requests } = harness('ipc');
+    const opening = model.open();
+    requests[0].resolve(session());
+    await opening;
+    const fresh = model.newIpcBoard('4294967295', '0', mode);
+    assert.deepEqual(requests[1].payload, {
+      action: 'boot', scenario: 'ipc', ipc: { left: 4294967295, right: 0, mode }
+    });
+    const ipc = { ...requests[1].payload.ipc, accepted: [0, 0] };
+    requests[1].resolve({ ...session(state('r2', { ipc, done: true, boundary: 8, events: [{ boundary: 5 }] })), id: 'new' });
+    await fresh;
+    model.inspect('b');
+    model.toggleBreakpoint('b', 4);
+    const seek = model.step('seek', 5);
+    assert.deepEqual(requests[2].payload, {
+      action: 'bootstep', id: 'new', revision: 'r2', mode: 'seek', target: 5,
+      breakpoints: [{ context: 'b', pc: 4 }]
+    });
+    requests[2].resolve(state('r3', { ipc: { ...ipc, accepted: [0] }, boundary: 5 }));
+    await seek;
+    assert.deepEqual(model.state.ipc.accepted, [0]);
+    const reset = model.step('reset');
+    assert.deepEqual(requests[3].payload, {
+      action: 'bootstep', id: 'new', revision: 'r3', mode: 'reset', breakpoints: [{ context: 'b', pc: 4 }]
+    });
+    requests[3].resolve(state('r4', { ipc: { ...ipc, accepted: [] } }));
+    await reset;
+    assert.deepEqual(model.state.ipc.accepted, []);
+    assert.equal(model.context.key, 'b');
+  }
+});
+
+test('IPC inspector distinguishes B’s tagged write from the results A accepted', () => {
+  const { ipcSnapshot } = load();
+  assert.equal(typeof ipcSnapshot, 'function');
+  const initial = {
+    left: 6, right: 7, mode: 'stale', request: 0, reply: null, replyId: null, accepted: [],
+    status: 'Ready', requestAccess: false, replyAccess: false, early: 0, stale: 0, revoked: 0
+  };
+  const idle = ipcSnapshot(initial);
+  assert.equal(idle.request, 'Not started');
+  assert.equal(idle.written, '—');
+  assert.equal(idle.received, '—');
+  assert.equal(idle['request-access'], 'Not granted');
+  assert.equal(idle['reply-access'], 'Not granted');
+  const rejected = ipcSnapshot({
+    ...initial, request: 2, reply: 0, replyId: 1, accepted: [19], status: 'Ignored old tag',
+    requestAccess: true, replyAccess: false, early: 1, stale: 1, revoked: 2
+  });
+  assert.equal(rejected.board, 'x = 6 · y = 7 · Stale reply tag');
+  assert.equal(rejected.status, 'Ignored old tag');
+  assert.equal(rejected.request, 'Call 2 of 2');
+  assert.equal(rejected.written, '0 · tag #1');
+  assert.equal(rejected.received, '#1: 19'); // Deliberately not x*y: only observed results may be shown.
+  assert.equal(rejected['request-access'], 'Live · read-only');
+  assert.equal(rejected['reply-access'], 'Not granted');
+  assert.deepEqual([rejected.early, rejected.stale, rejected.revoked], [1, 1, 2]);
+  const recovered = ipcSnapshot({ ...initial, request: 2, reply: 0, replyId: 2, accepted: [19, 0], replyAccess: true });
+  assert.equal(recovered.received, '#1: 19 · #2: 0');
+  assert.equal(recovered['reply-access'], 'Live · write-only');
+  const failed = ipcSnapshot({ ...initial, mode: 'failure', request: 2, accepted: [19], status: 'B trapped; A timed out' });
+  assert.equal(failed.status, 'B trapped; A timed out');
+  assert.equal(failed.received, '#1: 19');
 });
 
 test('loader admission leaves dispatch to the guest and reset to board replay', async () => {
@@ -322,4 +431,27 @@ test('reuse shows observed bytes only after publication, and distinguishes a fau
   assert.doesNotMatch(reuseCaption(b), /same page/);
   assert.match(reuseCaption({...b, after:'00000000',samePage:true}), /same page.*00000000/);
   assert.doesNotMatch(reuseCaption({...b, after:'FFEEDDCC',samePage:false}), /same page/);
+});
+test('Next message skips scheduler work only on the service board', async () => {
+  const { createBoot, parseCommand } = load();
+  assert.equal(parseCommand('Next message'), 'message');
+  const calls = [];
+  const model = createBoot(async req => { calls.push(req); return session(); });
+  await model.open();
+  assert.equal(model.canStep('message'), false);
+  await model.selectScenario('ipc');
+  assert.equal(model.canStep('message'), true);
+  await model.step('message');
+  assert.equal(calls.at(-1).mode, 'message');
+});
+test('a cancelled request is not rendered as the numeric error sentinel', () => {
+  const { taskCaption } = load();
+  assert.equal(taskCaption({status:'released',outcome:'Cancelled',result:'4294967296'}), 'released · Cancelled');
+});
+test('IPC inspector distinguishes permission from a mapped window and explains a rejected write', () => {
+  const { ipcSnapshot }=load();
+  const view=ipcSnapshot({mode:'revoke',left:6,right:7,accepted:[42],request:2,requestAccess:true,requestMapped:false,replyAccess:false,replyMapped:true,status:'Cancelled',fault:'Late reply store blocked'});
+  assert.match(view['request-access'],/Granted · not mapped/);
+  assert.match(view['reply-access'],/Revoked/);
+  assert.match(view.status,/Late reply store blocked/);
 });

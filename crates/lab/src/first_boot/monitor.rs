@@ -51,12 +51,19 @@ impl<'a> Board<'a> {
             Task {
                 key: "b",
                 label: "App B",
-                image: if images.faulting.is_some() {
+                image: if images.service.is_some() {
+                    "service"
+                } else if images.faulting.is_some() {
                     "faulting"
                 } else {
                     "application"
                 },
-                code: images.faulting.as_ref().unwrap_or(&images.application),
+                code: images
+                    .service
+                    .as_ref()
+                    .map(|(_, code)| code)
+                    .or(images.faulting.as_ref())
+                    .unwrap_or(&images.application),
                 id: self.apps[1],
                 domain: b,
             },
@@ -117,6 +124,7 @@ enum Mode {
     Wasm,
     Source,
     Event,
+    Message,
     Irq,
     Run,
     Reset,
@@ -241,7 +249,7 @@ impl<'a> Monitor<'a> {
         match *step {
             Step::Fault { ref fault, .. } => {
                 self.faulted.insert(task.id);
-                if task.id == board.apps[1] {
+                if task.id == board.apps[1] && board.successor.is_some() {
                     self.reuse = Reuse::capture(&m.cpu(task.id)?.memories[0]);
                 }
                 Some((
@@ -286,8 +294,17 @@ impl<'a> Monitor<'a> {
                         format!("scheduler -> {name} ({action})  pc={:#x}", m.cpu(to)?.pc),
                     ));
                 }
+                if board.ipc.is_some() && m.cpu(from)?.result.is_none() {
+                    return Some(("yield", format!("{} yielded to the scheduler", task.label)));
+                }
                 let result = *m.cpu(from)?.result.as_ref()?.first()?;
                 self.results.insert(from, result);
+                if board.ipc.is_some()
+                    && from == board.apps[0]
+                    && let Some(outcome) = ipc::Trace::outcome(result)
+                {
+                    return Some(("exit", format!("A finished: {outcome} · no second product")));
+                }
                 Some((
                     "exit",
                     format!(
@@ -459,7 +476,18 @@ impl<'a> Monitor<'a> {
         }
         // A fault can dispatch another context without executing the faulting word.
         self.last = Some((task, issued.then_some(pc)));
-        if let Some((kind, text)) = self.describe(task, pc, &step, operand) {
+        let note = if let Some(trace) = &mut self.board.ipc {
+            trace.observe(
+                &mut self.board.machine,
+                task.id,
+                task.code.image.words[pc as usize / 4],
+                operand,
+                &step,
+            )
+        } else {
+            None
+        };
+        if let Some((kind, text)) = note.or_else(|| self.describe(task, pc, &step, operand)) {
             if self.events.len() == 256 {
                 self.events.pop_front();
             }
@@ -548,7 +576,14 @@ impl<'a> Monitor<'a> {
                 .iter()
                 .any(|bp| bp.context == task.key && bp.pc == pc)
         };
-        let running = matches!(cmd.mode, Mode::Event | Mode::Irq | Mode::Run);
+        ensure!(
+            cmd.mode != Mode::Message || self.board.ipc.is_some(),
+            "Next message requires an IPC board"
+        );
+        let running = matches!(
+            cmd.mode,
+            Mode::Event | Mode::Message | Mode::Irq | Mode::Run
+        );
         if running && self.stop != "breakpoint" && hit(start, pc) {
             self.stop = "breakpoint";
             return Ok(self.state());
@@ -582,7 +617,19 @@ impl<'a> Monitor<'a> {
             if hit(task, pc) {
                 break "breakpoint";
             }
-            if matches!(self.last, Some((_, None))) && cmd.mode != Mode::Run {
+            if cmd.mode == Mode::Message {
+                // Show the first premature wake, not every retry of the same wait.
+                if event
+                    && self.events.back().is_some_and(|e| match e.kind {
+                        "request" | "reply" | "accept" | "stale" | "cancel" | "fault"
+                        | "refused" => true,
+                        "early" => self.events.iter().filter(|e| e.kind == "early").count() == 1,
+                        _ => false,
+                    })
+                {
+                    break "message";
+                }
+            } else if matches!(self.last, Some((_, None))) && cmd.mode != Mode::Run {
                 break "irq";
             }
             if event && cmd.mode == Mode::Event {
@@ -608,6 +655,9 @@ impl<'a> Monitor<'a> {
         let mut listing = json!({"id": id, "state":state,"images":{
             "scheduler":images.scheduler.listing(),"application":images.application.listing(),
             "handler":images.handler.listing(),"idle":images.idle.listing()}});
+        if let Some((_, service)) = &images.service {
+            listing["images"]["service"] = service.listing();
+        }
         if let Some(worker) = &images.faulting {
             listing["sample"] = json!(SAMPLE);
             listing["images"]["faulting"] = worker.listing();
@@ -631,6 +681,12 @@ impl<'a> Monitor<'a> {
         let mut row = json!({"key":task.key,"label":task.label,"image":task.image,
             "id":task.id.raw().to_string(),"domain":task.domain.to_string(),"status":status,"retired":self.retired.contains(&task.domain),"faulted":self.faulted.contains(&task.id),
             "pc":null,"fp":null,"stack":[],"frames":[],"globals":[],"memory":"","result":self.results.get(&task.id).map(u64::to_string)});
+        if self.board.ipc.is_some()
+            && task.key == "a"
+            && let Some(result) = self.results.get(&task.id)
+        {
+            row["outcome"] = json!(ipc::Trace::outcome(*result));
+        }
         if let Some(cpu) = machine.cpu(task.id) {
             let slots = |s: &[u64]| s.iter().map(u64::to_string).collect::<Vec<_>>();
             if status != "terminated" {
@@ -667,6 +723,6 @@ impl<'a> Monitor<'a> {
             .map(|t| t.key);
         json!({"active":active,"stop":self.stop,"done":self.done,"tick":self.tick,"boundary":self.boundary,
             "ie":m.devices.ie(),"ia":m.devices.ia(),"interrupts":self.interrupts,"last":self.last(),"events":self.events,
-            "reuse":self.reuse,"awaitingProgram":self.awaiting_program(),"contexts":self.board.tasks().map(|task|self.snapshot(task)).collect::<Vec<_>>()})
+            "ipc":self.board.ipc.as_ref().map(ipc::Trace::state),"reuse":self.reuse,"awaitingProgram":self.awaiting_program(),"contexts":self.board.tasks().map(|task|self.snapshot(task)).collect::<Vec<_>>()})
     }
 }

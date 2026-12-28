@@ -5,8 +5,8 @@
 //! code and checks the finished [`Image`] before returning it. It never runs the guest.
 //!
 //! For ordinary guest imports, [`link::translate_linked`] binds a single stateless
-//! provider. [`translate_with_system_imports`] instead allows specific checked
-//! requests. Neither path lets an input module grant itself authority.
+//! provider. [`translate_with_system_imports`] instead allows specific native
+//! operations. Neither path lets an input module grant itself authority.
 //! The [`relaxed`] experiment is separate from Draft 2 admission.
 //!
 //! For example, integer division can use a `DIV` instruction or call a private
@@ -296,18 +296,21 @@ pub fn translate_with_features(bytes: &[u8], target: u64) -> Result<Image> {
 
 /// Translate direct `c1` imports explicitly approved by exact field name.
 ///
-/// Checked-request imports use the fixed §6.3 ABI. The four privileged runtime
-/// imports (`context_switch`, `irq_schedule`, `device_write32`, `device_write64`)
-/// use separate fixed direct-word encodings from §§6.2 and 6.4 and preserve their
-/// `i32` status result. Approval never chooses an opcode or grants runtime authority.
+/// Checked-request imports use the fixed §6.3 ABI. The separate runtime imports
+/// also require explicit approval. `context_switch`, `irq_schedule`,
+/// `device_write32`, `device_write64`, and `context_yield() -> i32` emit fixed
+/// native words and preserve their `i32` status result. Approval never chooses
+/// an opcode or grants runtime authority.
 /// Default translation continues to reject all imports.
 ///
 /// All checked forms in DRAFT2-ISA §6.3 use the effect's lower_snake_case name
 /// (`auth_grant`, `image_seal`, `context_create`, etc.). Their arguments follow
 /// the specification's deepest-first order: references and counts are `i64`,
 /// selectors/rights are `i32`; status is the topmost `i32` result. The full
-/// creation ABI is `domain_create_checked(i64) -> (i64, i32)`. Only the
-/// `domain_create` convenience form hides status. There is no dynamic opcode ABI.
+/// creation ABI is `domain_create_checked(i64) -> (i64, i32)`. The `domain_create`
+/// convenience form hides status, as does the separate runtime alias
+/// `grant_issue_handle(i64, i64, i64, i64, i32) -> i64`, which returns the
+/// native `grant_issue` handle unchanged, including zero.
 ///
 /// Imported functions cannot be reexported, referenced, tabled or tail-called.
 /// Modules containing system imports cannot have a start function or indirect

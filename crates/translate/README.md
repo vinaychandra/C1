@@ -33,12 +33,16 @@ Run these commands from the repository root. Replace `run` immediately after
 `--` with `disasm` to see the instructions. `verify` is for the normal path only.
 
 **System imports.** The allowlist admits exact names and signatures in module `c1`. Checked
-requests lower to checked C1 operations; four privileged runtime imports are
-separate: `context_switch(i64) -> i32`, `irq_schedule() -> i32`,
-`device_write32(i64, i64, i32) -> i32` and `device_write64(i64, i64, i64) -> i32`.
-Each emits one fixed direct word and retains its status result. The guest cannot
-supply an opcode. The [First Boot demo](../../os/first-boot/README.md) uses
-these imports; the browser's checked-request presets do not admit them.
+requests lower to checked C1 operations. The [First Boot demo](../../os/first-boot/README.md)
+uses four separate runtime imports: `context_switch(i64) -> i32`,
+`irq_schedule() -> i32`, `device_write32(i64, i64, i32) -> i32`, and
+`device_write64(i64, i64, i64) -> i32`. Like those imports, `context_yield() -> i32`
+emits a fixed native word (`YIELD`, `0xe0310000`) and retains its status.
+`grant_issue_handle(i64, i64, i64, i64, i32) -> i64` takes memory, first page,
+page count, recipient, and rights in that order. It emits the checked grant
+request (`0xe0300040`) and drops only the status, returning the handle unchanged,
+including zero. The browser's checked-request presets do not admit these runtime
+imports; each name must be explicitly allowed. The guest cannot supply an opcode.
 All declarations must match, even if unused. The translator rejects re-exporting
 the import, taking its reference or tail-calling it. These modules cannot use a
 start function or indirect calls.

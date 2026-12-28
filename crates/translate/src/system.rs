@@ -1,4 +1,4 @@
-//! Fixed typed import ABI for checked requests; host approval is not authority.
+//! Fixed typed import ABI for checked requests and runtime calls.
 use super::*;
 
 /// Reject every escape before reachability pruning, including dead tail calls.
@@ -107,7 +107,7 @@ const fn request(
     }
 }
 
-/// The four privileged runtime calls have fixed direct-word encodings.
+/// Runtime imports have fixed native encodings and require explicit approval.
 /// They are deliberately separate from the checked-request catalog below.
 const RUNTIME_IMPORTS: &[SystemImport] = {
     use Ty::{I32, I64};
@@ -124,6 +124,18 @@ const RUNTIME_IMPORTS: &[SystemImport] = {
             params: &[],
             results: &[I32],
         },
+        SystemImport {
+            name: "context_yield",
+            word: 0xe0310000,
+            params: &[],
+            results: &[I32],
+        },
+        request(
+            "grant_issue_handle",
+            0x0040,
+            &[I64, I64, I64, I64, I32],
+            &[I64],
+        ),
         SystemImport {
             name: "device_write32",
             word: 0xe0330006,
@@ -194,9 +206,9 @@ pub const SYSTEM_IMPORTS: &[SystemImport] = {
 };
 
 impl SystemImport {
-    /// The Rust-friendly creation import hides the topmost status slot.
+    /// Single-result conveniences hide only the topmost native status slot.
     pub(super) fn drops_status(&self) -> bool {
-        self.name == "domain_create"
+        matches!(self.name, "domain_create" | "grant_issue_handle")
     }
     /// Copy the small fixed signature into the image's function descriptor.
     pub fn signature(&self) -> Signature {
@@ -206,7 +218,7 @@ impl SystemImport {
         }
     }
 
-    /// Inline a checked operation at the caller, preserving its source origin.
+    /// Inline the native operation at the caller, preserving its source origin.
     pub(super) fn lower(&self, e: &mut Emitter) {
         e.emit(self.word);
         if self.drops_status() {

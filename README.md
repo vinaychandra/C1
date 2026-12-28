@@ -68,6 +68,16 @@ in a fresh domain. Compare the bytes B left behind with what C can see.
 Run `cargo run --locked -p c1-lab -- first-boot --lifecycle` for the same
 [experiment](os/first-boot/README.md#replace-a-failed-application) in a terminal.
 
+## Call a service in another domain
+
+Open [Phase 2 · Service call](http://127.0.0.1:7321/boot#ipc) and press **Next message**.
+Watch B post a product, then A accept it. Choose **Stale reply tag** and
+**Start new board** to see why waking up isn’t enough. The [walkthrough](os/ipc/README.md)
+also covers cancellation and service failure.
+
+For the same exchange in a terminal, run
+`cargo run --locked -p c1-lab -- first-boot --ipc stale 6 7`.
+
 ## Follow a call
 
 Select **Rust · function call** and compile without optimization. Use **Step into**

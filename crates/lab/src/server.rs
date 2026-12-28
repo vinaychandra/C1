@@ -18,6 +18,21 @@ use tiny_http::{Header, Method, Request, Response, Server};
 #[serde(rename_all = "lowercase")]
 enum Scenario {
     Lifecycle,
+    Ipc,
+}
+
+/// Reject mismatched inputs before replacing a paused board.
+fn boot_images(
+    scenario: Option<Scenario>,
+    ipc: Option<crate::first_boot::ipc::Options>,
+) -> Result<Images> {
+    match (scenario, ipc) {
+        (Some(Scenario::Ipc), options) => {
+            Images::build_board(false, Some(options.unwrap_or_default()))
+        }
+        (_, Some(_)) => bail!("IPC settings require the ipc scenario"),
+        (scenario, None) => Images::for_scenario(scenario.is_some()),
+    }
 }
 
 /// Tagged JSON protocol for compilation, execution, comparison, and data access.
@@ -25,7 +40,10 @@ enum Scenario {
 #[serde(tag = "action", rename_all = "lowercase")]
 enum Action {
     /// Start an OS without replacing the editor's live CPU.
-    Boot { scenario: Option<Scenario> },
+    Boot {
+        scenario: Option<Scenario>,
+        ipc: Option<crate::first_boot::ipc::Options>,
+    },
     /// Admit a single import-free program, only at the board's input boundary.
     BootLoad {
         id: String,
@@ -281,7 +299,7 @@ pub fn serve(port: u16) -> Result<()> {
             }
         };
         let result = match action {
-            Action::Boot { scenario } => match Images::for_scenario(scenario.is_some()) {
+            Action::Boot { scenario, ipc } => match boot_images(scenario, ipc) {
                 Err(error) => Err(error),
                 Ok(fresh) => {
                     // Never retain an earlier board’s admitted source in a new session.

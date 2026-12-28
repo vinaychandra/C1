@@ -28,13 +28,16 @@ or a hardware reset. The next experiment is a real request and reply.
 
 ## 2. Make a service call across domains
 
-Let A ask B to multiply two numbers. A grants access to the request, B returns
-an answer through an authorized channel, and A withdraws access. The debugger
-seeing B’s result does **not** count as A receiving it.
+**Exit test passed on the single-core simulator.** [Run the service call](../os/ipc/README.md).
+A lends B a read-only request page and a write-only reply page. B publishes a
+tagged product. A checks the tag, revokes both grants and repeats with new ones.
+Changing B’s reply changes A’s return even with the debugger removed.
 
-**Exit test:** repeat the call through preemption, premature wakeup, revocation
-and service failure. Reject stale replies. Keep service routing and queues in
-software unless the experiment exposes a missing CPU guarantee.
+The guest rechecks after a premature wake, survives timer preemption and rejects
+an old reply. Cancellation blocks a late store. A service trap ends in a bounded
+timeout, not a second answer. The software handles one outstanding call without
+a new instruction. This does not establish multicore ordering or prove a service
+will compute honestly.
 
 ## 3. Test privacy and owner control
 

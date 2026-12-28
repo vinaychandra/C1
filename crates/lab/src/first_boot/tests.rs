@@ -205,3 +205,126 @@ fn phase_one_bounds_uncooperative_and_faulting_replacements() {
         assert_eq!(log.last().unwrap(), "idle: WAIT");
     }
 }
+
+/// With the debugger entirely absent, changing only B's posted word must change A's return.
+#[test]
+fn ipc_reply_comes_from_the_service_not_a_host_or_client_calculation() {
+    let mut images = Images::build_board(false, Some(ipc::Options::default())).unwrap();
+    let (_, service) = images.service.as_mut().unwrap();
+    let changed = service.source.replace("| answer as u64;", "| 13579_u64;");
+    assert_ne!(changed, service.source);
+    *service = Code::compile(&changed, &["context_yield", "window_map", "window_release"]).unwrap();
+    let mut board = Board::provision(&images).unwrap();
+    let [a, b] = board.apps;
+    let mut results = [None; 2];
+    for _ in 0..10000 {
+        let step = board.advance().unwrap();
+        if let Step::Transition(Transition::Transferred { from, .. }) = step {
+            for (id, result) in [a, b].into_iter().zip(&mut results) {
+                if from == id
+                    && let Some(values) = &board.machine.cpu(id).unwrap().result
+                {
+                    *result = Some(values[0]);
+                }
+            }
+        }
+        if board.halted(&step).unwrap() {
+            assert_eq!(results, [Some(13579), Some(2)]);
+            return;
+        }
+    }
+    panic!("The unobserved board never reached idle");
+}
+
+/// Interrupt immediately before and after the publication store, checking the full continuation.
+#[test]
+fn ipc_survives_preemption_at_the_reply_boundary() {
+    let images = Images::build_board(false, Some(ipc::Options::default())).unwrap();
+    for after in [false, true] {
+        let mut board = Board::provision(&images).unwrap();
+        let [a, b] = board.apps;
+        let mut saved = None;
+        let mut interrupted = false;
+        let mut target = None;
+        let mut resumed = false;
+        let mut answer = None;
+        for _ in 0..10000 {
+            let cpu = board.machine.cpu(b);
+            // Select the actual tagged store by its value and opcode, never a version-specific PC.
+            let publish = !interrupted
+                && board.machine.contexts.current(0) == Some(b)
+                && cpu.is_some_and(|cpu| {
+                    let word = images.service.as_ref().unwrap().1.image.words[cpu.pc as usize / 4];
+                    matches!(word >> 24, 0x4f | 0x6f)
+                        && cpu.stack.last() == Some(&((1_u64 << 32) | 42))
+                });
+            if publish && !after {
+                target = Some(cpu.unwrap().pc);
+                assert!(board.machine.devices.pend(0));
+            }
+            let step = board.advance().unwrap();
+            if let Some(pc) = target.take() {
+                assert!(matches!(step,Step::Interrupt{from,..} if from==b));
+                let cpu = board.machine.cpu(b).unwrap();
+                assert_eq!(pc, cpu.pc);
+                interrupted = true;
+                saved = Some(continuation(cpu));
+            }
+            if publish
+                && after
+                && let Step::Instruction { pc, .. } = step
+            {
+                target = Some(pc + 4);
+                assert!(board.machine.devices.pend(0));
+            }
+            if let Step::Transition(Transition::Transferred { from, to }) = step {
+                if to == b
+                    && let Some(saved) = saved.take()
+                {
+                    assert_eq!(saved, continuation(board.machine.cpu(b).unwrap()));
+                    resumed = true;
+                }
+                if from == a
+                    && let Some(values) = &board.machine.cpu(a).unwrap().result
+                {
+                    answer = Some(values[0]);
+                }
+            }
+            if board.halted(&step).unwrap() {
+                break;
+            }
+        }
+        assert!(interrupted && resumed && saved.is_none());
+        assert_eq!(answer, Some(49));
+    }
+}
+/// Replace one *guest* instruction at a time: the native window must enforce direction on access.
+#[test]
+fn ipc_service_cannot_read_replies_or_write_requests_or_control() {
+    let mut images = Images::build_board(false, Some(ipc::Options::default())).unwrap();
+    let original = images.service.as_ref().unwrap().1.source.clone();
+    for (probe, address) in [
+        ("write(REQUEST,99);", 131072),
+        ("write(0,99);", 65536),
+        ("let _ = read(REPLY);", 196608),
+    ] {
+        let changed = original.replace(
+            "let operands = read(REQUEST);",
+            &format!("{probe} let operands = read(REQUEST);"),
+        );
+        assert_ne!(changed, original);
+        images.service.as_mut().unwrap().1 =
+            Code::compile(&changed, &["context_yield", "window_map", "window_release"]).unwrap();
+        let mut board = Board::provision(&images).unwrap();
+        let mut denied = false;
+        for _ in 0..2000 {
+            if let Step::Fault { context, fault, .. } = board.advance().unwrap() {
+                assert_eq!(context, board.apps[1]);
+                assert_eq!((fault.cause, fault.info0), (0x22, address));
+                denied = true;
+                break;
+            }
+        }
+        assert!(denied, "unexpected access: {probe}");
+    }
+}

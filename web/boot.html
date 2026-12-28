@@ -64,6 +64,30 @@ button:hover:not(:disabled) { border-color: var(--muted); }
   padding: 8px; border: 1px solid var(--line); border-radius: 5px;
   background: var(--well); color: var(--text); font: 13px/1.5 var(--mono);
 }
+#ipc-form, #ipc-inspector { margin-bottom: 11px; }
+.ipc-fields {
+  display: grid; grid-template-columns: repeat(2, minmax(0, 10em)) minmax(12em, max-content) max-content;
+  gap: 8px; align-items: end; padding: 8px 11px 10px;
+}
+.ipc-fields label { display: grid; gap: 3px; color: var(--muted); min-width: 0; }
+.ipc-fields input, .ipc-fields select { width: 100%; min-width: 0; }
+.ipc-fields input { font-family: var(--mono); }
+#ipc-error { margin: 0 11px 10px; }
+.ipc-status { padding: 7px 11px 0; overflow-wrap: anywhere; }
+#ipc-request { color: var(--signal); }
+.ipc-data {
+  display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 12em), 1fr));
+  gap: 7px 15px; padding: 8px 11px;
+}
+.ipc-data dt { color: var(--muted); }
+.ipc-data dd { overflow-wrap: anywhere; }
+#ipc-received { color: var(--signal); }
+.ipc-counters { border-top: 1px solid var(--line); padding: 6px 11px; }
+@media (max-width: 600px) {
+  .ipc-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .ipc-fields input, .ipc-fields select { font-size: 16px; }
+  .ipc-fields :is(input, select, button) { min-height: 44px; }
+}
 .metrics { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .metrics div { display: flex; gap: 6px; }
 .metrics dt, .positions dt { color: var(--muted); }
@@ -155,6 +179,7 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
   <nav class="group scenario-nav" aria-label="Debugger scenario">
     <a id="first-link" href="#first-boot" aria-current="page">First Boot</a>
     <a id="lifecycle-link" href="#lifecycle">Phase 1 · Lifecycle</a>
+    <a id="ipc-link" href="#ipc">Phase 2 · Service call</a>
   </nav>
   <p class="intro" id="first-intro">Watch a timer interrupt make two apps take turns. Start with <strong>Next event</strong>,
     or use <strong>Run to IRQ</strong> to stop when the processor enters the timer handler.</p>
@@ -162,10 +187,27 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
     The guest scheduler retires and releases B. Start with <strong>Run to loader</strong> to pause and supply a Rust replacement.</p>
   <p class="intro" id="replay-intro" hidden>The guest scheduler creates and dispatches C. Use <strong>Next event</strong> to see each handoff
     or <strong>Run to idle</strong> to finish. Reset and rewind keep the admitted code; <strong>Load fresh board</strong> discards it.</p>
+  <p class="intro" id="ipc-intro" hidden>Two Rust apps work through the guest scheduler. A lends B a read-only request page
+    and a write-only reply page. Use <strong>Next message</strong> to follow the calls, or <strong>Next event</strong> for every handoff.
+    B computes <code>x × y</code> and <code>(x + 1) × y</code>, wrapping at 32 bits. A checks the reply tag and withdraws access.</p>
+  <form class="panel" id="ipc-form" aria-labelledby="ipc-settings" hidden>
+    <div class="heading">
+      <h2 id="ipc-settings">Board settings</h2>
+      <p class="muted">Edits apply only to a new board. Reset replays the current board.</p>
+    </div>
+    <div class="ipc-fields">
+      <label>Left operand (x)<input id="ipc-left" type="text" inputmode="numeric" autocomplete="off" spellcheck="false"></label>
+      <label>Right operand (y)<input id="ipc-right" type="text" inputmode="numeric" autocomplete="off" spellcheck="false"></label>
+      <label>Second call<select id="ipc-mode"></select></label>
+      <button type="submit" id="ipc-new">Start new board</button>
+    </div>
+    <p class="error" id="ipc-error" role="alert" hidden></p>
+  </form>
   <section class="panel" id="controls" aria-label="Board execution controls">
     <div class="bar">
       <div class="group" role="group" aria-label="Run controls">
-        <button type="button" class="primary" data-mode="event" disabled>Next event</button>
+        <button type="button" class="primary" id="message" data-mode="message" hidden disabled>Next message</button>
+        <button type="button" class="primary" id="event" data-mode="event" disabled>Next event</button>
         <button type="button" data-mode="irq" disabled>Run to IRQ</button>
         <button type="button" id="run" data-mode="run" disabled>Run to idle</button>
       </div>
@@ -192,6 +234,21 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
     </div>
   </section>
   <p id="error" class="error" role="alert" hidden></p>
+  <section class="panel" id="ipc-inspector" aria-labelledby="ipc-heading" hidden>
+    <div class="heading"><h2 id="ipc-heading">Transfer inspector</h2><p class="mono muted" id="ipc-board"></p></div>
+    <p class="ipc-status" role="status"><strong id="ipc-request"></strong> · <span id="ipc-status"></span></p>
+    <dl class="ipc-data">
+      <div><dt>Reply written by B</dt><dd class="mono" id="ipc-written"></dd></div>
+      <div><dt>Results accepted by A</dt><dd class="mono" id="ipc-received"></dd></div>
+      <div><dt>B’s request page access</dt><dd class="mono" id="ipc-request-access"></dd></div>
+      <div><dt>B’s reply page access</dt><dd class="mono" id="ipc-reply-access"></dd></div>
+    </dl>
+    <dl class="metrics mono ipc-counters">
+      <div><dt>Early wakeups</dt><dd id="ipc-early"></dd></div>
+      <div><dt>Stale tags rejected</dt><dd id="ipc-stale"></dd></div>
+      <div><dt>Grants withdrawn</dt><dd id="ipc-revoked"></dd></div>
+    </dl>
+  </section>
   <section class="panel" id="stop" aria-label="Current CPU stop">
     <div role="status" aria-live="polite">
       <h2 id="stop-title">Loading First Boot…</h2>
@@ -276,7 +333,7 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
 </main>
 <script>
 const commands = new Map([
-  ['event', 'Next event'], ['irq', 'Run to IRQ'], ['run', 'Run to idle'],
+  ['event', 'Next event'], ['message', 'Next message'], ['irq', 'Run to IRQ'], ['run', 'Run to idle'],
   ['isa', 'Step C1'], ['wasm', 'Step Wasm'], ['source', 'Step source'],
   ['back', 'Back'], ['reset', 'Reset']
 ]);
@@ -304,13 +361,23 @@ async function post(payload) {
   return data;
 }
 
+const defaultIpc = Object.freeze({ left: 6, right: 7, mode: 'normal' });
+const ipcModes = new Map([
+  ['normal', 'Normal reply'], ['stale', 'Stale reply tag'],
+  ['revoke', 'Revoke access'], ['failure', 'Service failure']
+]);
+const isU32Input = value => typeof value === 'string' && value.length > 0
+  && !/[^0-9]/.test(value) && Number(value) <= 0xffff_ffff;
+
 function scenarioFromHash(hash) {
+  if (hash === '#ipc') return 'ipc';
   return hash === '#lifecycle' ? 'lifecycle' : 'first';
 }
 
 function createBoot(request, changed = () => {}, initialScenario = 'first') {
   let id = null, images = null, state = null, sample = null, selection = '', busy = false, error = '';
   let scenario = initialScenario, requestedScenario = scenario;
+  let ipcConfig = defaultIpc, ipcError = '';
   const points = new Map();
   const context = key => state?.contexts.find(item => item.key === key);
   const isBreakpoint = (key, pc) => points.get(key)?.has(pc) ?? false;
@@ -339,17 +406,20 @@ function createBoot(request, changed = () => {}, initialScenario = 'first') {
   function open() {
     if (busy) return;
     scenario = requestedScenario;
+    ipcError = '';
     id = images = state = sample = null;
     selection = '';
     points.clear();
     return transact(async () => {
-      ({ id, images, state, sample = null } = await request(scenario === 'lifecycle'
-        ? { action: 'boot', scenario } : { action: 'boot' }));
+      const payload = scenario === 'ipc' ? { action: 'boot', scenario, ipc: ipcConfig }
+        : scenario === 'lifecycle' ? { action: 'boot', scenario } : { action: 'boot' };
+      ({ id, images, state, sample = null } = await request(payload));
     });
   }
 
   function canStep(mode, target) {
     if (!state || busy) return false;
+    if (mode === 'message' && scenario !== 'ipc') return false;
     if (mode === 'reset') return true;
     if (mode === 'back') return state.boundary > 0;
     if (mode === 'seek') return Number.isSafeInteger(target) && target >= 0 && target < state.boundary
@@ -365,6 +435,7 @@ function createBoot(request, changed = () => {}, initialScenario = 'first') {
     get accepted() { return !!images?.replacement; },
     get state() { return state; }, get images() { return images; },
     get busy() { return busy; }, get error() { return error; },
+    get ipcError() { return ipcError; },
     get selection() { return selection; },
     get context() { return context(selection || state?.active) ?? state?.contexts[0]; },
     canStep, canLoad, isBreakpoint,
@@ -381,6 +452,23 @@ function createBoot(request, changed = () => {}, initialScenario = 'first') {
       changed();
     },
     open,
+    newIpcBoard(left, right, mode) {
+      if (busy || scenario !== 'ipc') return;
+      for (const [label, value] of [['Left', left], ['Right', right]]) {
+        if (!isU32Input(value)) {
+          ipcError = `${label} operand must be a whole number from 0 to 4,294,967,295 (digits only).`;
+          changed();
+          return;
+        }
+      }
+      if (!ipcModes.has(mode)) {
+        ipcError = 'Choose a service call mode.';
+        changed();
+        return;
+      }
+      ipcConfig = { left: Number(left), right: Number(right), mode };
+      return open();
+    },
     selectScenario(nextScenario) {
       requestedScenario = nextScenario;
       if (scenario !== requestedScenario) return open();
@@ -438,6 +526,7 @@ function stopExplanation(state) {
 }
 
 function taskCaption(task) {
+  if (task.outcome) return `${task.status} · ${task.outcome}`;
   if (task.faulted) return `${task.status} · fault`;
   const value = task.result != null ? `result ${task.result}` : hex(task.pc);
   return `${task.status} · ${value}`;
@@ -449,6 +538,23 @@ function reuseCaption(reuse) {
   if (reuse.after == null) return before;
   const page = reuse.samePage ? 'same page' : 'different page';
   return `${before} → C at creation (${page}): ${reuse.after}`;
+}
+
+function ipcSnapshot(ipc) {
+  const access = (granted, mapped, rights) => {
+    if (!granted) return mapped ? 'Revoked · slot retained' : 'Not granted';
+    return mapped === false ? `Granted · not mapped (${rights})` : `Live · ${rights}`;
+  };
+  return {
+    board: `x = ${ipc.left} · y = ${ipc.right} · ${ipcModes.get(ipc.mode) ?? ipc.mode}`,
+    status: ipc.fault ? `${ipc.status} · ${ipc.fault}` : ipc.status,
+    request: ipc.request === 0 ? 'Not started' : `Call ${ipc.request} of 2`,
+    written: ipc.reply == null ? '—' : `${ipc.reply} · tag #${ipc.replyId ?? '—'}`,
+    received: ipc.accepted.map((value, index) => `#${index + 1}: ${value}`).join(' · ') || '—',
+    'request-access': access(ipc.requestAccess, ipc.requestMapped, 'read-only'),
+    'reply-access': access(ipc.replyAccess, ipc.replyMapped, 'write-only'),
+    early: ipc.early, stale: ipc.stale, revoked: ipc.revoked
+  };
 }
 
 function eventWord(event, contexts, images) {
@@ -563,7 +669,7 @@ function mount() {
   function renderContext(context) {
     set('identity', `${context.id} · domain ${context.domain}`);
     set('fp', hex(context.fp));
-    set('result', context.result ?? '—');
+    set('result', context.outcome ?? context.result ?? '—');
     set('stack', context.stack.length ? `${context.stack.join(', ')}  (top at right)` : '—');
     set('frames', context.frames.map(frame =>
       `fn ${frame.function} · PC ${hex(frame.pc)} · FP ${hex(frame.fp)}`).join('\n') || '—');
@@ -648,15 +754,26 @@ function mount() {
   }
 
   function render() {
-    const { scenario, state, context, selection, sample, accepted, busy, error } = model;
+    const { scenario, state, context, selection, sample, accepted, busy, error, ipcError } = model;
     const lifecycle = scenario === 'lifecycle';
+    const ipc = scenario === 'ipc';
     const showLoader = lifecycle && !!state?.awaitingProgram && !state.done;
-    const title = lifecycle ? 'Phase 1 · Lifecycle' : 'First Boot';
+    const title = ipc ? 'Phase 2 · Service call' : lifecycle ? 'Phase 1 · Lifecycle' : 'First Boot';
     document.title = `C1 Lab · ${title}`;
     set('scenario-title', title);
-    $(lifecycle ? 'lifecycle-link' : 'first-link').setAttribute('aria-current', 'page');
-    $(lifecycle ? 'first-link' : 'lifecycle-link').removeAttribute('aria-current');
-    $('first-intro').hidden = lifecycle;
+    for (const name of ['first', 'lifecycle', 'ipc']) {
+      const link = $(`${name}-link`);
+      if (name === scenario) link.setAttribute('aria-current', 'page');
+      else link.removeAttribute('aria-current');
+    }
+    $('first-intro').hidden = scenario !== 'first';
+    $('ipc-intro').hidden = $('ipc-form').hidden = !ipc;
+    $('message').hidden = !ipc;
+    $('event').classList.toggle('primary', !ipc);
+    $('ipc-inspector').hidden = !ipc || !state?.ipc;
+    $('ipc-error').hidden = !ipcError;
+    set('ipc-error', ipcError);
+    for (const id of ['ipc-left', 'ipc-right', 'ipc-mode', 'ipc-new']) $(id).disabled = busy;
     $('lifecycle-intro').hidden = !lifecycle || accepted;
     $('replay-intro').hidden = !lifecycle || !accepted;
     set('run', lifecycle && !accepted && !state?.done ? 'Run to loader' : 'Run to idle');
@@ -669,7 +786,7 @@ function mount() {
     }
     for (const button of controls) button.disabled = !model.canStep(button.dataset.mode);
     $('command-submit').disabled = !state || busy;
-    $('reload').hidden = !lifecycle && !error;
+    $('reload').hidden = !lifecycle && (ipc || !error);
     $('reload').disabled = busy;
     $('error').hidden = !error || showLoader;
     $('load-error').hidden = !error || !showLoader;
@@ -686,6 +803,9 @@ function mount() {
     }
     if (state !== renderedState) {
       describeStop(state);
+      if (ipc && state.ipc) {
+        for (const [key, value] of Object.entries(ipcSnapshot(state.ipc))) set(`ipc-${key}`, value);
+      }
       const follow = state.active ? 'Follow active CPU' : 'Default context (CPU inactive)';
       $('inspect').replaceChildren(...[['', follow], ...state.contexts.map(item =>
         [item.key, `${item.label}${item.key === state.active ? ' · active' : ''}`])].map(([key, label]) => {
@@ -715,6 +835,19 @@ function mount() {
   });
   $('inspect').addEventListener('change', event => model.inspect(event.target.value));
   $('reload').addEventListener('click', () => model.open());
+  for (const [mode, label] of ipcModes) {
+    const option = el('option', label);
+    option.value = mode;
+    $('ipc-mode').append(option);
+  }
+  $('ipc-left').value = defaultIpc.left;
+  $('ipc-right').value = defaultIpc.right;
+  $('ipc-mode').value = defaultIpc.mode;
+  $('ipc-form').addEventListener('submit', event => {
+    event.preventDefault();
+    set('command-note', '');
+    model.newIpcBoard($('ipc-left').value, $('ipc-right').value, $('ipc-mode').value);
+  });
   $('loader').addEventListener('submit', event => {
     event.preventDefault();
     model.load($('replacement-source').value);
@@ -746,7 +879,7 @@ function mount() {
     const url = URL.createObjectURL(blob);
     const link = el('a');
     link.href = url;
-    link.download = model.scenario === 'lifecycle' ? 'c1-lifecycle-trace.json' : 'c1-first-boot-trace.json';
+    link.download = model.scenario === 'first' ? 'c1-first-boot-trace.json' : `c1-${model.scenario}-trace.json`;
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
   });

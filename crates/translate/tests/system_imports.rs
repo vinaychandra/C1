@@ -333,6 +333,7 @@ fn allowlisted_runtime_imports_lower_to_exact_words_without_dropping_status() {
         ("irq_schedule", "", "i32", 0xe0310003),
         ("device_write32", "i64 i64 i32", "i32", 0xe0330006),
         ("device_write64", "i64 i64 i64", "i32", 0xe0330007),
+        ("context_yield", "", "i32", 0xe0310000),
     ];
     for (name, params, results, word) in cases {
         let args = params
@@ -356,6 +357,9 @@ fn allowlisted_runtime_imports_lower_to_exact_words_without_dropping_status() {
             "{name}"
         );
         let pc = image.words.iter().position(|&w| w == word).unwrap();
+        let origin = &image.wasm[image.origins[pc].unwrap()];
+        assert_eq!(origin.function, 1);
+        assert_eq!(origin.text, "call 0");
         assert_ne!(
             image.words.get(pc + 1),
             Some(&0x02000001),
@@ -372,7 +376,7 @@ fn allowlisted_runtime_imports_lower_to_exact_words_without_dropping_status() {
     assert_eq!(c1_translate::SYSTEM_IMPORTS.len(), 27);
 }
 
-/// Runtime import names are not aliases and their exact signatures are mandatory.
+/// Runtime import approval is by exact field name and signature.
 #[test]
 fn runtime_imports_reject_wrong_types_and_reexports() {
     for (field, decl, allowed) in [
@@ -382,6 +386,23 @@ fn runtime_imports_reject_wrong_types_and_reexports() {
             "context_switch",
         ),
         ("irq_schedule", "(func (result i64))", "irq_schedule"),
+        ("context_yield", "(func (result i64))", "context_yield"),
+        (
+            "context_yield",
+            "(func (param i64) (result i32))",
+            "context_yield",
+        ),
+        ("context_yield", "(func (result i32))", "irq_schedule"),
+        (
+            "grant_issue_handle",
+            "(func (param i64 i64 i64 i64 i64) (result i64))",
+            "grant_issue_handle",
+        ),
+        (
+            "grant_issue_handle",
+            "(func (param i64 i64 i64 i64 i32) (result i64 i32))",
+            "grant_issue_handle",
+        ),
         (
             "device_write32",
             "(func (param i64 i64 i64) (result i32))",
@@ -399,9 +420,15 @@ fn runtime_imports_reject_wrong_types_and_reexports() {
         ),
     ] {
         let bytes = wat::parse_str(format!(r#"(module (import "c1" "{field}" {decl}))"#)).unwrap();
+        let error = translate_with_system_imports(&bytes, 0, &[allowed]).unwrap_err();
+        let expected = if field == allowed {
+            "wrong signature"
+        } else {
+            "unapproved system import"
+        };
         assert!(
-            translate_with_system_imports(&bytes, 0, &[allowed]).is_err(),
-            "{field} {decl}"
+            error.to_string().contains(expected),
+            "{field} {decl}: {error}"
         );
     }
     let bytes = wat::parse_str(
@@ -411,6 +438,68 @@ fn runtime_imports_reject_wrong_types_and_reexports() {
     )
     .unwrap();
     assert!(translate_with_system_imports(&bytes, 0, &["context_switch"]).is_err());
+}
+
+/// The grant alias returns only the native handle and leaves its bits intact.
+#[test]
+fn grant_issue_handle_drops_only_status_at_the_call_origin() {
+    use c1_isa::Ty::{I32, I64};
+
+    let name = "grant_issue_handle";
+    let bytes = wat::parse_str(
+        r#"(module
+        (import "c1" "grant_issue_handle" (func $issue (param i64 i64 i64 i64 i32) (result i64)))
+        (func (export "run") (param i64 i64 i64 i64 i32) (result i64)
+            local.get 0 local.get 1 local.get 2 local.get 3 local.get 4 call $issue))"#,
+    )
+    .unwrap();
+    let image = translate_with_system_imports(&bytes, 0, &[name]).unwrap();
+    assert_eq!(image.functions[0].sig.params, [I64, I64, I64, I64, I32]);
+    assert_eq!(image.functions[0].sig.results, [I64]);
+    assert_eq!(image.functions[1].peak, 5);
+    let pc = image.words.iter().position(|&w| w == 0xe0300040).unwrap();
+    assert_eq!(&image.words[pc + 1..], &[0x02000001, 0x16000001]);
+    assert_eq!(image.origins[pc], image.origins[pc + 1]);
+    let origin = &image.wasm[image.origins[pc].unwrap()];
+    assert_eq!(origin.function, 1);
+    assert_eq!(origin.text, "call 0");
+    assert_eq!(bytes[origin.offset], 0x10);
+    assert!(c1_translate::translate(&bytes).is_err());
+    assert!(translate_with_system_imports(&bytes, 0, &["grant_issue", "context_yield"]).is_err());
+    assert!(
+        c1_translate::SYSTEM_IMPORTS
+            .iter()
+            .all(|abi| abi.name != name)
+    );
+}
+
+/// The IPC runtime aliases cannot escape direct-call lowering.
+#[test]
+fn ipc_runtime_aliases_reject_escapes() {
+    for (name, signature, result) in [
+        ("context_yield", "(result i32)", "i32"),
+        (
+            "grant_issue_handle",
+            "(param i64 i64 i64 i64 i32) (result i64)",
+            "i64",
+        ),
+    ] {
+        for (body, error) in [
+            (r#"(export "alias" (func $alias))"#.into(), "reexport"),
+            ("(elem declare func $alias)".into(), "element escape"),
+            (
+                format!("(func (result {result}) unreachable return_call $alias)"),
+                "reference/tail escape",
+            ),
+        ] {
+            let bytes = wat::parse_str(format!(
+                r#"(module (import "c1" "{name}" (func $alias {signature})) {body})"#,
+            ))
+            .unwrap();
+            let err = translate_with_system_imports(&bytes, 0, &[name]).unwrap_err();
+            assert!(err.to_string().contains(error), "{name}: {err}");
+        }
+    }
 }
 
 /// The convenience ABI drops only status and budgets its transient extra result.
