@@ -6,7 +6,7 @@
 //! even when execution returns to the same PC. Stale requests receive HTTP 409.
 
 use crate::first_boot::{Images, Monitor};
-use anyhow::{Result, anyhow, bail, ensure};
+use anyhow::{Context, Result, anyhow, bail, ensure};
 use c1_lab::{Control, Debugger, Mode, Program, Settings, SystemProfile, verify_configured};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -19,13 +19,20 @@ use tiny_http::{Header, Method, Request, Response, Server};
 enum Scenario {
     Lifecycle,
     Ipc,
+    Apps,
 }
 
 /// Reject mismatched inputs before replacing a paused board.
 fn boot_images(
     scenario: Option<Scenario>,
     ipc: Option<crate::first_boot::ipc::Options>,
+    apps: Option<crate::first_boot::apps::Options>,
 ) -> Result<Images> {
+    if matches!(scenario, Some(Scenario::Apps)) {
+        ensure!(ipc.is_none(), "Choose one board configuration");
+        return apps.context("Provide apps settings")?.build();
+    }
+    ensure!(apps.is_none(), "App settings require the apps scenario");
     match (scenario, ipc) {
         (Some(Scenario::Ipc), options) => {
             Images::build_board(false, Some(options.unwrap_or_default()))
@@ -45,7 +52,12 @@ enum Action {
     Boot {
         scenario: Option<Scenario>,
         ipc: Option<crate::first_boot::ipc::Options>,
+        apps: Option<crate::first_boot::apps::Options>,
     },
+    /// Re-run captured modules independently of the system board.
+    AppCompare { id: String, revision: String },
+    /// Return editable starter text without changing either running session.
+    AppExamples,
     /// Admit a single import-free program, only at the board's input boundary.
     BootLoad {
         id: String,
@@ -292,7 +304,7 @@ pub fn serve(port: u16) -> Result<()> {
     let mut revision = Revision::default();
     let mut images;
     let mut boot_revision = Revision::default();
-    let mut boot = None;
+    let mut boot: Option<(String, Monitor<'_>)> = None;
     for mut req in server.incoming_requests() {
         let action = match decode(&mut req, &addr) {
             Ok(Some(a)) => a,
@@ -304,7 +316,19 @@ pub fn serve(port: u16) -> Result<()> {
         let result = match action {
             Action::Privacy { options } => crate::privacy::record(options)
                 .map_err(|_| anyhow!("Privacy check failed; run c1-lab privacy for details")),
-            Action::Boot { scenario, ipc } => match boot_images(scenario, ipc) {
+            Action::AppCompare {
+                id,
+                revision: expected,
+            } => (|| {
+                let (current, monitor) = boot.as_ref().ok_or(StaleSession)?;
+                boot_revision.check(&id, current, Some(&expected))?;
+                monitor.compare_apps()
+            })(),
+            Action::Boot {
+                scenario,
+                ipc,
+                apps,
+            } => match boot_images(scenario, ipc, apps) {
                 Err(error) => Err(error),
                 Ok(fresh) => {
                     // Never retain an earlier board’s admitted source in a new session.
@@ -333,6 +357,7 @@ pub fn serve(port: u16) -> Result<()> {
                 Ok(monitor.listing(&id, state))
             })(),
             Action::Imports => Ok(import_catalog()),
+            Action::AppExamples => Ok(crate::first_boot::apps::examples()),
             Action::BootStep {
                 id,
                 revision: expected,
@@ -437,6 +462,8 @@ fn dispatch(
             Ok(json!({"values": values}))
         }
         Action::BootStep { .. }
+        | Action::AppCompare { .. }
+        | Action::AppExamples
         | Action::Privacy { .. }
         | Action::Boot { .. }
         | Action::BootLoad { .. }

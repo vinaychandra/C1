@@ -53,6 +53,18 @@ const causes = new Map([
 
 async function main() {
   let input;
+  let instance;
+  // App mode adds complete memory evidence without changing the normal protocol.
+  function reply(outcome) {
+    if (input?.appMemoryCount !== undefined) {
+      const memories = Object.values(instance.exports).filter(value => value instanceof WebAssembly.Memory);
+      outcome.memories = memories.map(memory => {
+        if (memory.buffer.byteLength > 131072) throw new Error('app memory exceeds two pages');
+        return Buffer.from(memory.buffer).toString('hex');
+      });
+    }
+    process.stdout.write(JSON.stringify(outcome));
+  }
   try {
     input = JSON.parse(await new Promise((resolve, reject) => {
       let text = '';
@@ -73,12 +85,17 @@ async function main() {
 
     const module = await WebAssembly.compile(Buffer.from(wasm, 'hex'));
     if (WebAssembly.Module.imports(module).length !== 0) throw new Error('module imports are not supported');
-    const instance = await WebAssembly.instantiate(module, {});
+    if (input.appMemoryCount !== undefined) {
+      if (![0, 1].includes(input.appMemoryCount)) throw new Error('invalid app memory count');
+      const exports = WebAssembly.Module.exports(module).filter(item => item.kind === 'memory');
+      if (exports.length !== input.appMemoryCount) throw new Error('app memory is unobservable: require exactly one export for its memory');
+    }
+    instance = await WebAssembly.instantiate(module, {});
     const fn = instance.exports[entry];
     if (typeof fn !== 'function') throw new Error(`export is not a function: ${entry}`);
     const value = fn(...params.map((type, i) => toValue(rawBits(args[i], type), type)));
     const values = results.length === 0 ? [] : results.length === 1 ? [value] : value;
-    process.stdout.write(JSON.stringify({ values: results.map((type, i) => fromValue(values[i], type)) }));
+    reply({ values: results.map((type, i) => fromValue(values[i], type)) });
   } catch (error) {
     if (error instanceof WebAssembly.RuntimeError) {
       if (error.message.toLowerCase() === 'null function or function signature mismatch') {
@@ -87,7 +104,7 @@ async function main() {
       }
       const trap = causes.get(error.message.toLowerCase());
       if (trap !== undefined) {
-        process.stdout.write(JSON.stringify({ trap }));
+        reply({ trap });
         return;
       }
     }

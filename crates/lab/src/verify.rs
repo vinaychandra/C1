@@ -9,6 +9,9 @@ use std::io::{Read, Seek};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
+mod apps;
+pub use apps::compare_app;
+
 /// Compare the program’s return bits or trap with Node, without advancing the debugger.
 /// The reply contains `status` (`match`, `mismatch` or `unavailable`) and a readable `detail`.
 pub fn verify(program: &Program) -> Value {

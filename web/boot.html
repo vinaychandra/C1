@@ -83,10 +83,41 @@ button:hover:not(:disabled) { border-color: var(--muted); }
 .ipc-data dd { overflow-wrap: anywhere; }
 #ipc-received { color: var(--signal); }
 .ipc-counters { border-top: 1px solid var(--line); padding: 6px 11px; }
+#apps-form, #apps-live { margin-bottom: 11px; }
+.app-toolbar { border-bottom: 1px solid var(--line); }
+.app-toolbar button[aria-selected=true] { background: var(--signal-bg); border-color: var(--signal); color: var(--signal); }
+.app-tools { margin-left: auto; }
+.app-editor { display: grid; gap: 8px; padding: 8px 11px; }
+.app-fields { display: grid; grid-template-columns: minmax(6em, auto) minmax(12em, 1fr) minmax(14em, 1fr); gap: 8px; }
+.app-fields label, .app-source { display: grid; gap: 3px; color: var(--muted); min-width: 0; }
+.app-fields :is(input, select) { width: 100%; min-width: 0; }
+.app-fields input { font-family: var(--mono); }
+.app-starter { display: flex; align-items: end; gap: 6px; min-width: 0; }
+.app-starter label { flex: 1; }
+.app-starter button { white-space: nowrap; }
+#apps-source {
+  width: 100%; min-height: 7rem; resize: vertical; padding: 8px;
+  border: 1px solid var(--line); border-radius: 5px; background: var(--well);
+  color: var(--text); font: 13px/1.5 var(--mono);
+}
+.app-actions { justify-content: space-between; }
+#apps-draft-status[data-dirty=true] { color: var(--signal); }
+#apps-form .error, #apps-compare-error { margin: 0 11px 8px; }
+#apps-live .app-memory { padding: 0 11px 8px; overflow-wrap: anywhere; white-space: pre-line; }
+#apps-live dd[data-fault=true] { color: var(--red); }
+.app-comparison { padding: 8px 11px; border-top: 1px solid var(--line); }
+.app-comparison ol { margin: 6px 0 0; padding-left: 2ch; }
+.app-comparison li { overflow-wrap: anywhere; white-space: pre-wrap; }
+.app-comparison [data-status=match] { color: var(--signal); }
+.app-comparison [data-status=mismatch] { color: var(--red); }
 @media (max-width: 600px) {
   .ipc-fields { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .ipc-fields input, .ipc-fields select { font-size: 16px; }
   .ipc-fields :is(input, select, button) { min-height: 44px; }
+  .app-fields { grid-template-columns: minmax(0, 1fr); }
+  .app-tools { margin-left: 0; }
+  #apps-form :is(input, select, textarea) { font-size: 16px; }
+  #apps-form :is(input, select, button), #apps-compare { min-height: 44px; }
 }
 .metrics { display: flex; flex-wrap: wrap; gap: 4px 14px; }
 .metrics div { display: flex; gap: 6px; }
@@ -181,6 +212,7 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
     <a id="lifecycle-link" href="#lifecycle">Phase 1 · Lifecycle</a>
     <a id="ipc-link" href="#ipc">Phase 2 · Service call</a>
     <a href="/privacy">Phase 3 · App privacy →</a>
+    <a id="apps-link" href="#apps">Phase 4 · Write your own apps</a>
   </nav>
   <p class="intro" id="first-intro">Watch a timer interrupt make two apps take turns. Start with <strong>Next event</strong>,
     or use <strong>Run to IRQ</strong> to stop when the processor enters the timer handler.</p>
@@ -203,6 +235,46 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
       <button type="submit" id="ipc-new">Start new board</button>
     </div>
     <p class="error" id="ipc-error" role="alert" hidden></p>
+  </form>
+  <p class="intro" id="apps-intro" hidden>Write two or three apps and inspect them on the same timer-driven board. Build new code to run it;
+    <strong>Reset</strong> and <strong>Back</strong> replay the current build without touching your drafts.</p>
+  <form class="panel" id="apps-form" aria-labelledby="apps-edit-heading" hidden>
+    <div class="heading">
+      <h2 id="apps-edit-heading">App drafts</h2>
+      <p id="apps-draft-status" class="mono muted" role="status"></p>
+    </div>
+    <div class="bar app-toolbar">
+      <div class="group" role="tablist" aria-label="App drafts">
+        <button id="app-tab-a" type="button" role="tab" aria-controls="apps-editor" aria-selected="true">App A</button>
+        <button id="app-tab-b" type="button" role="tab" aria-controls="apps-editor" aria-selected="false" tabindex="-1">App B</button>
+        <button id="app-tab-c" type="button" role="tab" aria-controls="apps-editor" aria-selected="false" tabindex="-1">App C</button>
+      </div>
+      <div class="group app-tools">
+        <button id="apps-toggle-c" type="button">Remove App C</button>
+        <button id="apps-shared" type="button">Try shared pair</button>
+        <button id="apps-private" type="button" hidden>Back to private drafts</button>
+      </div>
+    </div>
+    <div class="app-editor" id="apps-editor" role="tabpanel" aria-labelledby="app-tab-a">
+      <div class="app-fields">
+        <label>Language<select id="apps-language"><option value="rust">Rust</option><option value="wat">WAT</option></select></label>
+        <label>Arguments · up to four i32<input id="apps-args" type="text" placeholder="e.g. 6, -7" autocomplete="off" spellcheck="false"></label>
+        <div class="app-starter"><label>Starter<select id="apps-starter" aria-describedby="apps-starter-detail"></select></label>
+          <button id="apps-use-starter" type="button">Replace draft</button></div>
+      </div>
+      <p id="apps-starter-detail" class="muted" hidden></p>
+      <label class="app-source">Source<textarea id="apps-source" rows="5" wrap="off" spellcheck="false" autocomplete="off"
+        autocapitalize="off" aria-describedby="apps-contract"></textarea></label>
+      <p class="muted" id="apps-contract"></p>
+    </div>
+    <p class="error" id="apps-error" role="alert" hidden></p>
+    <div class="bar app-actions">
+      <label class="group">C1 profile <select id="apps-profile"><option value="base">Base</option><option value="extended">Extended</option></select></label>
+      <div class="group">
+        <button id="apps-pause" type="submit">Build &amp; pause</button>
+        <button id="apps-run" type="submit" class="primary">Build &amp; run</button>
+      </div>
+    </div>
   </form>
   <section class="panel" id="controls" aria-label="Board execution controls">
     <div class="bar">
@@ -235,6 +307,21 @@ button.event:hover:not(:disabled), button.event:focus-visible { background: var(
     </div>
   </section>
   <p id="error" class="error" role="alert" hidden></p>
+  <section class="panel" id="apps-live" aria-labelledby="apps-live-heading" hidden>
+    <div class="heading"><h2 id="apps-live-heading">Live board results</h2><p class="mono muted" id="apps-live-config"></p></div>
+    <dl class="ipc-data">
+      <div id="apps-outcome-a"><dt>App A</dt><dd class="mono" id="apps-result-a"></dd></div>
+      <div id="apps-outcome-b"><dt>App B</dt><dd class="mono" id="apps-result-b"></dd></div>
+      <div id="apps-outcome-c"><dt>App C</dt><dd class="mono" id="apps-result-c"></dd></div>
+    </dl>
+    <p class="app-memory mono muted" id="apps-memory"></p>
+    <div class="app-comparison">
+      <div class="group"><button id="apps-compare" type="button">Compare compiled apps</button>
+        <p class="muted" id="apps-compare-note"></p></div>
+      <ol id="apps-reports" aria-label="Comparison reports" aria-live="polite" hidden></ol>
+    </div>
+    <p class="error" id="apps-compare-error" role="alert" hidden></p>
+  </section>
   <section class="panel" id="ipc-inspector" aria-labelledby="ipc-heading" hidden>
     <div class="heading"><h2 id="ipc-heading">Transfer inspector</h2><p class="mono muted" id="ipc-board"></p></div>
     <p class="ipc-status" role="status"><strong id="ipc-request"></strong> · <span id="ipc-status"></span></p>
@@ -371,20 +458,47 @@ const isU32Input = value => typeof value === 'string' && value.length > 0
   && !/[^0-9]/.test(value) && Number(value) <= 0xffff_ffff;
 
 function scenarioFromHash(hash) {
+  if (hash === '#apps') return 'apps';
   if (hash === '#ipc') return 'ipc';
   return hash === '#lifecycle' ? 'lifecycle' : 'first';
+}
+
+function appDraft(example) {
+  return { language: example.language, source: example.source.replace(/\r\n?/g, '\n'),
+    args: example.args.join(', '), starter: example.key };
+}
+
+const appLetter = index => 'ABC'[index];
+
+function appArgs(text) {
+  const args = text.trim() ? text.split(',').map(value => value.trim()) : [];
+  if (args.length > 4 || args.some(value => !/^[+-]?\d+$/.test(value)
+      || Number(value) < -0x8000_0000 || Number(value) > 0xffff_ffff)) {
+    return null;
+  }
+  return args.map(value => String(Number(value)));
 }
 
 function createBoot(request, changed = () => {}, initialScenario = 'first') {
   let id = null, images = null, state = null, sample = null, selection = '', busy = false, error = '';
   let scenario = initialScenario, requestedScenario = scenario;
   let ipcConfig = defaultIpc, ipcError = '';
+  let starters = null, privateDrafts = [], sharedDrafts = [], compiled = null;
+  let appError = '', appCompareError = '', appReports = null, appActivity = '';
+  let appProfile = 'base', appShared = false, appC = true, firstAppBuild = true;
+  const draftBank = () => appShared ? sharedDrafts : privateDrafts;
+  const appDrafts = () => draftBank().slice(0, appShared || !appC ? 2 : 3);
+  const appConfig = () => ({ profile: appProfile, shared: appShared, programs: appDrafts() });
+  const canEditApps = () => scenario === 'apps' && !!starters && !busy;
+  const appStarters = () => !starters ? [] : appShared ? starters.shared : starters.examples;
   const points = new Map();
   const context = key => state?.contexts.find(item => item.key === key);
   const isBreakpoint = (key, pc) => points.get(key)?.has(pc) ?? false;
+  const canCompareApps = () => scenario === 'apps' && !!state?.apps && !state.apps.shared && !busy;
 
-  async function transact(operation, keepOnBadRequest = false) {
+  async function transact(operation, keepOnBadRequest = false, activity = '') {
     busy = true;
+    appActivity = activity;
     error = '';
     changed();
     try {
@@ -398,10 +512,46 @@ function createBoot(request, changed = () => {}, initialScenario = 'first') {
       }
     } finally {
       busy = false;
+      appActivity = '';
       // Hash changes can arrive during a mutation. Let it settle before opening the latest selection.
       if (scenario !== requestedScenario) await open();
       else changed();
     }
+  }
+
+  async function bootApps(run = false) {
+    const config = appConfig();
+    let board;
+    appError = '';
+    const programs = config.programs.map(({ language, source, args }) => ({ language, source, args: appArgs(args) }));
+    const invalid = programs.findIndex(program => program.args === null);
+    if (invalid !== -1) {
+      appError = `App ${appLetter(invalid)}: use up to four comma-separated decimal i32 values (−2,147,483,648 to 4,294,967,295).`;
+      return;
+    }
+    try {
+      board = await request({ action: 'boot', scenario: 'apps', apps: { ...config, programs } });
+    } catch (failure) {
+      if (failure.status !== 400) throw failure;
+      appError = failure.message;
+      return;
+    }
+    ({ id, images, state } = board);
+    selection = '';
+    points.clear();
+    compiled = config;
+    appReports = null;
+    appCompareError = '';
+    if (run && requestedScenario === 'apps' && !state.done) {
+      state = await request({ action: 'bootstep', id, revision: state.revision, mode: 'run', breakpoints: [] });
+    }
+  }
+
+  function changeApps(change) {
+    if (!canEditApps()) return;
+    change();
+    appError = '';
+    changed('draft');
   }
 
   function open() {
@@ -411,11 +561,27 @@ function createBoot(request, changed = () => {}, initialScenario = 'first') {
     id = images = state = sample = null;
     selection = '';
     points.clear();
+    compiled = appReports = null;
+    appCompareError = '';
+    appError = '';
     return transact(async () => {
+      if (scenario === 'apps') {
+        if (!starters) {
+          const { examples, shared } = await request({ action: 'appexamples' });
+          starters = { examples, shared: shared.map((example, index) => ({ ...example, key: `shared-${index}`,
+            title: `Shared starter ${appLetter(index)}`, detail: 'Part of the shared-memory pair.' })) };
+          privateDrafts = starters.examples.slice(0, 3).map(appDraft);
+        }
+        if (firstAppBuild && requestedScenario === 'apps') {
+          firstAppBuild = false;
+          await bootApps();
+        }
+        return;
+      }
       const payload = scenario === 'ipc' ? { action: 'boot', scenario, ipc: ipcConfig }
         : scenario === 'lifecycle' ? { action: 'boot', scenario } : { action: 'boot' };
       ({ id, images, state, sample = null } = await request(payload));
-    });
+    }, false, scenario === 'apps' && firstAppBuild ? 'Loading starter apps and building…' : '');
   }
 
   function canStep(mode, target) {
@@ -437,6 +603,64 @@ function createBoot(request, changed = () => {}, initialScenario = 'first') {
     get state() { return state; }, get images() { return images; },
     get busy() { return busy; }, get error() { return error; },
     get ipcError() { return ipcError; },
+    get appDirty() {
+      if (!state || !compiled || compiled.profile !== appProfile || compiled.shared !== appShared) return true;
+      const drafts = appDrafts();
+      return drafts.length !== compiled.programs.length || drafts.some((draft, index) =>
+        ['language', 'source', 'args'].some(field => draft[field] !== compiled.programs[index][field]));
+    },
+    get appDrafts() { return appDrafts(); },
+    get appShared() { return appShared; },
+    get appProfile() { return appProfile; },
+    get appStarters() { return appStarters(); },
+    get appError() { return appError; },
+    get appActivity() { return appActivity; },
+    get appReports() { return appReports; },
+    get appCompareError() { return appCompareError; },
+    get appsReady() { return !!starters; },
+    canEditApps, canCompareApps,
+    appSourceLanguage(key) {
+      return compiled?.programs[['a', 'b', 'c'].indexOf(key)]?.language;
+    },
+    buildApps(run) {
+      if (canEditApps()) return transact(() => bootApps(run), false, run ? 'Building and running…' : 'Building…');
+    },
+    compareApps() {
+      if (!canCompareApps()) return;
+      appCompareError = '';
+      appReports = null;
+      return transact(async () => {
+        try {
+          ({ reports: appReports } = await request({ action: 'appcompare', id, revision: state.revision }));
+        } catch (failure) {
+          // No mutation was attempted, so a transport failure doesn't discard a pause.
+          appCompareError = failure.message;
+        }
+      }, false, 'Comparing compiled apps…');
+    },
+    editApp(index, field, value) {
+      const draft = appDrafts()[index];
+      if (!draft || typeof value !== 'string' || !['language', 'source', 'args'].includes(field)) return;
+      if (field === 'language' && value !== 'wat' && value !== 'rust') return;
+      changeApps(() => { draftBank()[index] = { ...draft, [field]: value }; });
+    },
+    useAppStarter(index, key) {
+      const starter = appStarters().find(item => item.key === key);
+      if (starter && appDrafts()[index]) changeApps(() => { draftBank()[index] = appDraft(starter); });
+    },
+    setAppC(enabled) {
+      if (!appShared) changeApps(() => { appC = enabled; });
+    },
+    setAppProfile(profile) {
+      if (profile === 'base' || profile === 'extended') changeApps(() => { appProfile = profile; });
+    },
+    useSharedPair() {
+      changeApps(() => {
+        if (!sharedDrafts.length) sharedDrafts = starters.shared.map(appDraft);
+        appShared = true;
+      });
+    },
+    usePrivateApps() { changeApps(() => { appShared = false; }); },
     get selection() { return selection; },
     get context() { return context(selection || state?.active) ?? state?.contexts[0]; },
     canStep, canLoad, isBreakpoint,
@@ -528,6 +752,7 @@ function stopExplanation(state) {
 
 function taskCaption(task) {
   if (task.outcome) return `${task.status} · ${task.outcome}`;
+  if (task.trap != null) return `${task.status} · trap ${task.trap}`;
   if (task.faulted) return `${task.status} · fault`;
   const value = task.result != null ? `result ${task.result}` : hex(task.pc);
   return `${task.status} · ${value}`;
@@ -577,6 +802,113 @@ function mount() {
   const controls = [...document.querySelectorAll('[data-mode]')];
   const model = createBoot(post, render, scenarioFromHash(location.hash));
   let renderedState, renderedKey, renderedSample, busyEvents, listing = {};
+  const appTabs = ['a', 'b', 'c'].map(key => $(`app-tab-${key}`));
+  let appSlot = 0, starterView, renderedReports;
+
+  function renderAppStarter() {
+    const starter = model.appStarters.find(item => item.key === $('apps-starter').value);
+    $('apps-use-starter').disabled = !model.canEditApps() || !starter;
+    $('apps-starter-detail').hidden = !starter?.detail;
+    set('apps-starter-detail', starter?.detail ?? '');
+  }
+
+  function renderAppDrafts() {
+    const drafts = model.appDrafts;
+    const shared = model.appShared;
+    const enabled = model.canEditApps();
+    const dirty = model.appDirty;
+    const status = model.appActivity || (!dirty ? 'Drafts match the live build'
+      : model.state ? 'Unbuilt changes · live board unchanged' : 'Not built · build drafts to start a board');
+    if ($('apps-draft-status').textContent !== status) set('apps-draft-status', status);
+    $('apps-draft-status').dataset.dirty = String(dirty);
+    $('apps-error').hidden = !model.appError;
+    set('apps-error', model.appError);
+    if (appSlot >= drafts.length) appSlot = 0;
+    appTabs.forEach((tab, index) => {
+      tab.hidden = !drafts[index];
+      tab.disabled = !enabled;
+      tab.tabIndex = index === appSlot ? 0 : -1;
+      tab.setAttribute('aria-selected', String(index === appSlot));
+    });
+    $('apps-editor').setAttribute('aria-labelledby', `app-tab-${appLetter(appSlot).toLowerCase()}`);
+    $('apps-toggle-c').hidden = shared;
+    $('apps-shared').hidden = shared;
+    $('apps-private').hidden = !shared;
+    set('apps-toggle-c', drafts.length === 3 ? 'Remove App C' : 'Add App C');
+    set('apps-contract', shared
+      ? 'Export run as in private mode. Declare or import one 2-page memory (board.memory), with no initial data. Page 0 stays private; page 1 is shared read/write. The only optional function import is c1.context_yield.'
+      : 'Export run with 0–4 i32 arguments and one i32 result. No imports. Enter decimal values separated by commas, or leave arguments blank.');
+    for (const id of ['language', 'args', 'starter', 'source', 'toggle-c', 'shared', 'private', 'profile', 'pause', 'run']) {
+      $(`apps-${id}`).disabled = !enabled;
+    }
+    const draft = drafts[appSlot];
+    // These are persistent form nodes. Do not write back the value from an input
+    // event: doing so can reset selection, scroll or an in-progress composition.
+    for (const [id, value] of Object.entries({ language: draft.language, source: draft.source,
+      args: draft.args, profile: model.appProfile })) {
+      const field = $(`apps-${id}`);
+      if (field.value !== value) field.value = value;
+    }
+    const view = `${shared}:${appSlot}`;
+    if (starterView !== view) {
+      starterView = view;
+      const placeholder = el('option', 'Choose a starter…');
+      placeholder.value = '';
+      $('apps-starter').replaceChildren(placeholder, ...model.appStarters.map(starter => {
+        const option = el('option', starter.title);
+        option.value = starter.key;
+        return option;
+      }));
+      $('apps-starter').value = draft.starter ?? '';
+    }
+    renderAppStarter();
+  }
+
+  function renderAppResults(state) {
+    const { apps } = state;
+    if (state !== renderedState) {
+      set('apps-live-config', `${upperFirst(apps.profile)} · ${apps.count} apps · ${apps.shared ? 'shared page' : 'private'}`);
+      const changes = [];
+      for (const key of ['a', 'b', 'c']) {
+        const task = state.contexts.find(item => item.key === key);
+        const result = $(`apps-result-${key}`);
+        $(`apps-outcome-${key}`).hidden = !task;
+        if (!task) continue;
+        result.dataset.fault = String(task.faulted || task.trap != null);
+        result.textContent = task.trap != null ? `Trap ${task.trap}` : task.faulted ? 'Faulted (no trap code)'
+          : task.result != null ? `Returned ${task.result}` : task.retired ? 'Turn limit reached' : `No result yet · ${task.status}`;
+        const delta = task.delta;
+        if (delta) changes.push(`${key.toUpperCase()} · ` + (delta.count
+          ? `${delta.count} byte${delta.count === 1 ? '' : 's'} changed · from ${hex(delta.offset)}: ${delta.bytes.match(/../g).join(' ')}`
+          : 'No bytes changed'));
+      }
+      if (apps.shared) {
+        const bytes = apps.mailbox?.match(/../g) ?? [];
+        const view = new DataView(Uint8Array.from(bytes, b => parseInt(b, 16)).buffer);
+        const words = bytes.length >= 16 ? [0, 4, 8, 12].map(i => view.getUint32(i, true)).join(' · ') : '—';
+        set('apps-memory', `Page 0 private · Page 1 read/write mailbox · first four u32: ${words}\nFirst 32 bytes: ${bytes.join(' ')}`);
+      } else {
+        set('apps-memory', ['Private memory per app · final changes since launch', ...changes].join('\n'));
+      }
+    }
+    $('apps-compare').disabled = !model.canCompareApps();
+    set('apps-compare-note', apps.shared ? 'Comparison is available only on a compiled private board.'
+      : 'Fresh Wasm vs. C1 Base and Extended: result or trap, plus memory. Does not advance this board.');
+    set('apps-compare-error', model.appCompareError);
+    $('apps-compare-error').hidden = !model.appCompareError;
+    const reports = model.appReports;
+    if (reports !== renderedReports) {
+      renderedReports = reports;
+      $('apps-reports').replaceChildren(...(reports ?? []).map(({ status, detail }, index) => {
+        const row = el('li');
+        const label = el('strong', `App ${appLetter(index)} · ${upperFirst(status)}: `);
+        label.dataset.status = status;
+        row.append(label, el('span', detail));
+        return row;
+      }));
+      $('apps-reports').hidden = !reports?.length;
+    }
+  }
 
   function showHelp(level, row, image) {
     const help = $(`${level}-help`);
@@ -657,6 +989,8 @@ function mount() {
     $('source-pane').hidden = $('wasm-pane').hidden = native;
     $('listings').classList.toggle('native', native);
     if (!native) {
+      const language = model.appSourceLanguage(context.key);
+      set('source-heading', language === 'wat' ? '01 · WAT source' : '01 · Rust source');
       const lines = image.source ? image.source.replace(/\n$/, '').split('\n') : [];
       renderListing('source', lines.map((text, i) => ({ value: i + 1, location: `${i + 1}`, text })), image, here, last);
       const wasm = image.wasm.map((row, i) => ({ value: i, location: hex(row.offset), text: row.text, row }));
@@ -670,7 +1004,7 @@ function mount() {
   function renderContext(context) {
     set('identity', `${context.id} · domain ${context.domain}`);
     set('fp', hex(context.fp));
-    set('result', context.outcome ?? context.result ?? '—');
+    set('result', context.trap != null ? `Trap ${context.trap}` : context.outcome ?? context.result ?? '—');
     set('stack', context.stack.length ? `${context.stack.join(', ')}  (top at right)` : '—');
     set('frames', context.frames.map(frame =>
       `fn ${frame.function} · PC ${hex(frame.pc)} · FP ${hex(frame.fp)}`).join('\n') || '—');
@@ -747,28 +1081,37 @@ function mount() {
     const timer = state.events.findLast(event => event.kind === 'timer');
     set('timer-note', timer ? `Last timer change · ${timer.text}` : 'No timer change recorded yet.');
     const stop = state.stop === 'irq' ? 'IRQ accepted' : upperFirst(readable(state.stop));
-    const idle = model.scenario === 'lifecycle' ? 'Idle · lifecycle complete' : 'Idle · both applications released';
+    const idle = state.apps ? 'Idle · app board complete'
+      : model.scenario === 'lifecycle' ? 'Idle · lifecycle complete' : 'Idle · both applications released';
     const cpu = active ? `${active.label} on CPU` : 'no active context';
     set('stop-title', state.awaitingProgram ? 'Loader · awaiting replacement program'
       : state.stop === 'idle' ? idle : `${stop} · ${cpu}`);
     set('stop-detail', stopExplanation(state));
   }
 
-  function render() {
+  function render(scope) {
+    if (scope === 'draft') return renderAppDrafts();
     const { scenario, state, context, selection, sample, accepted, busy, error, ipcError } = model;
     const lifecycle = scenario === 'lifecycle';
     const ipc = scenario === 'ipc';
     const showLoader = lifecycle && !!state?.awaitingProgram && !state.done;
-    const title = ipc ? 'Phase 2 · Service call' : lifecycle ? 'Phase 1 · Lifecycle' : 'First Boot';
+    const apps = scenario === 'apps';
+    const title = apps ? 'Phase 4 · Write your own apps'
+      : ipc ? 'Phase 2 · Service call' : lifecycle ? 'Phase 1 · Lifecycle' : 'First Boot';
     document.title = `C1 Lab · ${title}`;
     set('scenario-title', title);
-    for (const name of ['first', 'lifecycle', 'ipc']) {
+    for (const name of ['first', 'lifecycle', 'ipc', 'apps']) {
       const link = $(`${name}-link`);
       if (name === scenario) link.setAttribute('aria-current', 'page');
       else link.removeAttribute('aria-current');
     }
     $('first-intro').hidden = scenario !== 'first';
     $('ipc-intro').hidden = $('ipc-form').hidden = !ipc;
+    $('apps-intro').hidden = !apps;
+    $('apps-form').hidden = !apps || !model.appsReady;
+    $('apps-live').hidden = !apps || !state?.apps;
+    if (!$('apps-form').hidden) renderAppDrafts();
+    if (!$('apps-live').hidden) renderAppResults(state);
     $('message').hidden = !ipc;
     $('event').classList.toggle('primary', !ipc);
     $('ipc-inspector').hidden = !ipc || !state?.ipc;
@@ -787,13 +1130,14 @@ function mount() {
     }
     for (const button of controls) button.disabled = !model.canStep(button.dataset.mode);
     $('command-submit').disabled = !state || busy;
-    $('reload').hidden = !lifecycle && (ipc || !error);
+    $('reload').hidden = apps ? model.appsReady || !error : !lifecycle && (ipc || !error);
+    set('reload', apps ? 'Retry loading starters' : 'Load fresh board');
     $('reload').disabled = busy;
     $('error').hidden = !error || showLoader;
     $('load-error').hidden = !error || !showLoader;
     set('error', showLoader ? '' : error);
     set('load-error', showLoader ? error : '');
-    set('activity', state && busy ? (showLoader ? 'Updating loader…' : 'Advancing board…') : '');
+    set('activity', model.appActivity || (state && busy ? (showLoader ? 'Updating loader…' : 'Advancing board…') : ''));
     $('cpu-state').hidden = $('workspace').hidden = !state;
     $('download').disabled = !state?.events.length || busy;
     if (!state) {
@@ -836,6 +1180,43 @@ function mount() {
   });
   $('inspect').addEventListener('change', event => model.inspect(event.target.value));
   $('reload').addEventListener('click', () => model.open());
+  appTabs.forEach((tab, index) => {
+    const select = next => { appSlot = next; renderAppDrafts(); };
+    tab.addEventListener('click', () => select(index));
+    tab.addEventListener('keydown', event => {
+      const count = model.appDrafts.length;
+      const next = event.key === 'ArrowLeft' ? (index + count - 1) % count
+        : event.key === 'ArrowRight' ? (index + 1) % count
+        : event.key === 'Home' ? 0 : event.key === 'End' ? count - 1 : null;
+      if (next == null) return;
+      event.preventDefault();
+      select(next);
+      appTabs[next].focus();
+    });
+  });
+  for (const field of ['source', 'args', 'language']) {
+    $(`apps-${field}`).addEventListener(field === 'language' ? 'change' : 'input', event => {
+      model.editApp(appSlot, field, event.target.value);
+    });
+  }
+  $('apps-profile').addEventListener('change', event => model.setAppProfile(event.target.value));
+  $('apps-toggle-c').addEventListener('click', () => model.setAppC(model.appDrafts.length < 3));
+  $('apps-shared').addEventListener('click', () => {
+    model.useSharedPair();
+    $('apps-private').focus();
+  });
+  $('apps-private').addEventListener('click', () => {
+    model.usePrivateApps();
+    $('apps-shared').focus();
+  });
+  $('apps-starter').addEventListener('change', renderAppStarter);
+  $('apps-use-starter').addEventListener('click', () => model.useAppStarter(appSlot, $('apps-starter').value));
+  $('apps-form').addEventListener('submit', event => {
+    event.preventDefault();
+    set('command-note', '');
+    return model.buildApps(event.submitter === $('apps-run'));
+  });
+  $('apps-compare').addEventListener('click', () => model.compareApps());
   for (const [mode, label] of ipcModes) {
     const option = el('option', label);
     option.value = mode;

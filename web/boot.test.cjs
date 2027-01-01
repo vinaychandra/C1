@@ -455,3 +455,261 @@ test('IPC inspector distinguishes permission from a mapped window and explains a
   assert.match(view['reply-access'],/Revoked/);
   assert.match(view.status,/Late reply store blocked/);
 });
+
+const appExamples = {
+  examples: ['rust', 'wat', 'rust', 'wat'].map((language, i) => ({
+    key: `starter${i}`, title: `Starter ${i}`, detail: `Detail ${i}`,
+    language, source: `private ${i}`, args: i === 1 ? ['4294967295'] : []
+  })),
+  shared: [{ language: 'wat', source: 'sender', args: [] }, { language: 'wat', source: 'receiver', args: [] }]
+};
+const appState = (revision, fields = {}) => state(revision, {
+  apps: { profile: 'base', shared: false, count: 3, mailbox: null }, ...fields
+});
+const program = ({ language, source, args }) => ({ language, source, args });
+
+test('opening Phase 4 fetches starters once and builds the first three paused', async () => {
+  const { scenarioFromHash } = load();
+  assert.equal(scenarioFromHash('#apps'), 'apps');
+  const { model, requests } = harness('apps');
+  const opening = model.open();
+  assert.deepEqual(requests[0].payload, { action: 'appexamples' });
+  requests[0].resolve(appExamples);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests[1].payload, { action: 'boot', scenario: 'apps', apps: {
+    profile: 'base', shared: false, programs: appExamples.examples.slice(0, 3).map(program)
+  }});
+  requests[1].resolve(session(appState('paused')));
+  await opening;
+  assert.equal(model.state.revision, 'paused');
+  assert.equal(model.appDirty, false);
+  assert.equal(requests.length, 2);
+});
+
+test('leaving while starter data loads defers the first paused build until Phase 4 is opened again', async () => {
+  const { model, requests } = harness('apps');
+  const opening = model.open();
+  model.selectScenario('first');
+  requests[0].resolve(appExamples);
+  await new Promise(setImmediate);
+  assert.deepEqual(requests[1].payload, { action: 'boot' });
+  requests[1].resolve(session());
+  await opening;
+  const returning = model.selectScenario('apps');
+  assert.equal(requests[2]?.payload.scenario, 'apps');
+  requests[2].resolve(session(appState('initial')));
+  await returning;
+  assert.equal(requests.length, 3);
+});
+
+async function mountedApps(request) {
+  const calls = [];
+  const { createBoot } = load();
+  const model = createBoot(async payload => {
+    calls.push(plain(payload));
+    if (payload.action === 'appexamples') return appExamples;
+    if (calls.length === 2) return session(appState('initial'));
+    return request(payload);
+  }, undefined, 'apps');
+  await model.open();
+  return { model, calls };
+}
+
+test('switching slots, removing C and trying the shared pair preserve draft banks', async () => {
+  const { model } = await mountedApps();
+  model.editApp(0, 'source', 'unsaved A');
+  model.useAppStarter(1, 'starter3');
+  model.editApp(2, 'source', 'unsaved C');
+  model.setAppC(false);
+  assert.equal(model.appDrafts.length, 2);
+  model.setAppC(true);
+  model.useSharedPair();
+  assert.equal(model.appShared, true);
+  assert.deepEqual(plain(model.appDrafts.map(d => d.source)), ['sender', 'receiver']);
+  model.setAppC(true);
+  assert.equal(model.appDrafts.length, 2);
+  model.editApp(1, 'source', 'edited receiver');
+  model.usePrivateApps();
+  assert.deepEqual(plain(model.appDrafts.map(d => d.source)), ['unsaved A', 'private 3', 'unsaved C']);
+  model.useSharedPair();
+  assert.equal(model.appDrafts[1].source, 'edited receiver');
+  assert.equal(model.state.revision, 'initial');
+  assert.equal(model.appDirty, true);
+});
+
+test('build validates decimal i32 args before sending an explicit profile and run request', async () => {
+  const { model, calls } = await mountedApps(payload => {
+    if (payload.action === 'boot') return { ...session(appState('compiled')), id: 'new' };
+    return appState('ran');
+  });
+  for (const bad of ['1,,2', '1,', '0x10', '2.5', '1e3', '-2147483649', '4294967296', '1,2,3,4,5']) {
+    model.editApp(0, 'args', bad);
+    await model.buildApps(true);
+    assert.match(model.appError, /App A.*i32/);
+    assert.equal(calls.length, 2);
+    assert.equal(model.state.revision, 'initial');
+  }
+  model.setAppC(false);
+  model.setAppProfile('extended');
+  model.editApp(0, 'language', 'wat');
+  model.editApp(0, 'args', ' -2147483648 , 4294967295, +00, -0 ');
+  await model.buildApps(true);
+  assert.deepEqual(calls.slice(2), [
+    { action: 'boot', scenario: 'apps', apps: { profile: 'extended', shared: false, programs: [
+      { language: 'wat', source: 'private 0', args: ['-2147483648', '4294967295', '0', '0'] }, program(appExamples.examples[1])
+    ] } },
+    { action: 'bootstep', mode: 'run', id: 'new', revision: 'compiled', breakpoints: [] }
+  ]);
+  assert.equal(model.state.revision, 'ran');
+  assert.equal(model.appError, '');
+  assert.equal(model.appDirty, false);
+});
+
+test('HTTP 400 leaves the compiled board, pin and breakpoints available for replay', async () => {
+  const { model, calls } = await mountedApps(payload => {
+    if (payload.action === 'boot') throw Object.assign(new Error('<compiler diagnostic>'), { status: 400 });
+    return appState('reset');
+  });
+  const before = model.state, images = model.images;
+  model.inspect('b');
+  model.toggleBreakpoint('b', 4);
+  model.editApp(1, 'source', 'broken');
+  await model.buildApps(false);
+  assert.equal(model.appError, '<compiler diagnostic>');
+  assert.equal(model.state, before);
+  assert.equal(model.images, images);
+  assert.equal(model.context.key, 'b');
+  assert.equal(model.isBreakpoint('b', 4), true);
+  assert.equal(model.appDirty, true);
+  await model.step('reset');
+  assert.deepEqual(calls.at(-1), { action: 'bootstep', id: 'board', revision: 'initial', mode: 'reset', breakpoints: [{ context: 'b', pc: 4 }] });
+  assert.equal(model.appDrafts[1].source, 'broken');
+  assert.equal(model.appDirty, true);
+});
+
+test('comparison targets the compiled private board even when the shared draft is selected', async () => {
+  const reports = [{ status: 'match', detail: 'result 42' }, { status: 'mismatch', detail: '<difference>' }];
+  const { model, calls } = await mountedApps(payload => {
+    if (payload.action === 'appcompare') return { reports };
+    return session(appState('shared', { apps: { shared: true, profile: 'base', count: 2, mailbox: '00' } }));
+  });
+  model.useSharedPair();
+  const before = model.state;
+  assert.equal(calls.length, 2); // Never compare automatically.
+  await model.compareApps();
+  assert.deepEqual(calls[2], { action: 'appcompare', id: 'board', revision: 'initial' });
+  assert.equal(model.state, before);
+  assert.deepEqual(plain(model.appReports), reports);
+  await model.buildApps(false);
+  assert.deepEqual(calls[3].apps, { profile: 'base', shared: true, programs: appExamples.shared });
+  assert.equal(model.appReports, null);
+  model.usePrivateApps();
+  await model.compareApps();
+  assert.equal(calls.length, 4);
+});
+
+// Mount the shipped inline script against a tiny DOM double. Unknown IDs fail instead
+// of silently masking wiring errors; the API fixtures supply state, not rendering.
+function bootDom(reply) {
+  const html = readFileSync(join(__dirname, 'boot.html'), 'utf8');
+  class Node {
+    children = []; attrs = {}; listeners = {}; dataset = {}; hidden = false; disabled = false;
+    classList = { toggle() {}, add() {} };
+    writes = 0; stored = ''; textContent = '';
+    get value() { return this.stored; }
+    set value(value) { this.stored = String(value); this.writes++; }
+    append(...nodes) { this.children.push(...nodes); }
+    replaceChildren(...nodes) { this.children = nodes; }
+    querySelector() { return null; }
+    setAttribute(key, value) { this.attrs[key] = value; }
+    removeAttribute(key) { delete this.attrs[key]; }
+    focus() {}
+    addEventListener(name, fn) { this.listeners[name] = fn; }
+    fire(name, props = {}) { return this.listeners[name]?.({ target: this, preventDefault() {}, ...props }); }
+  }
+  const nodes = new Map([...html.matchAll(/\bid="([\w-]+)"/g)].map(([, id]) => [id, new Node()]));
+  const get = id => { assert.ok(nodes.has(id), `missing #${id}`); return nodes.get(id); };
+  const controls = [...html.matchAll(/<button[^>]+data-mode="([\w-]+)"[^>]*>/g)].map(([tag, mode]) => {
+    const id = tag.match(/\bid="([\w-]+)"/)?.[1];
+    const node = id ? get(id) : new Node();
+    node.dataset.mode = mode;
+    return node;
+  });
+  const document = { getElementById: get, createElement: () => new Node(), querySelectorAll: () => controls };
+  const location = { hash: '#apps' }, window = new Node();
+  const fetch = async (_url, options) => {
+    const payload = JSON.parse(options.body);
+    const data = await reply(payload);
+    return { ok: !data.error, status: data.error ? 400 : 200, json: async () => data };
+  };
+  vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], { fetch, document, location, window });
+  return { get, controls, location, window };
+}
+
+const visualBoard = current => ({ id: 'board', state: current, images: {
+  application: { source: '(module)', isa: [], wasm: [] }
+} });
+const visualState = (revision, fields = {}) => appState(revision, {
+  stop: 'ready', tick: 4, interrupts: 2,
+  contexts: ['a', 'b', 'c'].map(key => ({ key, label: `App ${key.toUpperCase()}`, image: 'application', status: 'suspended',
+    pc: 0, stack: [], frames: [], globals: [], memory: '', result: null, trap: null })), ...fields
+});
+
+test('Phase 4 editor keeps typed text and does not rewrite the active textarea across renders', async () => {
+  const { get, controls, location, window } = bootDom(async payload => {
+    if (payload.action === 'appexamples') return appExamples;
+    if (payload.action === 'bootstep') return visualState('stepped');
+    return visualBoard(visualState('paused'));
+  });
+  await new Promise(setImmediate);
+  const editor = get('apps-source');
+  assert.equal(editor.value, 'private 0');
+  assert.equal(get('apps-starter-detail').textContent, 'Detail 0');
+  editor.value = '<unsaved A>';
+  const writes = editor.writes;
+  editor.fire('input');
+  await controls.find(node => node.dataset.mode === 'event').fire('click');
+  await new Promise(setImmediate);
+  assert.equal(editor.writes, writes);
+  assert.match(get('apps-draft-status').textContent, /unbuilt/i);
+  get('app-tab-b').fire('click');
+  assert.equal(editor.value, 'private 1');
+  assert.equal(get('apps-starter-detail').textContent, 'Detail 1');
+  editor.value = 'unsaved B';
+  editor.fire('input');
+  get('app-tab-a').fire('click');
+  assert.equal(editor.value, '<unsaved A>');
+  location.hash = '#first-boot';
+  window.fire('hashchange');
+  await new Promise(setImmediate);
+  location.hash = '#apps';
+  window.fire('hashchange');
+  await new Promise(setImmediate);
+  assert.equal(editor.value, '<unsaved A>');
+  get('app-tab-b').fire('click');
+  assert.equal(editor.value, 'unsaved B');
+});
+
+test('Phase 4 renders live zero, trap code, IRQs and a mailbox without reading the editor', async () => {
+  const current = visualState('initial');
+  const shared = { ...current, apps: { shared: true, count: 2, profile: 'extended', mailbox: '0012A0' }, contexts: [
+    { ...current.contexts[0], result: '0', status: 'released' },
+    { ...current.contexts[1], trap: 0, faulted: true, status: 'released' }
+  ] };
+  const { get } = bootDom(async payload => {
+    if (payload.action === 'appexamples') return appExamples;
+    return visualBoard(payload.apps?.shared ? shared : current);
+  });
+  await new Promise(setImmediate);
+  get('apps-shared').fire('click');
+  assert.match(get('apps-memory').textContent, /Private/i); // Still the old live board.
+  get('apps-form').fire('submit', { submitter: get('apps-pause') });
+  await new Promise(setImmediate);
+  assert.match(get('apps-memory').textContent, /00 12 A0/);
+  assert.match(get('apps-live-config').textContent, /Extended.*2 apps.*shared/i);
+  assert.match(get('apps-result-a').textContent, /returned 0/i);
+  assert.match(get('apps-result-b').textContent, /trap 0/i);
+  assert.equal(get('apps-outcome-c').hidden, true);
+  assert.equal(get('interrupts').textContent, 2);
+  assert.equal(get('apps-compare').disabled, true);
+});

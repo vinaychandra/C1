@@ -4,6 +4,34 @@ use c1_platform::contexts::State;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
+/// Show a short debugger sample in increasing byte-address order.
+fn preview(bytes: &[u8]) -> String {
+    bytes.iter().take(64).map(|x| format!("{x:02X}")).collect()
+}
+
+/// Compare against initialized memory, including active data segments. Keep only a
+/// short sample at the first difference; a restored byte does not count as changed.
+fn memory_delta(code: &Code, bytes: &[u8]) -> Option<Value> {
+    let memory = code.image.memories.first()?;
+    let mut initial = vec![0; bytes.len()];
+    for (offset, data) in &memory.data {
+        let start = usize::try_from(*offset).ok()?;
+        initial
+            .get_mut(start..start.checked_add(data.len())?)?
+            .copy_from_slice(data);
+    }
+    let mut changes = bytes
+        .iter()
+        .zip(&initial)
+        .enumerate()
+        .filter(|(_, (a, b))| a != b);
+    let Some((offset, _)) = changes.next() else {
+        return Some(json!({"count":0}));
+    };
+    let sample = &bytes[offset..bytes.len().min(offset + 16)];
+    Some(json!({"count":1 + changes.count(), "offset":offset, "bytes":preview(sample)}))
+}
+
 /// A stable debugger name, distinct from the machine's opaque context reference.
 #[derive(Clone, Copy)]
 struct Task<'a> {
@@ -20,6 +48,17 @@ impl<'a> Board<'a> {
     fn tasks(&self) -> impl Iterator<Item = Task<'a>> + use<'a> {
         let [a, b, os] = self.domains;
         let images = self.images;
+        let third = self
+            .third
+            .zip(images.workspace.as_ref().and_then(|w| w.third.as_ref()))
+            .map(|((domain, id), code)| Task {
+                key: "c",
+                label: "App C",
+                image: "third",
+                code,
+                id,
+                domain: domain.raw(),
+            });
         let replacement = self
             .successor
             .zip(images.replacement.get())
@@ -51,7 +90,9 @@ impl<'a> Board<'a> {
             Task {
                 key: "b",
                 label: "App B",
-                image: if images.service.is_some() {
+                image: if images.workspace.is_some() {
+                    "second"
+                } else if images.service.is_some() {
                     "service"
                 } else if images.faulting.is_some() {
                     "faulting"
@@ -62,6 +103,7 @@ impl<'a> Board<'a> {
                     .service
                     .as_ref()
                     .map(|(_, code)| code)
+                    .or_else(|| images.workspace.as_ref().map(|w| &w.second))
                     .or(images.faulting.as_ref())
                     .unwrap_or(&images.application),
                 id: self.apps[1],
@@ -86,6 +128,7 @@ impl<'a> Board<'a> {
         ]
         .into_iter()
         .chain(replacement)
+        .chain(third)
     }
 }
 
@@ -183,9 +226,10 @@ pub(crate) struct Monitor<'a> {
     pending_input: bool,
     created: bool,
     reuse: Option<Reuse>,
-    faulted: HashSet<ContextId>,
+    faulted: HashMap<ContextId, u16>,
     started: HashSet<ContextId>,
     results: HashMap<ContextId, u64>,
+    deltas: HashMap<ContextId, Value>,
     events: VecDeque<Event>,
     last: Option<(Task<'a>, Option<u64>)>,
     stop: &'static str,
@@ -204,9 +248,10 @@ impl<'a> Monitor<'a> {
             pending_input: false,
             created: false,
             reuse: None,
-            faulted: HashSet::new(),
+            faulted: HashMap::new(),
             started: HashSet::new(),
             results: HashMap::new(),
+            deltas: HashMap::new(),
             events: VecDeque::new(),
             last: None,
             stop: "ready",
@@ -246,9 +291,23 @@ impl<'a> Monitor<'a> {
     ) -> Option<(&'static str, String)> {
         let board = &self.board;
         let m = &board.machine;
+        if board.images.workspace.is_some()
+            && board.mailbox.is_none()
+            && matches!(task.key, "a" | "b" | "c")
+            && matches!(
+                step,
+                Step::Fault { .. } | Step::Transition(Transition::Transferred { .. })
+            )
+            && let Some(cpu) = m.cpu(task.id)
+            && (cpu.result.is_some() || matches!(step, Step::Fault { .. }))
+            && let Some(bytes) = cpu.memories.first()
+            && let Some(delta) = memory_delta(task.code, bytes)
+        {
+            self.deltas.insert(task.id, delta);
+        }
         match *step {
             Step::Fault { ref fault, .. } => {
-                self.faulted.insert(task.id);
+                self.faulted.insert(task.id, fault.cause);
                 if task.id == board.apps[1] && board.successor.is_some() {
                     self.reuse = Reuse::capture(&m.cpu(task.id)?.memories[0]);
                 }
@@ -294,7 +353,9 @@ impl<'a> Monitor<'a> {
                         format!("scheduler -> {name} ({action})  pc={:#x}", m.cpu(to)?.pc),
                     ));
                 }
-                if board.ipc.is_some() && m.cpu(from)?.result.is_none() {
+                if (board.ipc.is_some() || board.images.workspace.is_some())
+                    && m.cpu(from)?.result.is_none()
+                {
                     return Some(("yield", format!("{} yielded to the scheduler", task.label)));
                 }
                 let result = *m.cpu(from)?.result.as_ref()?.first()?;
@@ -357,9 +418,9 @@ impl<'a> Monitor<'a> {
                         self.retired.insert(domain);
                         let task = board.tasks().find(|t| t.domain == domain)?;
                         let name = task.label.trim_start_matches("App ");
-                        let expiry = if task.key == "c"
+                        let expiry = if (board.images.workspace.is_some() || task.key == "c")
                             && !self.results.contains_key(&task.id)
-                            && !self.faulted.contains(&task.id)
+                            && !self.faulted.contains_key(&task.id)
                         {
                             " · turn lease expired"
                         } else {
@@ -476,7 +537,14 @@ impl<'a> Monitor<'a> {
         }
         // A fault can dispatch another context without executing the faulting word.
         self.last = Some((task, issued.then_some(pc)));
-        let note = if let Some(trace) = &mut self.board.ipc {
+        let note = if let Some(view) = &mut self.board.mailbox
+            && let Some(slot) = self.board.apps.iter().position(|id| *id == task.id)
+            && matches!(step, Step::Instruction { .. })
+            && task.code.image.words[pc as usize / 4] >> 24 >= 0x40
+        {
+            view.observe(&mut self.board.machine, slot)?
+                .map(|text| ("mail", text))
+        } else if let Some(trace) = &mut self.board.ipc {
             trace.observe(
                 &mut self.board.machine,
                 task.id,
@@ -655,6 +723,12 @@ impl<'a> Monitor<'a> {
         let mut listing = json!({"id": id, "state":state,"images":{
             "scheduler":images.scheduler.listing(),"application":images.application.listing(),
             "handler":images.handler.listing(),"idle":images.idle.listing()}});
+        if let Some(w) = &images.workspace {
+            listing["images"]["second"] = w.second.listing();
+            if let Some(code) = &w.third {
+                listing["images"]["third"] = code.listing();
+            }
+        }
         if let Some((_, service)) = &images.service {
             listing["images"]["service"] = service.listing();
         }
@@ -675,12 +749,17 @@ impl<'a> Monitor<'a> {
             Some(State::Running) => "running",
             Some(State::Suspended) => "suspended",
             Some(State::Terminated) => "terminated",
-            None if task.key == "c" && !self.created => "reserved",
+            None if task.key == "c" && self.board.successor.is_some() && !self.created => {
+                "reserved"
+            }
             None => "released",
         };
         let mut row = json!({"key":task.key,"label":task.label,"image":task.image,
-            "id":task.id.raw().to_string(),"domain":task.domain.to_string(),"status":status,"retired":self.retired.contains(&task.domain),"faulted":self.faulted.contains(&task.id),
+            "id":task.id.raw().to_string(),"domain":task.domain.to_string(),"status":status,"retired":self.retired.contains(&task.domain),"faulted":self.faulted.contains_key(&task.id),"trap":self.faulted.get(&task.id),
             "pc":null,"fp":null,"stack":[],"frames":[],"globals":[],"memory":"","result":self.results.get(&task.id).map(u64::to_string)});
+        if let Some(delta) = self.deltas.get(&task.id) {
+            row["delta"] = delta.clone();
+        }
         if self.board.ipc.is_some()
             && task.key == "a"
             && let Some(result) = self.results.get(&task.id)
@@ -700,17 +779,25 @@ impl<'a> Monitor<'a> {
                     .map(|(pc, fp, function)| json!({"pc":pc,"fp":fp,"function":function}))
                     .collect(),
             );
-            if let Some(bytes) = cpu.memories.first() {
-                row["memory"] = json!(
-                    bytes
-                        .iter()
-                        .take(64)
-                        .map(|x| format!("{x:02X}"))
-                        .collect::<String>()
-                );
+            if let Some(view) = &self.board.mailbox
+                && let Some(slot) = self.board.apps.iter().position(|id| *id == task.id)
+            {
+                row["memory"] = json!(preview(&view.private[slot]));
+            } else if let Some(bytes) = cpu.memories.first() {
+                row["memory"] = json!(preview(bytes));
             }
         }
         row
+    }
+
+    /// Compare the compiled inputs, not an editor draft or an interrupted CPU.
+    pub(crate) fn compare_apps(&self) -> Result<Value> {
+        self.board
+            .images
+            .workspace
+            .as_ref()
+            .context("Not an apps board")?
+            .compare()
     }
 
     /// Keep task identity alongside every PC, including when two images have the same address.
@@ -722,6 +809,7 @@ impl<'a> Monitor<'a> {
             .find(|task| Some(task.id) == m.contexts.current(0))
             .map(|t| t.key);
         json!({"active":active,"stop":self.stop,"done":self.done,"tick":self.tick,"boundary":self.boundary,
+            "apps": self.board.images.workspace.as_ref().map(|w| json!({"profile":w.profile,"shared":w.shared,"count":if w.third.is_some(){3}else{2},"mailbox":self.board.mailbox.as_ref().map(|v| preview(&v.shared))})),
             "ie":m.devices.ie(),"ia":m.devices.ia(),"interrupts":self.interrupts,"last":self.last(),"events":self.events,
             "ipc":self.board.ipc.as_ref().map(ipc::Trace::state),"reuse":self.reuse,"awaitingProgram":self.awaiting_program(),"contexts":self.board.tasks().map(|task|self.snapshot(task)).collect::<Vec<_>>()})
     }

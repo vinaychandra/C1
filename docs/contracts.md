@@ -112,6 +112,32 @@ For cancellation and timeout the client context reports `outcome` alongside
 its raw return slot (`1` or `2` in the high word). Never interpret these as
 products. See [the two-call example](../os/ipc/README.md) for the page layout.
 
+### Editable apps
+
+`{"action":"appexamples"}` returns `examples` (private starters) and `shared`
+(a pair). Submit only each editor’s `language`, `source` and `args`:
+
+```json
+{"action":"boot","scenario":"apps","apps":{"profile":"base","shared":false,"programs":[
+  {"language":"rust","source":"pub fn run(x: u32) -> u32 { x.wrapping_add(1) }","args":["41"]},
+  {"language":"wat","source":"(module (func (export \"run\") (result i32) i32.const 7))","args":[]}
+]}}
+```
+
+Use `base` or `extended` with two or three [small apps](../examples/apps/README.md).
+`shared:true` requires exactly two and binds page 1 read/write. `state.apps`
+reports the profile, count, sharing mode and a 32-byte mailbox preview in hex
+(`null` when private). A private context with memory reports `delta.count` at
+return or trap. For a nonzero count, `offset` locates the first changed byte
+and `bytes` samples up to 16 bytes there. These are differences from initialized
+memory, not a store count. A rejected build preserves the current board.
+
+`{"action":"appcompare","id":"<board id>","revision":"<revision>"}` checks the
+compiled private apps without advancing the board. Each entry in `reports` gives
+`status` (`match`, `mismatch` or `unavailable`) and `detail` in submission order.
+The independent runs compare terminal values or traps and complete memory.
+They do not validate a schedule, a shared mailbox or unsaved edits.
+
 ## Privacy walkthrough
 
 `GET /privacy` plays back a fresh set of simulator checks. For the same recording,

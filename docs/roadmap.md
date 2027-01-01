@@ -55,14 +55,17 @@ these checks do not establish hardware isolation or rule out timing leaks.
 
 ## 4. Run ordinary software
 
-Work on the [translator gaps](../crates/translate/README.md#explicit-limits)
-alongside First Boot. Prioritize resource imports, cross-domain service stubs,
-atomic wait and notify, growth, passive segments, multi-instance calls and base
-CPU fallbacks. Keep experimental SIMD separate from the Draft 2 profile.
+**Exit test passed for the small workloads.** [Run and edit the apps](../examples/apps/README.md).
+The parser, compressor and key/value store run together under the guest scheduler.
+Node’s Wasm engine and both C1 profiles run the same compiled modules separately.
+They agree on return values, trap causes and final memory, including a store made
+just before a divide-by-zero trap.
 
-**Exit test:** run unchanged programs of increasing complexity, from a parser
-and compressor to a small database. Compare portable results, traps and memory
-effects with an independent Wasm engine on both base and extended C1 targets.
+The two-app example uses an explicit memory import to share one page. It tests
+communication on C1, not portable Wasm equivalence. [Translator limits](../crates/translate/README.md#explicit-limits)
+remain for general resource imports, service stubs, atomic wait and notify,
+growth, passive segments, multi-instance calls and base CPU fallbacks.
+Experimental SIMD remains separate from Draft 2.
 
 ## 5. Measure the cost
 

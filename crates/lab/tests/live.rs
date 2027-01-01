@@ -2,6 +2,9 @@
 //! Follows compile, step and inspect requests through session revisions, then exercises IRQ return and rewind.
 
 use serde_json::{Value, json};
+#[cfg(target_os = "macos")]
+#[path = "live/apps.rs"]
+mod apps;
 use std::{
     io::{BufRead, BufReader, Read, Write},
     net::TcpStream,

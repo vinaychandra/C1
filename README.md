@@ -94,6 +94,17 @@ For the same checks as JSON, run `cargo run --locked -p c1-lab -- privacy inspec
 See [who controls inspection](crates/platform/src/admission/README.md#who-controls-inspection)
 for the trust assumptions.
 
+## Write your own apps
+
+Open [Phase 4 · Write your own apps](http://127.0.0.1:7321/boot#apps) on macOS.
+Choose **Run to idle**. A parses numbers, B compresses text and C looks up a
+key. Change A’s argument to `4` and choose **Build & run**. Only A’s result
+changes, from `20` to `15`.
+
+Edit or replace any app with Rust or WAT. **Compare compiled apps** checks each
+private program against Node and both C1 profiles. To let two programs talk,
+choose **Try shared pair** and rebuild. [Try these edits](examples/apps/README.md).
+
 ## Follow a call
 
 Select **Rust · function call** and compile without optimization. Use **Step into**

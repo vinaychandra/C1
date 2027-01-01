@@ -28,7 +28,7 @@ conservative operand peaks. Debug metadata never controls execution.
 
 ## Choose a translation path
 
-Normal translation rejects imports. The host can choose one of three alternatives.
+Normal translation rejects imports. The host can choose one of the explicit alternatives.
 Run these commands from the repository root. Replace `run` immediately after
 `--` with `disasm` to see the instructions. `verify` is for the normal path only.
 
@@ -60,6 +60,36 @@ requests return `0, 1`. The [Rust example](../../examples/domain.rs) calls
 retirement and refusal. The [full translator ABI](src/system.rs) covers
 the [checked requests](../../DRAFT2-ISA.md#63-protected-operation-abi--proposed-packing).
 Approval to emit an instruction never supplies the caller's runtime authority.
+
+**Board shared-memory apps.** The explicit
+`c1_translate::board::translate(bytes: &[u8], features: u64) -> anyhow::Result<c1_isa::Image>`
+entry point accepts binary Wasm (encode WAT first). It validates the original bytes
+before board admission and lowers directly, without rewriting indices, names or
+source offsets. The normal and system-import entry points still reject memory imports.
+
+The bounded board contract is:
+
+- Exactly one non-thread-shared, ordinary 64-KiB-page Memory32: either
+  `(import "board" "memory" (memory 2 2))`, or a definition `(memory 2 2)` /
+  `(memory 2)` for editing. Imported limits and names must match exactly.
+- At most one optional `(import "c1" "context_yield" (func (result i32)))`.
+  It emits native `YIELD`, not a host callback. No other imports are admitted;
+  the existing system ABI rules forbid reexport, reference and tail-call escapes.
+- No starts, tables/elements, active or passive data (even empty segments),
+  threads/atomics, Memory64 or custom page sizes. Other normal translator limits
+  and unsupported-operation checks remain in force.
+- Native `memory.copy` / `memory.fill` require BULK. Without BULK they are rejected,
+  including unreachable sites: their owned-only software fallback is not safe on
+  external mappings. Images requiring owned-only memory/table helpers are rejected.
+
+**Instantiation is a separate trusted obligation.** Both memory declaration forms
+must be bound to the actual separate ownership-backed board resource using
+`Machine::provision_mapped`. Do not instantiate these images with private owned
+memory, copy bytes between guest memories, or interpret Wasm's `shared` flag as
+board ownership. The returned `Image` describes memory slot 0 but does not carry a
+runtime mapping or enforce that host choice. The parent must supply/check backing,
+rights and lifetimes at instantiation; translation neither creates a resource nor
+grants access. The parent integration owns live sharing/revocation tests.
 
 **Ordinary imports.** The host selects one Wasm provider by name. Here the
 provider doubles `6` and the caller adds one, returning `13`.

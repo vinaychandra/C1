@@ -35,6 +35,9 @@ for (const mode of ['file', 'eval']) {
   assert.deepEqual(run({ wasm:f32neg, entry:'f', params:['f32'], results:['f32'], args:['0'] }, mode), { values:['2147483648'] });
   assert.deepEqual(run({ wasm:trap, entry:'f', params:[], results:[], args:[] }, mode), { trap:2 });
   assert.deepEqual(run({ wasm:multi, entry:'f', params:[], results:['i32','i32'], args:[] }, mode), { values:['2','3'] });
+  assert.deepEqual(run({ wasm:add, entry:'f', params:['i32','i32'], results:['i32'], args:['1','2'], appMemoryCount:0 }, mode), { values:['3'], memories:[] });
+  assert.deepEqual(run({ wasm:trap, entry:'f', params:[], results:[], args:[], appMemoryCount:0 }, mode), { trap:2, memories:[] });
+  assert.match(run({ wasm:add, entry:'f', params:['i32','i32'], results:['i32'], args:['1','2'], appMemoryCount:1 }, mode).error, /unobservable/);
 }
 
 assert.deepEqual(run({ wasm:add, entry:'f', params:['i32','i32'], results:['i32'], args:['1','2'] }, 'eval'), { values:['3'] });

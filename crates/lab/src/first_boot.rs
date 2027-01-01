@@ -5,6 +5,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use c1_cpu::Config;
 use c1_lab::Program;
 use serde_json::{Value, json};
+pub(crate) mod apps;
 pub(crate) mod ipc;
 mod monitor;
 use c1_isa::{Function, Image};
@@ -103,6 +104,7 @@ pub(super) struct Images {
     idle: Code,
     faulting: Option<Code>,
     service: Option<(ipc::Options, Code)>,
+    workspace: Option<apps::Workspace>,
     /// Once admitted, the external input is immutable for this board and all its replays.
     replacement: std::cell::OnceCell<Code>,
 }
@@ -158,6 +160,17 @@ impl Images {
                     .context("compiling application")?;
             (scheduler, application, faulting, None)
         };
+        Self::assemble(scheduler, application, faulting, service, None)
+    }
+
+    /// Every roster uses the same trusted interrupt handler and idle entry.
+    fn assemble(
+        scheduler: Code,
+        application: Code,
+        faulting: Option<Code>,
+        service: Option<(ipc::Options, Code)>,
+        workspace: Option<apps::Workspace>,
+    ) -> Result<Self> {
         let handler = Code::compile(
             include_str!("../../../os/first-boot/interrupt.rs"),
             &["device_write32", "device_write64", "irq_schedule"],
@@ -179,6 +192,7 @@ impl Images {
             application,
             faulting,
             service,
+            workspace,
             replacement: Default::default(),
             idle: Code {
                 image: idle,
@@ -211,6 +225,8 @@ struct Board<'a> {
     domains: [u64; 3],
     machine: Machine<'a>,
     apps: [ContextId; 2],
+    third: Option<(DomainId, ContextId)>,
+    mailbox: Option<apps::mail::Mailbox>,
     successor: Option<Successor>,
     ipc: Option<ipc::Trace>,
     scheduler: ContextId,
@@ -226,7 +242,9 @@ fn boot_error(status: Status) -> anyhow::Error {
 impl<'a> Board<'a> {
     /// Install a fixed roster and routes. All sources and the timer start disabled.
     fn provision(images: &'a Images) -> Result<Self> {
-        let mut contexts = Contexts::new([0]);
+        let workspace = images.workspace.as_ref();
+        let features = workspace.map_or(0, |w| w.profile.features());
+        let mut contexts = Contexts::new([features]);
         let a = contexts.provision_domain([]).map_err(boot_error)?;
         let b = contexts.provision_domain([]).map_err(boot_error)?;
         let os = contexts.provision_domain([]).map_err(boot_error)?;
@@ -242,22 +260,53 @@ impl<'a> Board<'a> {
         let mut machine = Machine::with_memory(
             contexts,
             devices,
-            if images.service.is_some() { 5 } else { 0 },
+            if images.service.is_some() {
+                5
+            } else if workspace.is_some_and(|w| w.shared) {
+                3
+            } else {
+                0
+            },
         );
         let resident =
             |machine: &mut Machine<'a>, domain, token, role, image: &'a Image, args: &[u64]| {
                 machine
                     .provision(
                         domain,
-                        ContextSpec::worker(token, token, token, 0).with_role(role),
+                        ContextSpec::worker(token, token, token, features).with_role(role),
                         image,
                         "run",
                         args,
-                        board_config(),
+                        Config {
+                            features,
+                            ..board_config()
+                        },
                     )
                     .map_err(anyhow::Error::msg)
             };
-        let (apps, ipc) = if let Some((options, service)) = &images.service {
+        let mut third = None;
+        let mut mailbox = None;
+        let (apps, ipc) = if let Some(w) = workspace.filter(|w| w.shared) {
+            let (ids, view) = apps::mail::pair(&mut machine, a, b, &images.application, w)?;
+            mailbox = Some(view);
+            (ids, None)
+        } else if let Some(w) = workspace {
+            let first = resident(
+                &mut machine,
+                a,
+                1,
+                Role::Worker,
+                &images.application.image,
+                w.args(0),
+            )?;
+            let second = resident(&mut machine, b, 2, Role::Worker, &w.second.image, w.args(1))?;
+            if let Some(code) = &w.third {
+                let c = machine.contexts.provision_domain([]).map_err(boot_error)?;
+                let id = resident(&mut machine, c, 6, Role::Worker, &code.image, w.args(2))?;
+                third = Some((c, id));
+            }
+            ([first, second], None)
+        } else if let Some((options, service)) = &images.service {
             let (apps, trace) =
                 ipc::provision(&mut machine, a, b, &images.application, service, *options)?;
             (apps, Some(trace))
@@ -291,6 +340,11 @@ impl<'a> Board<'a> {
             args.extend([a.raw(), b.raw()]);
         }
         let mut domains = vec![a, b];
+        if workspace.is_some() {
+            let (dc, c) = third.map_or((0, 0), |(domain, id)| (domain.raw(), id.raw()));
+            args.extend([c, a.raw(), b.raw(), dc]);
+            domains.extend(third.map(|(domain, _)| domain));
+        }
         let mut rights = Vec::new();
         let successor = if images.faulting.is_some() {
             let (launch, domain, root) = machine
@@ -314,7 +368,7 @@ impl<'a> Board<'a> {
             let scope = Scope::Domain(domain);
             rights
                 .extend([Power::Schedule, Power::Release].map(|power| Permission { power, scope }));
-            if successor.is_some() || ipc.is_some() {
+            if successor.is_some() || ipc.is_some() || workspace.is_some() {
                 rights.push(Permission {
                     power: Power::Terminate,
                     scope,
@@ -355,6 +409,12 @@ impl<'a> Board<'a> {
                 .provision_route(route, target)
                 .map_err(boot_error)?;
         }
+        if let Some((_, c)) = third {
+            machine
+                .contexts
+                .provision_route(Route::Scheduler(c), scheduler)
+                .map_err(boot_error)?;
+        }
         machine
             .contexts
             .bootstrap(0, scheduler)
@@ -365,6 +425,8 @@ impl<'a> Board<'a> {
             domains: [a.raw(), b.raw(), os.raw()],
             machine,
             apps,
+            third,
+            mailbox,
             successor,
             ipc,
             scheduler,
@@ -392,6 +454,9 @@ impl<'a> Board<'a> {
                 ensure!(
                     self.apps.iter().all(|id| self.machine.cpu(*id).is_none())
                         && self
+                            .third
+                            .is_none_or(|(_, id)| self.machine.cpu(id).is_none())
+                        && self
                             .successor
                             .is_none_or(|s| self.machine.cpu(s.root).is_none()),
                     "idle before worker release"
@@ -406,7 +471,10 @@ impl<'a> Board<'a> {
             } if (self
                 .successor
                 .is_some_and(|s| self.apps.contains(context) || *context == s.root)
-                || (self.ipc.is_some() && *context == self.apps[1]))
+                || (self.ipc.is_some() && *context == self.apps[1])
+                || (self.images.workspace.is_some()
+                    && (self.apps.contains(context)
+                        || self.third.is_some_and(|(_, id)| id == *context))))
                 && from == context
                 && *to == self.scheduler
                 && self.machine.contexts.state(*context)

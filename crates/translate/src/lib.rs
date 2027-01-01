@@ -28,6 +28,7 @@
 //! # Ok::<(), anyhow::Error>(())
 //! ```
 
+pub mod board;
 mod bulk;
 mod control;
 mod division;
@@ -322,6 +323,11 @@ pub fn translate_with_system_imports(bytes: &[u8], target: u64, allowed: &[&str]
 
 /// Shared validation and emission path; an empty import policy grants nothing.
 fn translate_impl(bytes: &[u8], target: u64, allowed: &[&str]) -> Result<Image> {
+    translate_scoped(bytes, target, allowed, false)
+}
+
+/// Board admission is opt-in; ordinary callers retain the original import policy.
+fn translate_scoped(bytes: &[u8], target: u64, allowed: &[&str], board: bool) -> Result<Image> {
     ensure!(
         target & !c1_isa::DEFAULT_FEATURES == 0,
         "unknown target features"
@@ -343,7 +349,15 @@ fn translate_impl(bytes: &[u8], target: u64, allowed: &[&str]) -> Result<Image> 
         | F::MULTI_MEMORY
         | F::MEMORY64
         | F::GC_TYPES;
+    let features = if board {
+        features & !(F::THREADS | F::MEMORY64)
+    } else {
+        features
+    };
     let validated_types = Validator::new_with_features(features).validate_all(bytes)?;
+    if board {
+        board::check(bytes, target)?;
+    }
     let mut validator = Validator::new_with_features(features);
     let mut e = Emitter::default();
     let mut bulk_helpers = bulk::Helpers::default();
@@ -382,6 +396,16 @@ fn translate_impl(bytes: &[u8], target: u64, allowed: &[&str]) -> Result<Image> 
             Payload::ImportSection(reader) => {
                 for import in reader.into_imports() {
                     let import = import?;
+                    if board && let wasmparser::TypeRef::Memory(memory) = import.ty {
+                        e.image.memories.push(c1_isa::Memory {
+                            wide: memory.memory64,
+                            shared: memory.shared,
+                            min: memory.initial,
+                            max: memory.maximum,
+                            data: vec![],
+                        });
+                        continue;
+                    }
                     let abi = system::admit(&import, &types, allowed)?;
                     ensure!(
                         system_imports.len() < 100_000,
